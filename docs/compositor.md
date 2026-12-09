@@ -37,8 +37,11 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   own composite fitted to its cell; the selected Output is the **active viewer**, named in the facts panel and
   written by *Save*. An unwired Output shows nothing.
 * **Adding** — `Shift+A`, *Add ▾*, double-click empty canvas and right-click → *Add node…* all open the same
-  searchable popup at the pointer. Type a title, a parameter label (`gain` finds Exposure), a keyword or a category,
-  ↑ / ↓ choose, Enter adds, Esc cancels. The new node lands where the popup was opened.
+  searchable popup at the pointer. With an empty query it is grouped under its categories in a Blender-style order
+  (Source, Colour, Filter, Transform, Channels, Mask, Composite, Utility), alphabetical inside each group; the bold
+  headings cannot be chosen and ↑ / ↓ step over them. Typing switches to one ranked list — a title, a parameter
+  label (`gain` finds Exposure), a keyword or a category — ↑ / ↓ choose, Enter adds, Esc cancels. The new node lands
+  where the popup was opened.
 * **Presets** — *Preset ▾ → Save Preset…* names the current node setup; the menu then lists every saved setup, and
   choosing one replaces the graph in one undo step. *Delete Preset…* removes one. Presets are independent of the
   source image, so the same look can be reused across renders.

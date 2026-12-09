@@ -746,7 +746,8 @@ image from disk, never carries a render's array, and never touches the fractal.
   one or more **Output** nodes: the last remaining one cannot be deleted, and *Add Viewer* adds further Outputs fed
   by the selected node. Typed sockets stack down the node edges (image, matte, value, depth, vector, colour); safe
   conversions such as image → matte are allowed, lossy ones are refused with a reason. `Shift+A`, *Add ▾*,
-  double-click empty canvas or right-click → *Add node…* open a searchable popup at the pointer; drag a node to
+  double-click empty canvas or right-click → *Add node…* open a popup at the pointer, listing the nodes grouped
+  under their categories (Blender-style order, alphabetical inside a group) until you type; drag a node to
   move it; drag from an output socket to an input socket to wire (or to rewire); drop a node on a wire to splice it
   in (the wire highlights when the drop is valid; nodes with several ports are added beside the wire instead);
   `Ctrl`+right-drag cuts every wire the stroke crosses (a plain right-click still opens the context menu);

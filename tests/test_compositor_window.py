@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QDialog, QLineEdit, QWidget
 
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.io import load_presets
+from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS
 from fractalchemy.fragments.animation import AnimationSettings
 from fractalchemy.fragments.gl.final import FragFinalResult
 from fractalchemy.fragments.gl.final_job import FragOutcome
@@ -240,6 +241,66 @@ def test_the_add_popup_filters_and_adds_the_chosen_node_at_the_pointer(composito
     assert node.x == pytest.approx(world.x() - width / 2)
     assert node.y == pytest.approx(world.y() - height / 2)
     assert canvas.selected == node.id
+
+
+def test_the_empty_add_popup_lists_nodes_under_their_category(compositor):
+    window, _settings = compositor
+    window._start_add(QPointF(300.0, 240.0))
+    menu = window.add_menu
+    sections = menu.sections()
+    assert [title for title, _keys in sections] == ["SOURCE", "COLOUR", "FILTER", "TRANSFORM", "CHANNELS",
+                                                     "MASK", "COMPOSITE", "UTILITY"]
+    listed = [key for _title, keys in sections for key in keys]
+    assert sorted(listed) == sorted(kind.key for kind in ADDABLE_KINDS)
+    assert len(listed) == len(set(listed))                       # every kind exactly once
+    for _title, keys in sections:                               # alphabetical inside a group
+        titles = [NODE_KINDS[key].title.casefold() for key in keys]
+        assert titles == sorted(titles)
+    assert menu.list.currentRow() == 1                           # the first kind, not the header
+
+
+def test_typing_makes_one_ranked_list_and_clearing_groups_again(compositor):
+    window, _settings = compositor
+    window._start_add(QPointF(300.0, 240.0))
+    menu = window.add_menu
+    menu.query.setText("blur")
+    assert [title for title, _keys in menu.sections()] == [""]    # no headers while searching
+    assert "blur" in menu.kinds()
+    menu.query.clear()
+    assert menu.sections()[0][0] == "SOURCE"
+    assert menu.list.currentRow() == 1
+
+
+def test_arrows_and_enter_skip_the_category_headers(compositor):
+    window, _settings = compositor
+    window._start_add(QPointF(300.0, 240.0))
+    menu = window.add_menu
+    sections = menu.sections()
+    rows = [menu.list.item(row) for row in range(menu.list.count())]
+    last_source = sections[0][1][-1]
+    row = next(index for index, item in enumerate(rows)
+               if item.data(Qt.ItemDataRole.UserRole) == last_source)
+    menu.list.setCurrentRow(row)
+    chosen = []
+    menu.chosen.connect(chosen.append)
+    QTest.keyClick(menu.query, Qt.Key.Key_Down)
+    assert menu.list.currentItem().data(Qt.ItemDataRole.UserRole) == sections[1][1][0]   # COLOUR skipped
+    QTest.keyClick(menu.query, Qt.Key.Key_Return)
+    assert chosen == [sections[1][1][0]]
+
+
+def test_clicking_a_category_header_adds_nothing(compositor):
+    window, _settings = compositor
+    window._start_add(QPointF(300.0, 240.0))
+    menu = window.add_menu
+    chosen = []
+    menu.chosen.connect(chosen.append)
+    before = menu.list.currentRow()
+    header = menu.list.visualItemRect(menu.list.item(0))
+    QTest.mouseClick(menu.list.viewport(), Qt.MouseButton.LeftButton, pos=header.center())
+    assert chosen == []
+    assert menu.list.currentRow() == before                       # the previous kind stays highlighted
+    assert menu.list.currentItem().flags() & Qt.ItemFlag.ItemIsSelectable
 
 
 def test_shift_a_is_the_add_shortcut_and_escape_closes_the_popup(compositor):
