@@ -26,7 +26,7 @@ python -m pytest
   Refresh `F5`, Thumbnails, Show/Hide Inspector, **Compare with Original**, Zoom to Fit / 100%, Guides, **Theme ▸**, Toolbar,
   Status Bar), *Windows* (Transform Editor `F4`, Gradient Library `F6`, Animation `F9`, Random Batch `F7`, Mutate & Breed
   `Ctrl+M`, Script Editor `F8`, **Scripts ▸**, Formula Editor `F10`, 3D Editor `F11`, Fragments `F12`, Render Image…
-  `Ctrl+R`), *Help* (**Command Palette…** `Ctrl+K`, Formulas…, About).
+  `Ctrl+R`, Compositor `Ctrl+Alt+1`), *Help* (**Command Palette…** `Ctrl+K`, Formulas…, About).
 * **Command palette** (`Ctrl+K` in every window): type a few letters of any command — the window's own menus, the main
   window's, *Open Recent*, *Recover*, the themes, "Run template: …" — and press Enter. Matching is fuzzy (letters in
   order, word starts count most); with nothing typed the commands you used last come first; unavailable commands are
@@ -42,7 +42,7 @@ python -m pytest
   (`.fa`, Apophysis `<flame>` XML or a Chaotica world from the clipboard, undoable), **Transform Editor** (`F4`),
   **Gradient Library**, **Animation** (`F9`), **Random Batch** (`F7`), **Mutate & Breed** (`Ctrl+M`),
   **Script Editor** (`F8`), **Formula Editor** (`F10`), **3D Editor** (`F11`), **Fragments** (`F12`),
-  **Render Image** (`Ctrl+R`).
+  **Render Image** (`Ctrl+R`), **Compositor** (`Ctrl+Alt+1`).
   Nothing is ever written unless you save: edits only change the preview, the title shows `*`, and Save / Save As
   let you keep as many versions as you like.
 * **Open Fractal…** shows the file's first flame and lists *all* of the file's flames in a temporary section at the
@@ -730,6 +730,39 @@ window hides it — the render carries on; quitting asks first.
   the preview engine's or the last render's measured speed. **Pause / Resume** and **Stop** (which still saves if
   *Save incomplete renders* is on); afterwards the result line links to the file and its folder.
 * Settings persist between runs; the destination defaults to the last folder and the flame's name.
+* **Compositor** — once a render has written its image, the *Compositor* button (next to Start / Pause / Stop / Close)
+  opens the finished file in the Compositor; it is disabled before a render, while one runs, after the file is gone,
+  and when another fractal is loaded (the finished render no longer belongs to it). See *Compositor window* below.
+
+### Compositor window
+*Windows ▸ Compositor* (`Ctrl+Alt+1`) or the toolbar button opens a non-modal compositing window; each render window
+(*Render Image*, *Render Animation*, *3D Editor ▸ Render…*, *Render Fragment*) also has a **Compositor** button that
+opens the image its last finished render wrote. The compositor is handed only the **path**: it always re-reads the
+image from disk, never carries a render's array, and never touches the fractal.
+
+* **The graph** — a painted, pannable / zoomable canvas (wheel zooms about the cursor, drag empty canvas to pan).
+  One **Input** node (the image; the path field and *Browse…* live in the facts panel, and the node paints the path
+  and its own Browse button — any image the renderer can write, EXR included), any number of grading nodes, and one
+  **Output** node that cannot be deleted and shows the composite fitted to its
+  cell. Double-click empty canvas or use *Add ▾* for a node; drag a node to move it; drag from an output socket to an
+  input socket to wire (or to rewire); right-click a node or a link to duplicate / delete; Del / Backspace deletes the
+  selection. Cycles are refused and reported.
+* **Nodes** — Exposure (gain 0.05–8, logarithmic slider), Gamma (exponent 0.2–5), Contrast (0–3 about the linear
+  0.5 pivot), Saturation (0–3, Rec.709 luma), Blur (Gaussian radius 0–25 px). Parameters are sliders inside the node;
+  a slider sweep or a node drag is **one undo step** (`Ctrl+Z` / `Ctrl+Shift+Z`), merged until release.
+* **Linear light** — the working image is `(H, W, 4)` float32, linear, straight alpha. Display values are sRGB, and
+  EXR data is linear; non-EXR files are linearised on load, and an associated-alpha EXR is unpremultiplied. The facts
+  panel says what the file held: size, channels, colour space, alpha mode and values. Our own render
+  attributes (`fractalchemy:colorspace`, `fractalchemy:alpha`) are the authority; a foreign EXR is treated as linear
+  Rec.709 / sRGB primaries with associated alpha and says so.
+* **Refresh** (`Ctrl+R`) re-reads the source file and re-evaluates. Edits re-evaluate on the GUI thread after a short
+  debounce (`config.COMPOSITOR_EVAL_MS`); only the viewer is downscaled — the working image stays full resolution.
+* **Save…** (`Ctrl+S`) writes through the renderer's own writer, so every shared format and its options behave the
+  same (16-bit PNG / TIFF, linear half / float EXR, …). The composite is quantised to display-referred uint16 first;
+  the grading recipe (the node list and parameters, plain text) is embedded in the file.
+* **Persistence** — each source image keeps its own graph in `QSettings` (`compositor/graphs`, keyed by the path),
+  written on every edit; reopening the same image restores it. Undo history is not persisted. Closing the window
+  hides it (the graph stays); the main window hides it on quit.
 
 ### Gradient Library window
 Its own *File* (Open, Save, Save As, Close Window), *Edit* (Edit Library…) and *View* (Show/Hide
@@ -822,9 +855,10 @@ docs/rendering.md       the dual-engine rendering design
 docs/scripting.md       the scripting guide and API reference (generated by tools/scripting_reference.py)
 docs/fragments.md       the Fragments window guide and the .frag language reference
 docs/state-machines.md  every explicit state machine (generated from machines/specs.py) and the inventory of the rest
+docs/compositor.md      the Compositor's design: the node graph, the linear data model, EXR handling, saving
 fractalchemy/
   config.py             tunables: app name/version, node counts, simplify tolerance, sizes, preview quality, recovery,
-                        the Script Editor's live parameters and recording
+                        the Script Editor's live parameters and recording, the Compositor's re-evaluation debounce
   settings.py           QSettings identity
   autosave.py           crash-recovery files (Qt-free): the unsaved fractal of each running instance, the shelf of edits
                         left behind, and the write / read helpers the Fragments session autosave shares
@@ -851,6 +885,11 @@ fractalchemy/
                         slot, sources, the read-only policy), authoring (templates, snippets, the variable and
                         rename refactors, test rigs), completion (the dialect's names for the editor and the
                         reference), verify (one variation on both engines: the probe and the numpy-vs-GLSL check)
+  compositor/           the Compositor's Qt-free core: images (load PNG / TIFF / JPEG / EXR as linear straight-alpha
+                        float32, the EXR header facts), nodes (the kind registry, parameter ranges, the numpy
+                        processors), graph (nodes / links / validation / cycle refusal / topological order), evaluate
+                        (the linear pipeline and the display / save conversions), document (edit ops with gesture-level
+                        undo), io (graph ⇄ dict and QSettings persistence per source path)
   render/               RenderSettings / RenderStats, CompiledFlame, tone map (numpy + GLSL), cpu_engine, codegen +
                         gpu_engine (moderngl), RenderService (worker thread, priorities, cancellation);
                         the final renderer: final_settings (options, tile plan) + memory (RAM / budgets), filters
@@ -924,7 +963,9 @@ fractalchemy/
                         JobWindowBase → RenderWindow and AnimationRenderWindow (+ animation_render_panels),
                         FileActionsBase + the fractal / gradient file actions, GradientDocument,
                         GradientLibraryWindow, RenderWindow (+ render_size_panel, render_quality_panel,
-                        render_output_panel, render_progress), ScriptEditorWindow (+ script_drawer: the Context /
+                        render_output_panel, render_progress), compositor/ (the Compositor window: CompositorWindow,
+                        GraphCanvas the painted graph, nodes the painted cells, FactsPanel, the save dialog over the
+                        shared writer), ScriptEditorWindow (+ script_drawer: the Context /
                         Reference / Info / Templates / Parameters tabs, script_runner: the worker thread,
                         script_editor_actions, script_output (the output panel and its live section), script_console,
                         script_parameters_tab + script_live (live parameters), script_recorder (Record), script_menu

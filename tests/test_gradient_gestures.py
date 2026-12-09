@@ -118,14 +118,14 @@ def texts(menu) -> list[str]:
 
 def test_right_clicking_a_node_offers_the_node_panels_operations(window):
     nodes, document, commands = window.gradientEditor.nodes, window.document, window.node_commands
-    menu = nodes.build_menu(nodes.node_at(nodes.node_center(2)), nodes.node_center(2).x())
+    menu = nodes.menu_at(nodes.node_center(2))
     assert document.selected_index == 2
     assert texts(menu) == ["Add node", "Add random node", "Randomize node", "Pick colour…", "Delete node"]
-    assert [a for a in menu.actions() if not a.isSeparator()] == [a for a in commands.actions if a is not None]
+    assert [a for a in menu.actions() if not a.isSeparator()] == [a for a in commands.actions() if a is not None]
     commands.delete_action.trigger()
     assert len(document.gradient) == 3
     document.remove_stop(0)
-    menu = nodes.build_menu(0, nodes.node_center(0).x())
+    menu = nodes.menu_at(nodes.node_center(0))
     assert not menu.actions()[-1].isEnabled()                                   # Delete: disabled at two nodes
     commands.add_action.trigger()
     assert len(document.gradient) == 3
@@ -133,7 +133,7 @@ def test_right_clicking_a_node_offers_the_node_panels_operations(window):
 
 def test_right_clicking_empty_space_offers_add_node_here(window):
     nodes, document = window.gradientEditor.nodes, window.document
-    menu = nodes.build_menu(-1, x_of(window, 0.8))
+    menu = nodes.menu_at(QPointF(x_of(window, 0.8), nodes.node_center(0).y()))
     assert texts(menu) == ["Add node here"]
     menu.actions()[0].trigger()
     assert len(document.gradient) == 5 and abs(document.gradient.stops[document.selected_index].position - 0.8) < 0.01
@@ -141,9 +141,24 @@ def test_right_clicking_empty_space_offers_add_node_here(window):
 
 def test_right_clicks_on_the_bar_and_the_strip_reach_the_menu(window, monkeypatch):
     from PySide6.QtGui import QContextMenuEvent
+
     nodes, strip = window.gradientEditor.nodes, window.gradientEditor.strip
     calls = []
-    monkeypatch.setattr(nodes, "show_menu", lambda index, x, pos: calls.append((index, round(x))))
+
+    class _Menu:
+        def exec(self, _pos) -> None:
+            pass
+
+    def bar_menu(pos: QPointF) -> _Menu:
+        calls.append((nodes.node_at(pos), round(pos.x())))
+        return _Menu()
+
+    def strip_menu(x: float) -> _Menu:
+        calls.append((nodes.node_at(QPointF(x, nodes.node_center(0).y())), round(x)))
+        return _Menu()
+
+    monkeypatch.setattr(nodes, "menu_at", bar_menu)
+    monkeypatch.setattr(strip, "menu_at", strip_menu)
 
     def right_click(widget, pos: QPointF) -> None:
         widget.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos.toPoint(), pos.toPoint()))

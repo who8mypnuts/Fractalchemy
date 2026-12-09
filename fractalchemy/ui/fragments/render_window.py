@@ -60,6 +60,11 @@ class FragRenderWindow(JobWindowBase):
         self._rate_hint = rate_hint
         self.job: FragRenderJob | None = None
         self.last_outcome: FragOutcome | None = None
+        self._render_document: FragDocument | None = None
+        self._outcome_document: FragDocument | None = None
+        self.compositor_button = QPushButton("Compositor", self)
+        self.compositor_button.setEnabled(False)
+        self.compositor_button.clicked.connect(self._open_compositor)
         self.tiles_panel = TilesPanel(self)
         self.quality_panel = QualityPanel(self)
         self.view_panel = ViewPanel(self)
@@ -86,6 +91,35 @@ class FragRenderWindow(JobWindowBase):
 
     def _option_panels(self) -> list[QWidget]:
         return [self.tiles_panel, self.quality_panel, self.view_panel, self.animation_panel, self.output_panel]
+
+    def _extra_buttons(self) -> list[QPushButton]:
+        return [self.compositor_button]
+
+    def _refresh_extra_controls(self) -> None:
+        available = self._compositor_available()
+        self.compositor_button.setEnabled(available)
+        if self.job is not None or self.rendering:
+            self.compositor_button.setToolTip("Available once the render has finished")
+        elif self.last_outcome is None or self.last_outcome.path is None:
+            self.compositor_button.setToolTip("Available after a render writes its image to disk")
+        elif not Path(self.last_outcome.path).exists():
+            self.compositor_button.setToolTip("The rendered file is no longer on disk")
+        else:
+            self.compositor_button.setToolTip(f"Composite {Path(self.last_outcome.path).name}")
+
+    def _compositor_available(self) -> bool:
+        """Whether the finished fragment render left a file for the compositor to read from disk."""
+        outcome = self.last_outcome
+        return (self.compositor_window() is not None and outcome is not None and outcome.path is not None
+                and Path(outcome.path).exists() and self.job is None and not self.rendering)
+
+    def _open_compositor(self) -> None:
+        """Open the compositor with the saved frame (it re-reads the file from disk)."""
+        if not self._compositor_available():
+            return
+        compositor = self.compositor_window()
+        compositor.open_with_path(self.last_outcome.path)
+        compositor.bring_to_front()
 
     def _load(self) -> None:
         stored = self._settings.value(SETTINGS_KEY, "")
@@ -128,6 +162,8 @@ class FragRenderWindow(JobWindowBase):
 
     def prepare_for(self, document: FragDocument | None, viewport_size: tuple[int, int]) -> None:
         """Called when the window opens: the title, the default file name, the clock, the viewport size for *From viewport*."""
+        if self.last_outcome is not None and document is not self._outcome_document:
+            self.last_outcome = None                       # the render belongs to a fragment that is no longer shown
         self._viewport_size = viewport_size
         self.animation_panel.show_clock(self._clock_provider())
         if document is not None:
@@ -144,6 +180,7 @@ class FragRenderWindow(JobWindowBase):
         if not getattr(self, "_from_viewport_connected", False):
             self._from_viewport_connected = True
             self.tiles_panel.from_viewport.clicked.connect(lambda: self.tiles_panel.set_tile_size(*self._viewport_size))
+        self._refresh_extra_controls()
         self._on_options_changed()
 
     def _default_path(self, name: str) -> str:
@@ -223,6 +260,7 @@ class FragRenderWindow(JobWindowBase):
                 return
         self._persist()
         document.metadata.render = s.to_dict()
+        self._render_document = document
         self._launch(FragRenderJob(self.make_input(document, s), self), FinalProgress(phase="Starting the engine", tiles=s.tile_count, engine=""))
 
     @staticmethod
@@ -237,8 +275,10 @@ class FragRenderWindow(JobWindowBase):
 
     def _on_succeeded(self, outcome: FragOutcome) -> None:
         self.last_outcome = outcome
+        self._outcome_document = self._render_document
         self._showing_result = True
         self.progress_panel.show_outcome(outcome)
+        self._refresh_extra_controls()
         job = self.job
         if job is not None and job.inputs.settings.preview and getattr(job, "last_frame", None) is not None:
             self._show_preview(job)

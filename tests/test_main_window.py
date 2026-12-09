@@ -40,7 +40,7 @@ def test_menu_bar_has_windows_and_help_menus(window):
     assert menu_titles(window) == ["File", "Edit", "View", "Windows", "Help"]
     assert [a.text() for a in window.menuWindows.actions()] == [
         "Transform Editor", "Gradient Library", "Animation", "Random Batch…", "Mutate && Breed…", "Script Editor", "Scripts",
-        "Formula Editor", "3D Editor", "Fragments", "Render Image…"]
+        "Formula Editor", "3D Editor", "Fragments", "Render Image…", "Compositor"]
     assert [a.text() for a in window.menuHelp.actions()] == ["Command Palette…", "Formulas…", "", "About Fractalchemy…", "About Qt…"]
     assert [a.text() for a in window.menuView.actions()][-2:] == ["Toolbar", "Status Bar"]
     assert window.theme_menu.menuAction() in window.menuView.actions() and window.theme_menu.title() == "Theme"

@@ -110,6 +110,7 @@
     <addaction name="actionThreeDEditor"/>
     <addaction name="actionFragments"/>
     <addaction name="actionRenderImage"/>
+    <addaction name="actionCompositor"/>
    </widget>
    <widget class="QMenu" name="menuHelp">
     <property name="title">
@@ -168,6 +169,7 @@
    <addaction name="actionThreeDEditor"/>
    <addaction name="actionFragments"/>
    <addaction name="actionRenderImage"/>
+   <addaction name="actionCompositor"/>
   </widget>
   <widget class="QStatusBar" name="statusbar"/>
   <action name="actionOpenFractal">
@@ -265,6 +267,12 @@
    <property name="toolTip"><string>Render Image</string></property>
    <property name="shortcut"><string>Ctrl+R</string></property>
    <property name="statusTip"><string>Render the fractal to an image file at any size, with oversampling, filtering and denoising</string></property>
+  </action>
+  <action name="actionCompositor">
+   <property name="text"><string>Compositor</string></property>
+   <property name="toolTip"><string>Composite the last render (Ctrl+Alt+1)</string></property>
+   <property name="shortcut"><string>Ctrl+Alt+1</string></property>
+   <property name="statusTip"><string>Open the Compositor: grade a rendered image with a node graph</string></property>
   </action>
   <action name="actionExit">
    <property name="text"><string>Exit</string></property>

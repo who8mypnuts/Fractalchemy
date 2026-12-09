@@ -719,3 +719,50 @@ Tests added: test_document_history, test_recovery, test_format_roundtrip, test_s
 test_script_diff, test_script_recorder, test_script_batch_explore, test_script_tools, test_retone_compare,
 test_editor_polish, test_command_palette (+ the ported test_fractal_files). `tests/conftest.py` gives every test its own
 recovery folder and answers the unsaved-fractal quit question (`@pytest.mark.quit_prompt` for the real one).
+
+## Round 14: the Compositor
+Plan: `/home/stan/.opencode/plan/compositor-plan.md` (approved; phases 1a–1c, 2 and 3 implemented).
+
+**The window.** A new Qt-free core (`fractalchemy/compositor/`: images, nodes, graph, evaluate, document, io) and a Qt
+window (`fractalchemy/ui/compositor/`: window, painted canvas, node cells, facts panel, save dialog). One Input node
+(a path + *Browse…*), any grading nodes, one non-deletable Output node; pan / zoom / drag / wire / rewire, Add ▾,
+duplicate / delete, Del, cycle refusal; slider sweeps and node drags are one undo step each; graphs persist per source
+path in `QSettings` (`compositor/graphs`); the image is always re-read from disk.
+
+**The pipeline.** One image type — linear, straight-alpha `(H, W, 4)` float32 — converted only at the edges. Loading
+linearises LDR files and reads EXR header facts (`fractalchemy:colorspace` / `fractalchemy:alpha` are the authority;
+foreign EXRs are assumed linear Rec.709 / sRGB primaries with associated alpha, and unpremultiplied). Display goes
+through sRGB; saving quantises to display-referred uint16 and calls the renderer's shared `render/output.py` writer, so
+every format and its options behave the same; the grading recipe is embedded as plain text. Evaluation is GUI-thread,
+debounced by `config.COMPOSITOR_EVAL_MS`, cached; *Refresh* re-reads and re-evaluates.
+
+**Hand-off.** `JobWindowBase` gained `_extra_buttons()` / `_refresh_extra_controls()`. **Compositor** buttons are in the
+Render Image, Render Animation, 3D render and Render Fragment windows, enabled only when a finished render left an
+existing file on disk (the animation button uses the last existing frame; a deleted video's frames disable it) and
+cleared when the loaded flame / scene / fragment changes. The main window owns the compositor, adds `actionCompositor`
+(*Windows* + toolbar, `Ctrl+Alt+1`) and hides the window on quit.
+
+**Tests.** `tests/test_compositor.py` (21): loading (8 / 16-bit PNG, JPEG, our and foreign EXR, associated-alpha
+unpremultiply), the five processors, graph validation / cycle refusal / serialisation, evaluation and sRGB conversion,
+recipe text, gesture undo / redo / listeners, per-path persistence. `tests/test_compositor_window.py` (19): the source
+and composite in the window, a drag as one undo step, add / duplicate / delete, rewiring and a refused cycle, pan /
+zoom, a slider sweep as one undo step, per-source graph restore, saving PNG / TIFF / EXR with the recipe, theme recolouring, missing source, the render
+window's button enable / clear / EXR facts, the three phase-2 windows, the toolbar / menu action and the quit / restore
+cycle. `tests/test_render_window.py` and `tests/test_main_window.py` updated for the new toolbar / menu entry.
+
+Docs: README *Compositor window* + layout entries; `docs/compositor.md`.
+
+### Verification (round 14)
+```
+QT_QPA_PLATFORM=offscreen python3 -m pytest -q tests/test_compositor.py tests/test_compositor_window.py \
+    tests/test_main_window.py tests/test_render_window.py tests/test_image_panel.py tests/test_gradient_gestures.py
+# 101 passed
+QT_QPA_PLATFORM=offscreen python3 -m pytest -q --ignore=tests/test_variations.py    # module by module
+# every module green except tests/test_fragments_engine.py's two environment-bound checks
+python3 -m pyflakes fractalchemy tests main.py tools    # clean (the script templates' expected names aside)
+```
+The whole suite was run one module at a time (the single-process run exceeded 30 minutes on this machine).
+`tests/test_fragments_engine.py` still fails two checks that are not compositor-related: the local GLSL driver offers
+330 while two Experimental examples need 400 / 410, and the parameter inventory differs from the checked-in snapshot
+(`tools/fragments_snapshot.py` was not regenerated). `tests/test_gradient_gestures.py` had drifted from the current
+`menu_at` API and a missing `to_units`; that pre-existing mismatch was repaired so the suite can run.

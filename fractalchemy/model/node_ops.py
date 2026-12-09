@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 
+from .. import config
 from .adjust import shift_hsl
 from .color import RGB, clamp_unit
 from .gradient import Gradient
@@ -39,13 +40,17 @@ def inserted_at(gradient: Gradient, position: float) -> tuple[list[ColorStop], i
     return _with_stop(gradient, ColorStop(position, gradient.color_at(position)))
 
 
-def nudged_position(position: float, units: int, scale: int) -> float:
+def to_units(position: float, scale: int = config.UGR_MAX_INDEX) -> int:
+    """`position` (0..1) as the gradient editor's integer index on a `scale`-step gradient (Ultra Fractal: 399)."""
+    return max(0, min(scale, round(position * scale)))
+
+
+def nudged_position(position: float, units: int, scale: int = config.UGR_MAX_INDEX) -> float:
     """`position` moved by `units` index steps of a gradient `scale` steps long (Ultra Fractal: 399), clamped.
 
     Rounds to the index grid first, exactly as the Position box shows it, so the two always agree.
     """
-    index = max(0, min(scale, round(position * scale) + units))
-    return index / scale
+    return max(0, min(scale, to_units(position, scale) + units)) / scale
 
 
 def _with_stop(gradient: Gradient, stop: ColorStop) -> tuple[list[ColorStop], int]:

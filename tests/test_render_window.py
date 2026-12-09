@@ -200,4 +200,4 @@ def test_main_window_action_opens_the_render_window_following_the_viewer(main_wi
     win.render_window.close()
     assert not win.render_window.isVisible()                    # hidden, not destroyed
     assert win.render_window.confirm_quit()
-    assert win.toolBar.actions()[-1] is win.actionRenderImage
+    assert win.toolBar.actions()[-2] is win.actionRenderImage and win.toolBar.actions()[-1] is win.actionCompositor
