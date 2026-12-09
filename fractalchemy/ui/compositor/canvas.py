@@ -77,6 +77,7 @@ class GraphCanvas(QWidget):
         self._path = ""
         self._viewer_image: QImage | None = None
         self._viewer_images: dict[str, QImage] = {}
+        self._collapsed: set[str] = set()
         self._selected: str | None = None
         self._selected_link: Link | None = None
         self._drag_node: str | None = None
@@ -131,6 +132,37 @@ class GraphCanvas(QWidget):
         self._viewer_images.clear()
         self._viewer_image = None
         self.update()
+
+    def is_collapsed(self, node_id: str) -> bool:
+        """Whether this node is drawn as a title bar with its sockets only."""
+        return node_id in self._collapsed
+
+    def set_collapsed(self, node_id: str, collapsed: bool) -> bool:
+        """Collapse or expand one node; returns whether the state changed."""
+        if collapsed == self.is_collapsed(node_id):
+            return False
+        if collapsed:
+            self._collapsed.add(node_id)
+        else:
+            self._collapsed.discard(node_id)
+        self.update()
+        return True
+
+    def toggle_collapsed(self, node_id: str) -> bool:
+        """Reverse one node's collapsed state; returns its new state."""
+        collapsed = not self.is_collapsed(node_id)
+        self.set_collapsed(node_id, collapsed)
+        return collapsed
+
+    def collapsed_nodes(self) -> set[str]:
+        """The ids currently drawn collapsed (a copy)."""
+        return set(self._collapsed)
+
+    def clear_collapsed(self) -> None:
+        """Expand every node (the graph itself is about to be replaced)."""
+        if self._collapsed:
+            self._collapsed.clear()
+            self.update()
 
     def prune_viewer_images(self, keep: set[str]) -> None:
         """Drop cached composites of Output nodes that no longer exist."""
@@ -211,6 +243,7 @@ class GraphCanvas(QWidget):
         if not self.document.can_remove(node.id):
             self.status.emit(f"The {node.title} node cannot be deleted")
             return
+        self._collapsed.discard(node.id)
         if self.document.remove_node(node.id):
             self._selected = None
             self.selection_changed.emit(None)
@@ -301,16 +334,27 @@ class GraphCanvas(QWidget):
         top_left = self.world_to_screen(rect.topLeft())
         return QRectF(top_left.x(), top_left.y(), rect.width() * self._scale, rect.height() * self._scale)
 
+    def node_rect(self, node: GraphNode) -> QRectF:
+        """The node's frame, honouring its collapsed state."""
+        return cells.node_rect(node, self.is_collapsed(node.id))
+
     def _node_at(self, point: QPointF) -> GraphNode | None:
         for node in reversed(list(self.document.graph.nodes.values())):
-            if cells.node_rect(node).contains(point):
+            if self.node_rect(node).contains(point):
+                return node
+        return None
+
+    def _collapse_at(self, point: QPointF) -> GraphNode | None:
+        """The node whose collapse arrow is under `point` (topmost first)."""
+        for node in reversed(list(self.document.graph.nodes.values())):
+            if cells.collapse_rect(self.node_rect(node)).contains(point):
                 return node
         return None
 
     def _param_value_at(self, point: QPointF) -> tuple[GraphNode, ParamSpec, QRectF] | None:
         """The node, parameter and number-field rectangle under `point` (topmost node first)."""
         for node in reversed(list(self.document.graph.nodes.values())):
-            hit = cells.param_value_at(node, cells.node_rect(node), point)
+            hit = cells.param_value_at(node, self.node_rect(node), point, self.is_collapsed(node.id))
             if hit is not None:
                 spec, field = hit
                 return node, spec, field
@@ -320,8 +364,8 @@ class GraphCanvas(QWidget):
         """The node, direction and socket key under `point` (graph coordinates)."""
         tolerance = SOCKET_HIT / max(self._scale, 0.5)
         for node in reversed(list(self.document.graph.nodes.values())):
-            rect = cells.node_rect(node)
-            for (direction, key), centre in cells.socket_points(node, rect).items():
+            rect = self.node_rect(node)
+            for (direction, key), centre in cells.socket_points(node, rect, self.is_collapsed(node.id)).items():
                 if _distance(point, centre) <= tolerance:
                     return node.id, direction, key
         return None
@@ -332,8 +376,10 @@ class GraphCanvas(QWidget):
         target = self.document.graph.nodes.get(link.target)
         if source is None or target is None:
             return None
-        start = cells.socket_point(source, cells.node_rect(source), "output", link.source_socket)
-        end = cells.socket_point(target, cells.node_rect(target), "input", link.target_socket)
+        start = cells.socket_point(source, self.node_rect(source), "output", link.source_socket,
+                                   self.is_collapsed(source.id))
+        end = cells.socket_point(target, self.node_rect(target), "input", link.target_socket,
+                                 self.is_collapsed(target.id))
         if start is None or end is None:
             return None
         return start, end
@@ -409,7 +455,8 @@ class GraphCanvas(QWidget):
             source_id, socket = self._link_drag
             source = self.document.graph.nodes.get(source_id)
             if source is not None:
-                start = cells.socket_point(source, cells.node_rect(source), "output", socket)
+                start = cells.socket_point(source, self.node_rect(source), "output", socket,
+                                           self.is_collapsed(source.id))
                 if start is not None:
                     end = self._link_cursor
                     painter.setPen(QPen(theme_color("canvas_accent"), 1.6, Qt.PenStyle.DashLine))
@@ -417,17 +464,18 @@ class GraphCanvas(QWidget):
 
     def _paint_nodes(self, painter: QPainter) -> None:
         for node in self.document.graph.nodes.values():
-            rect = cells.node_rect(node)
+            collapsed = self.is_collapsed(node.id)
+            rect = self.node_rect(node)
             image = self._viewer_images.get(node.id) if node.kind == "viewer" else None
-            cells.paint_node(painter, node, rect, node.id == self._selected, image, self._path)
+            cells.paint_node(painter, node, rect, node.id == self._selected, image, self._path, collapsed)
             connected_in = {link.target_socket for link in self.document.graph.links if link.target == node.id}
             connected_out = {link.source_socket for link in self.document.graph.links if link.source == node.id}
             for spec in node.inputs:
-                centre = cells.socket_point(node, rect, "input", spec.key)
+                centre = cells.socket_point(node, rect, "input", spec.key, collapsed)
                 if centre is not None:
                     cells.paint_socket(painter, centre, spec.key in connected_in, spec.type)
             for spec in node.outputs:
-                centre = cells.socket_point(node, rect, "output", spec.key)
+                centre = cells.socket_point(node, rect, "output", spec.key, collapsed)
                 if centre is not None:
                     cells.paint_socket(painter, centre, spec.key in connected_out, spec.type)
 
@@ -463,15 +511,21 @@ class GraphCanvas(QWidget):
             return
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        arrow = self._collapse_at(world)
+        if arrow is not None:
+            self.select(arrow.id)
+            self.toggle_collapsed(arrow.id)
+            return
         for node in reversed(list(self.document.graph.nodes.values())):
-            rect = cells.node_rect(node)
-            edit = cells.param_value_at(node, rect, world)
+            rect = self.node_rect(node)
+            collapsed = self.is_collapsed(node.id)
+            edit = cells.param_value_at(node, rect, world, collapsed)
             if edit is not None:
                 spec, field = edit
                 self.select(node.id)
                 self.edit_param(node, spec, field)          # the number field is a button, not part of the slider
                 return
-            hit = cells.param_at(node, rect, world)
+            hit = cells.param_at(node, rect, world, collapsed)
             if hit is not None:
                 spec, track = hit
                 self.select(node.id)
@@ -482,7 +536,8 @@ class GraphCanvas(QWidget):
                 self.document.set_param(node.id, spec.name, spec.value_at(fraction))
                 return
         input_node = self.document.graph.input_node()
-        if input_node is not None and cells.browse_rect(cells.node_rect(input_node)).contains(world):
+        if (input_node is not None and not self.is_collapsed(input_node.id)
+                and cells.browse_rect(self.node_rect(input_node)).contains(world)):
             self.select(input_node.id)
             self.browse_requested.emit()
             return
@@ -700,6 +755,12 @@ class GraphCanvas(QWidget):
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             world = self.screen_to_world(event.position())
+            if self._collapse_at(world) is None:          # the arrow already toggled on the first press
+                node = self._node_at(world)
+                if node is not None and cells.header_rect(self.node_rect(node)).contains(world):
+                    self.select(node.id)
+                    self.toggle_collapsed(node.id)
+                    return
             target = self._param_value_at(world)
             if target is not None:
                 self.select(target[0].id)
@@ -757,6 +818,11 @@ class GraphCanvas(QWidget):
         menu = QMenu(self)
         if node is not None:
             self.select(node.id)
+            if self.is_collapsed(node.id):
+                menu.addAction("Expand Node", lambda: self.set_collapsed(node.id, False))
+            else:
+                menu.addAction("Collapse Node", lambda: self.set_collapsed(node.id, True))
+            menu.addSeparator()
             if node.removable:
                 menu.addAction("Duplicate", self.duplicate_selected)
             if self.document.can_remove(node.id):

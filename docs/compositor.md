@@ -49,6 +49,10 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   selection.
 * **Cutting** — `Ctrl`+right-drag draws a dashed stroke and cuts every wire it crosses (one undo step); a plain
   right-click still opens the context menu, and Esc cancels a cut. An unwired Output shows nothing.
+* **Collapsing** — double-click a node's title, click the chevron in its header's top right (or use *Collapse Node*
+  in its context menu) to shrink it to a title bar with its sockets still attached; the same gesture expands it. Wires follow the compact frame, parameter hit
+  areas disappear while it is folded, and the collapsed state is a view setting (it is not stored in the graph or in
+  the undo history).
 
 The canvas is a painted `QWidget` with explicit mouse handling (the same idiom as the timeline and triangle views),
 backed by a pure-Python model — pan by dragging empty canvas, zoom with the wheel about the cursor.

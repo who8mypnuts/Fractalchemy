@@ -750,8 +750,9 @@ image from disk, never carries a render's array, and never touches the fractal.
   move it; drag from an output socket to an input socket to wire (or to rewire); drop a node on a wire to splice it
   in (the wire highlights when the drop is valid; nodes with several ports are added beside the wire instead);
   `Ctrl`+right-drag cuts every wire the stroke crosses (a plain right-click still opens the context menu);
-  right-click a node or a link to duplicate / delete; Del / Backspace deletes the selection. Cycles are refused and
-  reported.
+  right-click a node or a link to duplicate / delete; Del / Backspace deletes the selection. Double-click a node's
+  title (click its header chevron, or use *Collapse Node* in its context menu) to fold it to a title bar with its
+  wires still attached, and repeat to expand it. Cycles are refused and reported.
 * **Nodes** — 142 node kinds in the add menu, grouped as Source, Colour, Filter, Transform, Channels, Composite,
   Mask and Utility: grading (Exposure, Gamma, Contrast, Saturation, Levels, Colour Balance…), filters (Blur,
   Sharpen, Glow, Fog Glow…), transforms (Transform, Crop, Corner Pin, Displace…), channel and matte tools (Shuffle,

@@ -193,6 +193,7 @@ class CompositorWindow(QMainWindow):
         if keep_graph:
             self.document.set_source_path(path)              # the same graph, and its undo history, stays
         else:
+            self.canvas.clear_collapsed()
             self.document.set_graph(self._load_graph(path), path)
         self._source_path = path
         self.canvas.set_path(path)
@@ -427,6 +428,7 @@ class CompositorWindow(QMainWindow):
             return
         self._timer.stop()
         self.canvas.clear_selection()
+        self.canvas.clear_collapsed()
         self.canvas.clear_viewer_images()
         self._active_viewer_id = None
         self._composites = {}

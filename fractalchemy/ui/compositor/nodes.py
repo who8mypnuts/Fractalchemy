@@ -93,34 +93,54 @@ def uses_socket_band(kind: str) -> bool:
     return len(spec.inputs) > 1 or len(spec.outputs) > 1
 
 
-def kind_size(kind: str) -> tuple[float, float]:
-    """The world-space (width, height) of a node kind's frame."""
-    if kind == "input":
-        return INPUT_WIDTH, INPUT_HEIGHT
-    if kind == "viewer":
-        return VIEWER_WIDTH, VIEWER_HEIGHT
+def kind_size(kind: str, collapsed: bool = False) -> tuple[float, float]:
+    """The world-space (width, height) of a node kind's frame (collapsed: header and sockets only)."""
     spec = NODE_KINDS.get(kind, NODE_KINDS["exposure"])
+    if kind == "input":
+        width = INPUT_WIDTH
+    elif kind == "viewer":
+        width = VIEWER_WIDTH
+    else:
+        width = NODE_WIDTH
+    if collapsed:
+        slots = max(1, len(spec.inputs), len(spec.outputs))
+        body = slots * SOCKET_ROW if uses_socket_band(kind) else SOCKET_ROW + 6.0
+        return width, HEADER + body
+    if kind == "input":
+        return width, INPUT_HEIGHT
+    if kind == "viewer":
+        return width, VIEWER_HEIGHT
     rows = min(len(spec.params), MAX_INLINE_PARAMS) + (1 if len(spec.params) > MAX_INLINE_PARAMS else 0)
     height = HEADER + PAD + rows * ROW + PAD
     if uses_socket_band(kind):
         height += max(1, len(spec.inputs), len(spec.outputs)) * SOCKET_ROW
-    return NODE_WIDTH, height
+    return width, height
 
 
-def node_size(node: GraphNode) -> tuple[float, float]:
+def node_size(node: GraphNode, collapsed: bool = False) -> tuple[float, float]:
     """The world-space (width, height) of a node's frame."""
-    return kind_size(node.kind)
+    return kind_size(node.kind, collapsed)
 
 
-def node_rect(node: GraphNode) -> QRectF:
+def node_rect(node: GraphNode, collapsed: bool = False) -> QRectF:
     """The node's world-space frame."""
-    width, height = node_size(node)
+    width, height = node_size(node, collapsed)
     return QRectF(node.x, node.y, width, height)
 
 
-def socket_band(node: GraphNode, rect: QRectF) -> QRectF:
-    """The area the socket slots occupy (below the parameter rows)."""
-    if node.kind in ("input", "viewer") or not uses_socket_band(node.kind):
+def header_rect(rect: QRectF) -> QRectF:
+    """The title bar of a node (always visible, even when collapsed)."""
+    return QRectF(rect.left(), rect.top(), rect.width(), HEADER)
+
+
+def collapse_rect(rect: QRectF) -> QRectF:
+    """The collapse / expand arrow in the header's top right corner."""
+    return QRectF(rect.right() - 23.0, rect.top() + 6.0, 16.0, 16.0)
+
+
+def socket_band(node: GraphNode, rect: QRectF, collapsed: bool = False) -> QRectF:
+    """The area the socket slots occupy (below the parameter rows when expanded)."""
+    if collapsed or node.kind in ("input", "viewer") or not uses_socket_band(node.kind):
         return QRectF(rect.left(), rect.top() + HEADER, rect.width(), rect.height() - HEADER)
     rows = min(len(spec_of(node).params), MAX_INLINE_PARAMS) + (1 if hidden_param_count(node) else 0)
     top = rect.top() + HEADER + PAD + rows * ROW
@@ -135,10 +155,10 @@ def _slot_centre(band: QRectF, index: int, count: int, banded: bool) -> float:
     return band.top() + band.height() * (index + 0.5) / count
 
 
-def socket_points(node: GraphNode, rect: QRectF) -> dict[tuple[str, str], QPointF]:
+def socket_points(node: GraphNode, rect: QRectF, collapsed: bool = False) -> dict[tuple[str, str], QPointF]:
     """Every socket centre, keyed ``("input" | "output", socket_key)``."""
     points: dict[tuple[str, str], QPointF] = {}
-    band = socket_band(node, rect)
+    band = socket_band(node, rect, collapsed)
     banded = uses_socket_band(node.kind)
     for index, spec in enumerate(node.inputs):
         points[("input", spec.key)] = QPointF(rect.left(), _slot_centre(band, index, len(node.inputs), banded))
@@ -147,9 +167,9 @@ def socket_points(node: GraphNode, rect: QRectF) -> dict[tuple[str, str], QPoint
     return points
 
 
-def sockets(node: GraphNode, rect: QRectF) -> dict[str, QPointF | None]:
+def sockets(node: GraphNode, rect: QRectF, collapsed: bool = False) -> dict[str, QPointF | None]:
     """The legacy input / output socket centres (the input node has no input, the viewer no output)."""
-    points = socket_points(node, rect)
+    points = socket_points(node, rect, collapsed)
     first_in = node.inputs[0].key if node.inputs else None
     first_out = node.outputs[0].key if node.outputs else None
     return {
@@ -158,16 +178,18 @@ def sockets(node: GraphNode, rect: QRectF) -> dict[str, QPointF | None]:
     }
 
 
-def socket_point(node: GraphNode, rect: QRectF, direction: str, key: str) -> QPointF | None:
+def socket_point(node: GraphNode, rect: QRectF, direction: str, key: str,
+                 collapsed: bool = False) -> QPointF | None:
     """The centre of one named socket (None when the node does not declare it)."""
-    return socket_points(node, rect).get((direction, key))
+    return socket_points(node, rect, collapsed).get((direction, key))
 
 
-def socket_at(node: GraphNode, rect: QRectF, position: QPointF) -> tuple[str, str] | None:
+def socket_at(node: GraphNode, rect: QRectF, position: QPointF,
+              collapsed: bool = False) -> tuple[str, str] | None:
     """The ``(direction, socket_key)`` whose centre is nearest `position`, within the socket hit area."""
     tolerance = SOCKET_HIT_RADIUS
     best: tuple[float, str, str] | None = None
-    for (direction, key), centre in socket_points(node, rect).items():
+    for (direction, key), centre in socket_points(node, rect, collapsed).items():
         distance = abs(centre.x() - position.x()) ** 2 + abs(centre.y() - position.y()) ** 2
         if distance <= tolerance * tolerance and (best is None or distance < best[0]):
             best = (distance, direction, key)
@@ -200,16 +222,22 @@ def param_value_rect(rect: QRectF, index: int) -> QRectF:
     return QRectF(row.right() - VALUE_WIDTH, row.top(), VALUE_WIDTH, row.height())
 
 
-def param_at(node: GraphNode, rect: QRectF, pos: QPointF) -> tuple[ParamSpec, QRectF] | None:
+def param_at(node: GraphNode, rect: QRectF, pos: QPointF,
+             collapsed: bool = False) -> tuple[ParamSpec, QRectF] | None:
     """The numeric parameter whose row contains `pos`, with its track rectangle."""
+    if collapsed:
+        return None
     for index, spec in enumerate(visible_params(node)):
         if spec.numeric() and param_row_rect(rect, index).contains(pos):
             return spec, param_track_rect(rect, index)
     return None
 
 
-def param_value_at(node: GraphNode, rect: QRectF, pos: QPointF) -> tuple[ParamSpec, QRectF] | None:
+def param_value_at(node: GraphNode, rect: QRectF, pos: QPointF,
+                   collapsed: bool = False) -> tuple[ParamSpec, QRectF] | None:
     """The numeric parameter whose number field contains `pos`, with that field's rectangle."""
+    if collapsed:
+        return None
     for index, spec in enumerate(visible_params(node)):
         if not spec.numeric():
             continue
@@ -231,7 +259,7 @@ def browse_rect(rect: QRectF) -> QRectF:
 
 
 def paint_node(painter: QPainter, node: GraphNode, rect: QRectF, selected: bool, image: QImage | None,
-               path: str = "") -> None:
+               path: str = "", collapsed: bool = False) -> None:
     """Draw one node (world coordinates are already mapped by the painter)."""
     ground = theme_color("canvas_bg")
     text = theme_color("canvas_text")
@@ -252,10 +280,15 @@ def paint_node(painter: QPainter, node: GraphNode, rect: QRectF, selected: bool,
     font.setPointSizeF(max(7.0, font.pointSizeF()))
     painter.setFont(font)
     painter.setPen(text)
-    painter.drawText(header.adjusted(10, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, node.title)
+    painter.drawText(header.adjusted(10, 0, -28, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                     node.title)
     font.setBold(False)
     painter.setFont(font)
+    _paint_collapse(painter, rect, collapsed, text)
 
+    if collapsed:
+        _paint_socket_labels(painter, node, rect, text, collapsed=True)
+        return
     if node.kind == "input":
         _paint_input(painter, rect, text, path)
     elif node.kind == "viewer":
@@ -263,6 +296,21 @@ def paint_node(painter: QPainter, node: GraphNode, rect: QRectF, selected: bool,
     else:
         _paint_params(painter, node, rect, text, accent, ground)
         _paint_socket_labels(painter, node, rect, text)
+
+
+def _paint_collapse(painter: QPainter, rect: QRectF, collapsed: bool, text: QColor) -> None:
+    """The chevron in the header: down when open, right when collapsed."""
+    box = collapse_rect(rect)
+    centre = box.center()
+    painter.setPen(QPen(text.darker(115), 1.5))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    if collapsed:
+        path = [QPointF(centre.x() - 2.0, centre.y() - 4.0), QPointF(centre.x() + 2.0, centre.y()),
+                QPointF(centre.x() - 2.0, centre.y() + 4.0)]
+    else:
+        path = [QPointF(centre.x() - 4.0, centre.y() - 2.0), QPointF(centre.x(), centre.y() + 2.0),
+                QPointF(centre.x() + 4.0, centre.y() - 2.0)]
+    painter.drawPolyline(path)
 
 
 def _paint_input(painter: QPainter, rect: QRectF, text: QColor, path: str) -> None:
@@ -339,12 +387,13 @@ def _paint_params(painter: QPainter, node: GraphNode, rect: QRectF, text: QColor
                          f"+{hidden} more in the panel")
 
 
-def _paint_socket_labels(painter: QPainter, node: GraphNode, rect: QRectF, text: QColor) -> None:
+def _paint_socket_labels(painter: QPainter, node: GraphNode, rect: QRectF, text: QColor,
+                         collapsed: bool = False) -> None:
     """Name the sockets when a node has more than one on a side (one is obvious)."""
     font = QFont(painter.font())
     font.setPointSizeF(max(6.0, font.pointSizeF() - 1.0))
     painter.setFont(font)
-    points = socket_points(node, rect)
+    points = socket_points(node, rect, collapsed)
     painter.setPen(text.darker(125))
     if len(node.inputs) > 1:
         for spec in node.inputs:
@@ -391,7 +440,8 @@ def default_parameter(kind: str, name: str):
 
 
 __all__ = ["NODE_WIDTH", "HEADER", "ROW", "PAD", "SOCKET_RADIUS", "SOCKET_ROW", "MAX_INLINE_PARAMS",
-           "SOCKET_HUES", "kind_size", "uses_socket_band", "node_size", "node_rect", "sockets", "socket_points", "socket_point",
+           "SOCKET_HUES", "kind_size", "uses_socket_band", "node_size", "node_rect", "header_rect",
+           "collapse_rect", "sockets", "socket_points", "socket_point",
            "socket_at", "socket_colour", "socket_type_name", "socket_band", "visible_params",
            "hidden_param_count", "param_specs", "param_row_rect", "param_track_rect", "param_value_rect",
            "param_at", "param_value_at", "value_at_x", "browse_rect", "paint_node", "paint_socket", "paint_link",

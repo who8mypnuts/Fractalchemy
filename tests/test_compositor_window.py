@@ -779,6 +779,70 @@ def test_quitting_hides_the_compositor_and_keeps_its_graph(main_window_factory, 
     assert len(win.compositor.document.graph.nodes) == 3                  # input + contrast + viewer
 
 
+# --- collapsing nodes -----------------------------------------------------------------------------------------
+def test_double_clicking_a_node_title_collapses_and_expands_it(compositor):
+    window, _settings = compositor
+    canvas = window.canvas
+    node = canvas.add_node("gamma")
+    expanded = canvas.node_rect(node)
+    header = cells.header_rect(expanded)
+    point = canvas.world_to_screen(QPointF(header.left() + 30, header.center().y())).toPoint()
+    QTest.mouseDClick(canvas, Qt.MouseButton.LeftButton, pos=point)
+    assert canvas.is_collapsed(node.id)
+    assert canvas.node_rect(node).height() < expanded.height()
+    assert cells.node_rect(node).height() == expanded.height()        # the model has no view state
+    QTest.mouseDClick(canvas, Qt.MouseButton.LeftButton, pos=point)
+    assert not canvas.is_collapsed(node.id)
+    assert canvas.node_rect(node) == expanded
+
+
+def test_the_header_arrow_collapses_without_moving_the_node(compositor):
+    window, _settings = compositor
+    canvas = window.canvas
+    node = canvas.add_node("exposure")
+    before = (node.x, node.y)
+    arrow = cells.collapse_rect(canvas.node_rect(node)).center()
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas.world_to_screen(arrow).toPoint())
+    assert canvas.is_collapsed(node.id)
+    assert (node.x, node.y) == before
+    assert canvas.collapsed_nodes() == {node.id}
+
+
+def test_a_collapsed_node_keeps_its_sockets_and_an_edit_keeps_it_collapsed(compositor):
+    window, _settings = compositor
+    canvas = window.canvas
+    mix = window.document.add_node("mix", 240, 320)
+    canvas.toggle_collapsed(mix.id)
+    collapsed_rect = canvas.node_rect(mix)
+    for key in ("fg", "bg", "mask"):
+        centre = cells.socket_point(mix, collapsed_rect, "input", key, True)
+        assert centre is not None and canvas._socket_at(centre) == (mix.id, "input", key)
+    output = cells.socket_point(mix, collapsed_rect, "output", "output", True)
+    assert output is not None and canvas._socket_at(output) == (mix.id, "output", "output")
+    window.document.set_param(mix.id, "factor", 0.5)
+    assert canvas.is_collapsed(mix.id)                              # parameters change, the view does not
+
+
+def test_a_collapsed_node_has_no_parameter_hit_area(compositor):
+    window, _settings = compositor
+    canvas = window.canvas
+    node = canvas.add_node("gamma")
+    track = cells.param_track_rect(cells.node_rect(node), 0)
+    canvas.toggle_collapsed(node.id)
+    assert cells.param_at(node, canvas.node_rect(node), track.center(), True) is None
+    assert cells.param_value_at(node, canvas.node_rect(node), cells.param_value_rect(
+        cells.node_rect(node), 0).center(), True) is None
+
+
+def test_replacing_the_graph_expands_every_node(compositor, tmp_path):
+    window, _settings = compositor
+    canvas = window.canvas
+    node = canvas.add_node("gamma")
+    canvas.toggle_collapsed(node.id)
+    window.open_with_path(_png(tmp_path / "fresh.png"), keep_graph=False)
+    assert canvas.collapsed_nodes() == set()
+
+
 # --- typed sockets, the properties panel and several viewers ----------------------------------------------------
 def test_the_properties_panel_edits_an_enum_parameter_as_one_undo_step(compositor):
     window, _settings = compositor
