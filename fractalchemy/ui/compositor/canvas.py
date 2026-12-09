@@ -8,13 +8,15 @@ which records gesture-level undo, and reports what the window needs through sign
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QImage, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPen, QWheelEvent
-from PySide6.QtWidgets import QMenu, QWidget
+from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QWidget
 
 from ...compositor.document import CompositorDocument
-from ...compositor.graph import GraphNode, Link
+from ...compositor.graph import GraphNode, Link, sockets_compatible
+from ...compositor.nodes import NODE_KINDS, ParamSpec
 from ...widgets.theming import theme_color
 from . import nodes as cells
 
@@ -24,6 +26,32 @@ GRID_MAJOR = 200.0
 SOCKET_HIT = 9.0
 LINK_HIT = 6.0
 ZOOM_STEP = 1.25
+FINE_SLIDER = 0.1                                         # Ctrl makes a slider move ten times less per pixel
+
+
+@dataclass
+class _ParamDrag:
+    """One slider drag: `anchor` is where the value last started from, so Ctrl can slow it down."""
+
+    node_id: str
+    spec: ParamSpec
+    track: QRectF
+    anchor_x: float
+    anchor_fraction: float
+    fine: bool = False
+
+
+class _ParamEditor(QLineEdit):
+    """The inline field over a parameter's number (Enter / focus-out commit through `editingFinished`)."""
+
+    cancelled = Signal()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.cancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class GraphCanvas(QWidget):
@@ -31,12 +59,13 @@ class GraphCanvas(QWidget):
 
     Signals:
         selection_changed(object): The selected node id, or None.
-        add_requested(): Double-clicked empty canvas (the window shows the Add menu).
+        add_requested(QPointF): The graph-space point where a node should be added (double-click,
+            empty-canvas context menu; the window shows the searchable Add popup there).
         browse_requested(): The input node's Browse button was clicked.
         status(str): A one-line remark for the status bar.
     """
     selection_changed = Signal(object)
-    add_requested = Signal()
+    add_requested = Signal(QPointF)
     browse_requested = Signal()
     status = Signal(str)
 
@@ -47,14 +76,23 @@ class GraphCanvas(QWidget):
         self._offset = QPointF(40.0, 40.0)
         self._path = ""
         self._viewer_image: QImage | None = None
+        self._viewer_images: dict[str, QImage] = {}
         self._selected: str | None = None
         self._selected_link: Link | None = None
         self._drag_node: str | None = None
         self._drag_offset = QPointF()
-        self._drag_param: tuple[str, object, QRectF] | None = None
-        self._link_drag: str | None = None
+        self._node_drag_start = QPointF()
+        self._drag_moved = False
+        self._hover_link: Link | None = None
+        self._drag_param: _ParamDrag | None = None
+        self._param_editor: _ParamEditor | None = None
+        self._link_drag: tuple[str, str] | None = None
         self._link_cursor = QPointF()
         self._link_gesture = False
+        self._right_press: QPointF | None = None
+        self._cutting = False
+        self._cut_start = QPointF()
+        self._cut_current = QPointF()
         self._panning = False
         self._pan_start = QPointF()
         self._offset_start = QPointF()
@@ -69,9 +107,40 @@ class GraphCanvas(QWidget):
         self._path = path
         self.update()
 
-    def set_viewer_image(self, image: QImage | None) -> None:
-        """Show this composite in the Output node (None = nothing / unwired)."""
-        self._viewer_image = image
+    def set_viewer_image(self, image: QImage | None, viewer_id: str | None = None) -> None:
+        """Show `image` in one Output node (None clears it); the primary viewer when `viewer_id` is None."""
+        if viewer_id is None:
+            viewer = self.document.graph.viewer_node()
+            if viewer is None:
+                return
+            viewer_id = viewer.id
+        if image is None:
+            self._viewer_images.pop(viewer_id, None)
+        else:
+            self._viewer_images[viewer_id] = image
+        primary = self.document.graph.viewer_node()
+        self._viewer_image = self._viewer_images.get(primary.id) if primary is not None else None
+        self.update()
+
+    def viewer_image(self, viewer_id: str) -> QImage | None:
+        """The composite currently painted in one Output node."""
+        return self._viewer_images.get(viewer_id)
+
+    def clear_viewer_images(self) -> None:
+        """Forget every painted composite (a new source is about to be read)."""
+        self._viewer_images.clear()
+        self._viewer_image = None
+        self.update()
+
+    def prune_viewer_images(self, keep: set[str]) -> None:
+        """Drop cached composites of Output nodes that no longer exist."""
+        stale = [key for key in self._viewer_images if key not in keep]
+        if not stale:
+            return
+        for key in stale:
+            self._viewer_images.pop(key, None)
+        primary = self.document.graph.viewer_node()
+        self._viewer_image = self._viewer_images.get(primary.id) if primary is not None else None
         self.update()
 
     @property
@@ -87,11 +156,42 @@ class GraphCanvas(QWidget):
             self.selection_changed.emit(node_id)
             self.update()
 
+    def clear_selection(self) -> None:
+        """Clear both the selected node and the selected link (after the graph is replaced)."""
+        had_selection = self._selected is not None
+        self._selected = None
+        self._selected_link = None
+        if had_selection:
+            self.selection_changed.emit(None)
+        self.update()
+
+    def view_center_world(self) -> QPointF:
+        """The graph point at the middle of the visible canvas."""
+        return self.screen_to_world(QPointF(self.width() / 2, self.height() / 2))
+
     def add_node(self, kind: str) -> GraphNode | None:
         """Add a node near the middle of the view and select it."""
-        centre = self.screen_to_world(QPointF(self.width() / 2, self.height() / 2))
+        centre = self.view_center_world()
         offset = 24.0 * (len(self.document.graph.nodes) % 5)
         node = self.document.add_node(kind, centre.x() - 150 + offset, centre.y() - 60 + offset)
+        if node is not None:
+            self.select(node.id)
+        return node
+
+    def add_node_at(self, kind: str, world: QPointF) -> GraphNode | None:
+        """Add a node centred on `world`; when that point is on a wire, splice it into the wire instead."""
+        width, height = cells.kind_size(kind)
+        x, y = world.x() - width / 2, world.y() - height / 2
+        if self._node_at(world) is None:
+            link = self._link_at(world)
+            if link is not None:
+                node = self.document.insert_on_link(link, kind, x, y)
+                if node is not None:
+                    self.select(node.id)
+                    return node
+                self.status.emit(f"{NODE_KINDS.get(kind, NODE_KINDS['exposure']).title} "
+                                 "cannot be spliced into a wire; added beside it")
+        node = self.document.add_node(kind, x, y)
         if node is not None:
             self.select(node.id)
         return node
@@ -108,7 +208,7 @@ class GraphCanvas(QWidget):
         node = self.document.graph.nodes.get(self._selected)
         if node is None:
             return
-        if not node.removable:
+        if not self.document.can_remove(node.id):
             self.status.emit(f"The {node.title} node cannot be deleted")
             return
         if self.document.remove_node(node.id):
@@ -129,6 +229,64 @@ class GraphCanvas(QWidget):
         """Repaint (the graph changed)."""
         self.update()
 
+    # --- editing numbers --------------------------------------------------------------------------------------
+    def edit_param(self, node: GraphNode, spec: ParamSpec, field: QRectF) -> None:
+        """Open the inline number field over `spec`'s value (Enter / clicking away commits, Esc cancels)."""
+        self._close_param_editor()
+        value = float(node.params.get(spec.name, spec.default))
+        editor = _ParamEditor(self)
+        editor.setObjectName("compositorParamEditor")
+        editor.setAlignment(Qt.AlignmentFlag.AlignRight)
+        editor.setText(self._editable_number(value))
+        editor.setStyleSheet(self._editor_style())
+        editor.setGeometry(self._screen_rect(field).toRect())
+        editor.editingFinished.connect(lambda e=editor, n=node.id, s=spec: self._commit_param_edit(e, n, s))
+        editor.cancelled.connect(lambda e=editor: self._cancel_param_edit(e))
+        self._param_editor = editor
+        editor.show()
+        editor.setFocus()
+        editor.selectAll()
+
+    def _commit_param_edit(self, editor: _ParamEditor, node_id: str, spec: ParamSpec) -> None:
+        """Apply what was typed (clamped to the parameter's range) as one undo step."""
+        if self._param_editor is not editor:
+            return
+        text = editor.text().strip()
+        self._close_param_editor()
+        try:
+            value = float(text)
+        except ValueError:
+            self.status.emit(f"'{text}' is not a number")
+            return
+        self.document.begin_gesture()
+        self.document.set_param(node_id, spec.name, spec.clamp(value))
+        self.document.end_gesture()
+
+    def _cancel_param_edit(self, editor: _ParamEditor) -> None:
+        if self._param_editor is editor:
+            self._close_param_editor()
+
+    def _close_param_editor(self) -> None:
+        editor = self._param_editor
+        if editor is None:
+            return
+        self._param_editor = None
+        editor.blockSignals(True)                              # hiding drops focus: do not commit again
+        editor.hide()
+        editor.deleteLater()
+
+    @staticmethod
+    def _editable_number(value: float) -> str:
+        """A plain number for the editor (no suffix), with as many decimals as it needs."""
+        return f"{value:.3f}".rstrip("0").rstrip(".")
+
+    @staticmethod
+    def _editor_style() -> str:
+        ground = theme_color("canvas_bg").lighter(135)
+        return (f"QLineEdit {{ background: {ground.name()}; color: {theme_color('canvas_text').name()};"
+                f" border: 1px solid {theme_color('canvas_accent').name()}; border-radius: 3px;"
+                f" padding: 0 3px; }}")
+
     # --- geometry ---------------------------------------------------------------------------------------------
     def screen_to_world(self, point: QPointF) -> QPointF:
         """Map a widget point into graph coordinates."""
@@ -138,35 +296,77 @@ class GraphCanvas(QWidget):
         """Map a graph point into widget coordinates."""
         return QPointF(point.x() * self._scale + self._offset.x(), point.y() * self._scale + self._offset.y())
 
+    def _screen_rect(self, rect: QRectF) -> QRectF:
+        """Map a graph-space rectangle into widget coordinates."""
+        top_left = self.world_to_screen(rect.topLeft())
+        return QRectF(top_left.x(), top_left.y(), rect.width() * self._scale, rect.height() * self._scale)
+
     def _node_at(self, point: QPointF) -> GraphNode | None:
         for node in reversed(list(self.document.graph.nodes.values())):
             if cells.node_rect(node).contains(point):
                 return node
         return None
 
-    def _socket_at(self, point: QPointF) -> tuple[str, str] | None:
+    def _param_value_at(self, point: QPointF) -> tuple[GraphNode, ParamSpec, QRectF] | None:
+        """The node, parameter and number-field rectangle under `point` (topmost node first)."""
+        for node in reversed(list(self.document.graph.nodes.values())):
+            hit = cells.param_value_at(node, cells.node_rect(node), point)
+            if hit is not None:
+                spec, field = hit
+                return node, spec, field
+        return None
+
+    def _socket_at(self, point: QPointF) -> tuple[str, str, str] | None:
+        """The node, direction and socket key under `point` (graph coordinates)."""
+        tolerance = SOCKET_HIT / max(self._scale, 0.5)
         for node in reversed(list(self.document.graph.nodes.values())):
             rect = cells.node_rect(node)
-            for kind, centre in cells.sockets(node, rect).items():
-                if centre is not None and _distance(point, centre) <= SOCKET_HIT / max(self._scale, 0.5):
-                    return node.id, kind
+            for (direction, key), centre in cells.socket_points(node, rect).items():
+                if _distance(point, centre) <= tolerance:
+                    return node.id, direction, key
         return None
+
+    def _link_ends(self, link: Link) -> tuple[QPointF, QPointF] | None:
+        """The two socket centres a link joins (exact sockets, so multi-port nodes read right)."""
+        source = self.document.graph.nodes.get(link.source)
+        target = self.document.graph.nodes.get(link.target)
+        if source is None or target is None:
+            return None
+        start = cells.socket_point(source, cells.node_rect(source), "output", link.source_socket)
+        end = cells.socket_point(target, cells.node_rect(target), "input", link.target_socket)
+        if start is None or end is None:
+            return None
+        return start, end
 
     def _link_at(self, point: QPointF) -> Link | None:
         for link in self.document.graph.links:
-            source = self.document.graph.nodes.get(link.source)
-            target = self.document.graph.nodes.get(link.target)
-            if source is None or target is None:
+            ends = self._link_ends(link)
+            if ends is None:
                 continue
-            start = cells.sockets(source, cells.node_rect(source))["output"]
-            end = cells.sockets(target, cells.node_rect(target))["input"]
-            if start is None or end is None:
-                continue
+            start, end = ends
             path = cells.painter_path(start, end, max(40.0, abs(end.x() - start.x()) * 0.5))
             for step in range(31):
                 if _distance(point, path.pointAtPercent(step / 30)) <= LINK_HIT / max(self._scale, 0.5):
                     return link
         return None
+
+    def _links_crossing(self, start: QPointF, end: QPointF) -> list[Link]:
+        """Every wire whose painted path crosses the (straight) cut stroke."""
+        crossed: list[Link] = []
+        for link in self.document.graph.links:
+            ends = self._link_ends(link)
+            if ends is None:
+                continue
+            source, target = ends
+            path = cells.painter_path(source, target, max(40.0, abs(target.x() - source.x()) * 0.5))
+            previous = path.pointAtPercent(0.0)
+            for step in range(1, 31):
+                point = path.pointAtPercent(step / 30)
+                if _segments_cross(start, end, previous, point):
+                    crossed.append(link)
+                    break
+                previous = point
+        return crossed
 
     # --- painting ---------------------------------------------------------------------------------------------
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -180,6 +380,7 @@ class GraphCanvas(QWidget):
         self._paint_links(painter)
         self._paint_nodes(painter)
         painter.restore()
+        self._paint_cut(painter)
         self._paint_zoom(painter)
         painter.end()
 
@@ -199,18 +400,16 @@ class GraphCanvas(QWidget):
 
     def _paint_links(self, painter: QPainter) -> None:
         for link in self.document.graph.links:
-            source = self.document.graph.nodes.get(link.source)
-            target = self.document.graph.nodes.get(link.target)
-            if source is None or target is None:
+            ends = self._link_ends(link)
+            if ends is None:
                 continue
-            start = cells.sockets(source, cells.node_rect(source))["output"]
-            end = cells.sockets(target, cells.node_rect(target))["input"]
-            if start is not None and end is not None:
-                cells.paint_link(painter, start, end, link == self._selected_link)
+            start, end = ends
+            cells.paint_link(painter, start, end, link == self._selected_link or link == self._hover_link)
         if self._link_drag is not None:
-            source = self.document.graph.nodes.get(self._link_drag)
+            source_id, socket = self._link_drag
+            source = self.document.graph.nodes.get(source_id)
             if source is not None:
-                start = cells.sockets(source, cells.node_rect(source))["output"]
+                start = cells.socket_point(source, cells.node_rect(source), "output", socket)
                 if start is not None:
                     end = self._link_cursor
                     painter.setPen(QPen(theme_color("canvas_accent"), 1.6, Qt.PenStyle.DashLine))
@@ -219,15 +418,24 @@ class GraphCanvas(QWidget):
     def _paint_nodes(self, painter: QPainter) -> None:
         for node in self.document.graph.nodes.values():
             rect = cells.node_rect(node)
-            image = self._viewer_image if node.kind == "viewer" else None
+            image = self._viewer_images.get(node.id) if node.kind == "viewer" else None
             cells.paint_node(painter, node, rect, node.id == self._selected, image, self._path)
-            socket_positions = cells.sockets(node, rect)
-            has_input = self.document.graph.source_of(node.id) is not None
-            has_output = any(link.source == node.id for link in self.document.graph.links)
-            if socket_positions["input"] is not None:
-                cells.paint_socket(painter, socket_positions["input"], has_input)
-            if socket_positions["output"] is not None:
-                cells.paint_socket(painter, socket_positions["output"], has_output)
+            connected_in = {link.target_socket for link in self.document.graph.links if link.target == node.id}
+            connected_out = {link.source_socket for link in self.document.graph.links if link.source == node.id}
+            for spec in node.inputs:
+                centre = cells.socket_point(node, rect, "input", spec.key)
+                if centre is not None:
+                    cells.paint_socket(painter, centre, spec.key in connected_in, spec.type)
+            for spec in node.outputs:
+                centre = cells.socket_point(node, rect, "output", spec.key)
+                if centre is not None:
+                    cells.paint_socket(painter, centre, spec.key in connected_out, spec.type)
+
+    def _paint_cut(self, painter: QPainter) -> None:
+        if not self._cutting:
+            return
+        painter.setPen(QPen(theme_color("canvas_accent"), 1.6, Qt.PenStyle.DashLine))
+        painter.drawLine(self.world_to_screen(self._cut_start), self.world_to_screen(self._cut_current))
 
     def _paint_zoom(self, painter: QPainter) -> None:
         font = QFont(painter.font())
@@ -245,18 +453,33 @@ class GraphCanvas(QWidget):
             self._start_pan(event.position())
             return
         if event.button() == Qt.MouseButton.RightButton:
-            self._context_menu(event.position())
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self._right_press = QPointF(event.position())
+                self._cut_start = self._cut_current = world
+                self._cutting = False
+                self.update()
+            else:
+                self._context_menu(event.position())
             return
         if event.button() != Qt.MouseButton.LeftButton:
             return
         for node in reversed(list(self.document.graph.nodes.values())):
-            hit = cells.param_at(node, cells.node_rect(node), world)
+            rect = cells.node_rect(node)
+            edit = cells.param_value_at(node, rect, world)
+            if edit is not None:
+                spec, field = edit
+                self.select(node.id)
+                self.edit_param(node, spec, field)          # the number field is a button, not part of the slider
+                return
+            hit = cells.param_at(node, rect, world)
             if hit is not None:
                 spec, track = hit
                 self.select(node.id)
                 self.document.begin_gesture()
-                self._drag_param = (node.id, spec, track)
-                self.document.set_param(node.id, spec.name, cells.value_at_x(spec, track, world.x()))
+                fraction = spec.fraction(cells.value_at_x(spec, track, world.x()))
+                fine = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                self._drag_param = _ParamDrag(node.id, spec, track, world.x(), fraction, fine)
+                self.document.set_param(node.id, spec.name, spec.value_at(fraction))
                 return
         input_node = self.document.graph.input_node()
         if input_node is not None and cells.browse_rect(cells.node_rect(input_node)).contains(world):
@@ -265,16 +488,16 @@ class GraphCanvas(QWidget):
             return
         socket = self._socket_at(world)
         if socket is not None:
-            node_id, kind = socket
-            if kind == "output":
-                self._link_drag = node_id
+            node_id, direction, key = socket
+            if direction == "output":
+                self._link_drag = (node_id, key)
             else:
-                link = self.document.graph.incoming(node_id)
-                if link is not None:
+                link = self.document.graph.incoming(node_id, key)
+                if link is not None:                       # grab the wire by its input end and re-route it
                     self._link_gesture = True
                     self.document.begin_gesture()
-                    self.document.disconnect(node_id)
-                    self._link_drag = link.source
+                    self.document.disconnect(node_id, key)
+                    self._link_drag = (link.source, link.source_socket)
             self._link_cursor = world
             self.update()
             return
@@ -290,6 +513,9 @@ class GraphCanvas(QWidget):
             self.select(node.id)
             self._drag_node = node.id
             self._drag_offset = QPointF(world.x() - node.x, world.y() - node.y)
+            self._node_drag_start = QPointF(event.position())
+            self._drag_moved = False
+            self._hover_link = None
             self.document.begin_gesture()
             return
         self.select(None)
@@ -304,14 +530,27 @@ class GraphCanvas(QWidget):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         position = event.position()
         world = self.screen_to_world(position)
+        if self._right_press is not None:
+            travelled = (position - self._right_press).manhattanLength()
+            if not self._cutting and travelled >= QApplication.startDragDistance():
+                self._cutting = True
+            if self._cutting:
+                self._cut_current = world
+                self.update()
+            return
         if self._drag_param is not None:
-            node_id, spec, track = self._drag_param
-            self.document.set_param(node_id, spec.name, cells.value_at_x(spec, track, world.x()))
+            self._move_param(world.x(), bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
             return
         if self._drag_node is not None:
+            if (position - self._node_drag_start).manhattanLength() >= QApplication.startDragDistance():
+                self._drag_moved = True
             node = self.document.graph.nodes.get(self._drag_node)
             if node is not None:
                 self.document.move_node(node.id, world.x() - self._drag_offset.x(), world.y() - self._drag_offset.y())
+            candidate = self._splice_candidate(self._drag_node, world)
+            if candidate != self._hover_link:
+                self._hover_link = candidate
+                self.update()
             return
         if self._link_drag is not None:
             self._link_cursor = world
@@ -321,15 +560,55 @@ class GraphCanvas(QWidget):
             delta = position - self._pan_start
             self._offset = self._offset_start + delta
             self.update()
+            return
+        over_value = self._param_value_at(world) is not None
+        self.setCursor(Qt.CursorShape.IBeamCursor if over_value else Qt.CursorShape.ArrowCursor)
+
+    def _move_param(self, world_x: float, fine: bool) -> None:
+        """Drag the active slider; Ctrl re-anchors it and then moves ten times more slowly."""
+        drag = self._drag_param
+        if drag is None:
+            return
+        node = self.document.graph.nodes.get(drag.node_id)
+        if node is None:
+            return
+        if fine != drag.fine:                              # Ctrl pressed / released mid-drag: continue from here
+            drag.anchor_x = world_x
+            drag.anchor_fraction = drag.spec.fraction(float(node.params.get(drag.spec.name, drag.spec.default)))
+            drag.fine = fine
+        width = max(1.0, drag.track.width())
+        fraction = drag.anchor_fraction + (world_x - drag.anchor_x) / width * (FINE_SLIDER if fine else 1.0)
+        clamped = min(1.0, max(0.0, fraction))
+        if clamped != fraction:                            # run into an end: reversing responds at once
+            drag.anchor_x = world_x
+            drag.anchor_fraction = clamped
+        self.document.set_param(drag.node_id, drag.spec.name, drag.spec.value_at(clamped))
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.RightButton and self._right_press is not None:
+            press = self._right_press
+            self._right_press = None
+            if self._cutting:
+                self._cutting = False
+                self._cut_links(self.screen_to_world(press), self.screen_to_world(event.position()))
+                self.update()
+            else:
+                self._context_menu(press)
+            return
         if self._drag_param is not None:
             self.document.end_gesture()
             self._drag_param = None
             return
         if self._drag_node is not None:
-            self.document.end_gesture()
+            node_id = self._drag_node
+            moved = self._drag_moved
             self._drag_node = None
+            self._drag_moved = False
+            self._hover_link = None
+            if moved:
+                self._finish_node_drag(node_id, self.screen_to_world(event.position()))
+            self.update()
+            self.document.end_gesture()
             return
         if self._link_drag is not None:
             world = self.screen_to_world(event.position())
@@ -340,24 +619,94 @@ class GraphCanvas(QWidget):
             self.unsetCursor()
 
     def _finish_link(self, world: QPointF) -> None:
-        source = self._link_drag
+        drag = self._link_drag
         self._link_drag = None
-        target = self._node_at(world)
-        if source is not None and target is not None and target.id != source:
-            try:
-                self.document.connect(source, target.id)
-            except ValueError as exc:
-                self.status.emit(str(exc))
+        if drag is not None:
+            source_id, source_socket = drag
+            drop = self._socket_at(world)
+            if drop is not None and drop[1] == "input":
+                target_id, target_socket = drop[0], drop[2]
+            else:
+                target = self._node_at(world)
+                target_id = target.id if target is not None else None
+                target_socket = self._best_input(target, source_id, source_socket) if target is not None else None
+            if target_id is not None and target_id != source_id and target_socket is not None:
+                try:
+                    self.document.connect(source_id, target_id, source_socket, target_socket)
+                except ValueError as exc:
+                    self.status.emit(str(exc))
+            elif target_id is not None and target_id != source_id:
+                self.status.emit("That node has no compatible input socket")
         if self._link_gesture:
             self.document.end_gesture()
             self._link_gesture = False
         self.update()
 
+    def _best_input(self, target: GraphNode, source_id: str, source_socket: str) -> str | None:
+        """The input socket a wire from `source_id` should land on when dropped on the node body.
+
+        The first *free* compatible input wins (so a Mix node takes the foreground, then the
+        background); with every required input already wired, the primary input is replaced.
+        """
+        source = self.document.graph.nodes.get(source_id)
+        output = source.spec.output(source_socket) if source is not None else None
+        if output is None:
+            return None
+        compatible = [spec for spec in target.inputs if sockets_compatible(output.type, spec.type)]
+        if not compatible:
+            return None
+        for spec in compatible:
+            if self.document.graph.incoming(target.id, spec.key) is None:
+                return spec.key
+        return compatible[0].key
+
+    def _splice_candidate(self, node_id: str, world: QPointF) -> Link | None:
+        """The wire that dropping this node at `world` would splice it into, if any."""
+        node = self.document.graph.nodes.get(node_id)
+        if node is None or not node.spec.splices_into_a_wire:
+            return None
+        if self.document.graph.source_of(node_id) is not None:
+            return None
+        hit = self._node_at(world)
+        if hit is not None and hit.id != node_id:
+            return None
+        link = self._link_at(world)
+        if link is None or node_id in (link.source, link.target):
+            return None
+        return link
+
+    def _finish_node_drag(self, node_id: str, world: QPointF) -> None:
+        """Splice a just-dropped, still-unwired node into the wire under the pointer (one drag gesture)."""
+        link = self._splice_candidate(node_id, world)
+        if link is None:
+            return
+        if self.document.splice_on_link(link, node_id):
+            self.select(node_id)
+        else:
+            self.status.emit("Could not insert that node on the link")
+
+    def _cut_links(self, start: QPointF, end: QPointF) -> int:
+        """Cut every wire the stroke crosses in one undo step; returns how many were cut."""
+        links = self._links_crossing(start, end)
+        if not links:
+            self.status.emit("No links cut")
+            return 0
+        count = self.document.remove_links(links)
+        if self._selected_link in links:
+            self._selected_link = None
+        self.status.emit(f"Cut {count} link{'s' if count != 1 else ''}")
+        return count
+
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             world = self.screen_to_world(event.position())
+            target = self._param_value_at(world)
+            if target is not None:
+                self.select(target[0].id)
+                self.edit_param(*target)
+                return
             if self._node_at(world) is None:
-                self.add_requested.emit()
+                self.add_requested.emit(world)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         steps = event.angleDelta().y() / 120.0
@@ -381,7 +730,11 @@ class GraphCanvas(QWidget):
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_selected()
         elif key == Qt.Key.Key_Escape:
-            if self._link_drag is not None:
+            if self._right_press is not None:
+                self._right_press = None
+                self._cutting = False
+                self.update()
+            elif self._link_drag is not None:
                 self._link_drag = None
                 if self._link_gesture:
                     self.document.end_gesture()
@@ -406,15 +759,16 @@ class GraphCanvas(QWidget):
             self.select(node.id)
             if node.removable:
                 menu.addAction("Duplicate", self.duplicate_selected)
+            if self.document.can_remove(node.id):
                 menu.addAction("Delete", self.delete_selected)
-            else:
+            elif not node.removable or node.kind == "viewer":
                 action = menu.addAction(f"The {node.title} node cannot be deleted")
                 action.setEnabled(False)
         elif link is not None:
             menu.addAction("Delete link", lambda: self._delete_link(link))
         else:
-            menu.addAction("Add node…", self.add_requested.emit)
-        menu.exec(position.toPoint())
+            menu.addAction("Add node…", lambda: self.add_requested.emit(world))
+        menu.exec(self.mapToGlobal(position.toPoint()))
 
     def _delete_link(self, link: Link) -> None:
         if self.document.remove_link(link):
@@ -424,6 +778,29 @@ class GraphCanvas(QWidget):
 
 def _distance(a: QPointF, b: QPointF) -> float:
     return math.hypot(a.x() - b.x(), a.y() - b.y())
+
+
+def _segments_cross(a: QPointF, b: QPointF, c: QPointF, d: QPointF) -> bool:
+    """Whether segment a–b crosses segment c–d (a shared endpoint counts as a cut)."""
+    def side(origin: QPointF, first: QPointF, second: QPointF) -> float:
+        return ((first.x() - origin.x()) * (second.y() - origin.y())
+                - (first.y() - origin.y()) * (second.x() - origin.x()))
+
+    d1, d2 = side(c, d, a), side(c, d, b)
+    d3, d4 = side(a, b, c), side(a, b, d)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+        return True
+    return (_on_segment(c, d, a) or _on_segment(c, d, b)
+            or _on_segment(a, b, c) or _on_segment(a, b, d))
+
+
+def _on_segment(a: QPointF, b: QPointF, point: QPointF) -> bool:
+    """Whether `point` lies on the line through a–b and between them (within a small tolerance)."""
+    cross = (b.x() - a.x()) * (point.y() - a.y()) - (b.y() - a.y()) * (point.x() - a.x())
+    if abs(cross) > 1e-9:
+        return False
+    return (min(a.x(), b.x()) - 1e-9 <= point.x() <= max(a.x(), b.x()) + 1e-9
+            and min(a.y(), b.y()) - 1e-9 <= point.y() <= max(a.y(), b.y()) + 1e-9)
 
 
 __all__ = ["GraphCanvas", "MIN_SCALE", "MAX_SCALE"]

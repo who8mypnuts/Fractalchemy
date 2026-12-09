@@ -46,8 +46,7 @@ class CompositorSaveDialog(QDialog):
         self.path_edit.setPlaceholderText("Where to save the composite")
         self.browse.clicked.connect(self._browse)
         self.format_box.currentIndexChanged.connect(self._on_format_changed)
-        for widget in (self.depth, self.quality):
-            widget.currentIndexChanged.connect(self._refresh)
+        self.depth.currentIndexChanged.connect(self._refresh)
         self.quality.valueChanged.connect(self._refresh)
         for box in (self.lossless, self.transparent):
             box.toggled.connect(self._refresh)

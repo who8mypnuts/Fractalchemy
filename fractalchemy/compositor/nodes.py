@@ -1,26 +1,28 @@
-"""The node kinds and their pure-numpy processors.
+"""The compositor's node registry: typed sockets, parameters and pure-numpy processors.
 
-Phase 1 ships one input, five point-wise (or one kernel) grading nodes and one viewer:
+Every node kind declares typed **inputs** and **outputs**.  A value travelling on a wire is one of:
 
-===========  ==========================================================  ==============================
-kind         parameters                                                  operation (linear float32)
-===========  ==========================================================  ==============================
-`exposure`   `gain` 0.05–8, default 1 (log-scaled slider)                 RGB × gain
-`gamma`      `exponent` 0.2–5, default 1                                  RGB ** (1 / exponent)
-`contrast`   `amount` 0–3, default 1 (pivot 0.5, linear light)           0.5 + (RGB − 0.5) × amount
-`saturation` `amount` 0–3, default 1 (Rec.709 luma)                      lum + (RGB − lum) × amount
-`blur`       `radius` 0–25 px, default 0 (Gaussian)                       Gaussian blur in premultiplied space
-===========  ==========================================================  ==============================
+================  ==============================================  =============================
+socket type       array shape                                     meaning
+================  ==============================================  =============================
+``image``         ``(H, W, 4)`` float32                           linear, straight-alpha RGBA
+``mask``          ``(H, W)`` float32                              matte, 0..1
+``scalar``        ``(H, W)`` float32                              generic single-channel field
+``depth``         ``(H, W)`` float32                              Z distance
+``vector``        ``(H, W, C)`` float32                           motion vectors / UV map
+``color``         ``(4,)`` float32                                a constant RGBA colour
+================  ==============================================  =============================
 
-`input` and `viewer` carry no parameters.  Every processor takes and returns a `(H, W, 4)` float32
-straight-alpha image; alpha is left alone (blur handles it explicitly so transparent edges do not
-darken).
+The legacy 1-in / 1-out image nodes keep the socket keys ``input`` / ``output`` so older graphs,
+presets and callers continue to work unchanged.  The module below stays Qt-free; the UI reads the
+same registry to lay out ports, parameters and the searchable Add popup.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from enum import StrEnum
+from typing import Any, Callable
 
 import numpy as np
 from scipy import ndimage
@@ -28,143 +30,2732 @@ from scipy import ndimage
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
 
+# --- model ----------------------------------------------------------------------------------------------------
+class SocketType(StrEnum):
+    """The kinds of value a port can carry."""
+    IMAGE = "image"
+    MASK = "mask"
+    SCALAR = "scalar"
+    DEPTH = "depth"
+    VECTOR = "vector"
+    COLOR = "color"
+
+
+@dataclass(frozen=True)
+class SocketSpec:
+    """One input or output port of a node kind.
+
+    Attributes:
+        key: Stable socket identifier within the node (stored on every link).
+        label: Short text shown beside the port.
+        type: The value type carried.
+        required: Whether evaluation needs this input.
+        variadic: Whether the port accepts several links (reserved; most nodes are fixed).
+        default: Value used when an optional input is unconnected.
+    """
+    key: str
+    label: str
+    type: SocketType = SocketType.IMAGE
+    required: bool = True
+    variadic: bool = False
+    default: Any = None
+
+
 @dataclass(frozen=True)
 class ParamSpec:
     """One editable parameter of a node kind.
 
+    ``kind`` selects the editor: ``float`` (slider), ``int``, ``bool``, ``enum`` (``choices``),
+    ``color`` (hex string), ``text`` or ``file``.  Numeric parameters share the slider / typed-value
+    machinery; the others are edited in the Selected Node panel.
+
     Attributes:
         name: The parameter key stored in the graph.
         label: The text painted in the node.
-        minimum: Lowest accepted value.
-        maximum: Highest accepted value.
+        minimum: Lowest accepted value (numeric kinds).
+        maximum: Highest accepted value (numeric kinds).
         default: Value of a fresh node.
-        log: Whether the slider is logarithmic (exposure).
+        log: Whether the slider is logarithmic.
         step: A single arrow-key / fine step.
-        suffix: Text after the value (` px`).
+        suffix: Text after the value (`` px``).
+        kind: Editor kind (see above).
+        choices: The labels of an ``enum`` parameter.
     """
     name: str
     label: str
-    minimum: float
-    maximum: float
-    default: float
+    minimum: float = 0.0
+    maximum: float = 1.0
+    default: Any = 0.0
     log: bool = False
     step: float = 0.01
     suffix: str = ""
+    kind: str = "float"
+    choices: tuple[str, ...] = ()
 
-    def clamp(self, value: float) -> float:
-        """`value` inside this parameter's range."""
-        return float(min(self.maximum, max(self.minimum, value)))
+    def clamp(self, value: Any) -> Any:
+        """`value` coerced to this parameter's kind and range."""
+        if self.kind == "bool":
+            return bool(value)
+        if self.kind == "enum":
+            text = str(value)
+            return text if text in self.choices else self.default
+        if self.kind == "color":
+            return _normalise_colour(value, str(self.default))
+        if self.kind in ("text", "file"):
+            return "" if value is None else str(value)
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float(self.default)
+        number = min(float(self.maximum), max(float(self.minimum), number))
+        if self.kind == "int":
+            return int(round(number))
+        return number
 
-    def fraction(self, value: float) -> float:
-        """Where `value` sits on the slider, 0..1 (logarithmic for `log`)."""
-        v = self.clamp(value)
+    def numeric(self) -> bool:
+        """Whether this parameter uses the slider / typed-number editor."""
+        return self.kind in ("float", "int")
+
+    def fraction(self, value: Any) -> float:
+        """Where `value` sits on the slider, 0..1 (logarithmic when `log`)."""
+        v = float(self.clamp(value))
         if self.log:
-            return float((np.log(v) - np.log(self.minimum)) / (np.log(self.maximum) - np.log(self.minimum)))
-        return float((v - self.minimum) / (self.maximum - self.minimum))
+            lo, hi = float(np.log(self.minimum)), float(np.log(self.maximum))
+            return float((np.log(v) - lo) / (hi - lo))
+        return float((v - float(self.minimum)) / (float(self.maximum) - float(self.minimum)))
 
-    def value_at(self, fraction: float) -> float:
+    def value_at(self, fraction: float) -> Any:
         """The value at slider `fraction`, 0..1."""
         f = min(1.0, max(0.0, float(fraction)))
         if self.log:
-            return float(np.exp(np.log(self.minimum) + f * (np.log(self.maximum) - np.log(self.minimum))))
-        return float(self.minimum + f * (self.maximum - self.minimum))
+            raw = float(np.exp(np.log(self.minimum) + f * (np.log(self.maximum) - np.log(self.minimum))))
+        else:
+            raw = float(self.minimum) + f * (float(self.maximum) - float(self.minimum))
+        return int(round(raw)) if self.kind == "int" else raw
+
+    def format(self, value: Any) -> str:
+        """The compact text painted in the node."""
+        if self.kind == "bool":
+            return "On" if value else "Off"
+        if self.kind == "color":
+            return str(value)
+        if self.kind in ("enum", "text", "file"):
+            return str(value)
+        return f"{float(value):.2f}{self.suffix}"
 
 
 @dataclass(frozen=True)
 class NodeKind:
-    """A kind of node: its title, parameters and whether it can be removed.
+    """A kind of node: its title, category, ports and parameters.
 
     Attributes:
         key: Identifier stored in the graph.
         title: Text shown in the node header.
+        category: Grouping in the Add popup.
         params: Editable parameters, in display order.
-        removable: False for the single input and viewer.
+        inputs: Input ports, in display order.
+        outputs: Output ports, in display order.
+        removable: False for the source Input; Output nodes are protected while only one exists.
+        description: One line shown in the Add popup.
+        keywords: Extra search terms.
     """
     key: str
     title: str
+    category: str = "Grade"
     params: tuple[ParamSpec, ...] = ()
+    inputs: tuple[SocketSpec, ...] = (SocketSpec("input", "Image", SocketType.IMAGE),)
+    outputs: tuple[SocketSpec, ...] = (SocketSpec("output", "Image", SocketType.IMAGE),)
     removable: bool = True
+    description: str = ""
+    keywords: tuple[str, ...] = ()
+
+    @property
+    def splices_into_a_wire(self) -> bool:
+        """Whether the node can be inserted inline on one image wire."""
+        return (self.removable and len(self.inputs) == 1 and len(self.outputs) == 1
+                and self.inputs[0].type is SocketType.IMAGE and self.outputs[0].type is SocketType.IMAGE
+                and not self.inputs[0].variadic)
+
+    def input(self, key: str) -> SocketSpec | None:
+        """The input socket named `key`."""
+        return next((spec for spec in self.inputs if spec.key == key), None)
+
+    def output(self, key: str) -> SocketSpec | None:
+        """The output socket named `key`."""
+        return next((spec for spec in self.outputs if spec.key == key), None)
 
 
-GRADING_KINDS: tuple[NodeKind, ...] = (
-    NodeKind("exposure", "Exposure", (ParamSpec("gain", "Gain", 0.05, 8.0, 1.0, log=True, step=0.02),)),
-    NodeKind("gamma", "Gamma", (ParamSpec("exponent", "Exponent", 0.2, 5.0, 1.0, step=0.01),)),
-    NodeKind("contrast", "Contrast", (ParamSpec("amount", "Amount", 0.0, 3.0, 1.0, step=0.01),)),
-    NodeKind("saturation", "Saturation", (ParamSpec("amount", "Amount", 0.0, 3.0, 1.0, step=0.01),)),
-    NodeKind("blur", "Blur", (ParamSpec("radius", "Radius", 0.0, 25.0, 0.0, step=0.25, suffix=" px"),)),
+IMAGE_IN = SocketSpec("input", "Image", SocketType.IMAGE)
+IMAGE_OUT = SocketSpec("output", "Image", SocketType.IMAGE)
+MASK_IN = SocketSpec("mask", "Mask", SocketType.MASK)
+VALUE_IN = SocketSpec("input", "Value", SocketType.SCALAR)
+VALUE_OUT = SocketSpec("output", "Value", SocketType.SCALAR)
+MASK_OUT = SocketSpec("output", "Mask", SocketType.MASK)
+MATTE_OUT = SocketSpec("matte", "Matte", SocketType.MASK)
+
+
+# --- parameter / socket helpers -------------------------------------------------------------------------------
+def _f(name: str, label: str, lo: float, hi: float, default: float, **kw) -> ParamSpec:
+    return ParamSpec(name, label, lo, hi, default, **kw)
+
+
+def _i(name: str, label: str, lo: int, hi: int, default: int, **kw) -> ParamSpec:
+    return ParamSpec(name, label, lo, hi, int(default), kind="int", **kw)
+
+
+def _b(name: str, label: str, default: bool = False) -> ParamSpec:
+    return ParamSpec(name, label, 0.0, 1.0, bool(default), kind="bool")
+
+
+def _e(name: str, label: str, choices: tuple[str, ...], default: str | None = None) -> ParamSpec:
+    return ParamSpec(name, label, 0.0, len(choices) - 1.0, default or choices[0], kind="enum", choices=choices)
+
+
+def _c(name: str, label: str, default: str) -> ParamSpec:
+    return ParamSpec(name, label, 0.0, 1.0, default, kind="color")
+
+
+def _t(name: str, label: str, default: str = "") -> ParamSpec:
+    return ParamSpec(name, label, 0.0, 1.0, default, kind="text")
+
+
+def _file(name: str, label: str, default: str = "") -> ParamSpec:
+    return ParamSpec(name, label, 0.0, 1.0, default, kind="file")
+
+
+def _image_node(key: str, title: str, category: str, params=(), inputs=(IMAGE_IN,), outputs=(IMAGE_OUT,),
+                **kw) -> NodeKind:
+    if isinstance(params, ParamSpec):
+        params = (params,)
+    if isinstance(inputs, SocketSpec):
+        inputs = (inputs,)
+    if isinstance(outputs, SocketSpec):
+        outputs = (outputs,)
+    return NodeKind(key, title, category, tuple(params), tuple(inputs), tuple(outputs), **kw)
+
+
+BLEND_MODES: tuple[str, ...] = ("Over", "Add", "Subtract", "Multiply", "Screen", "Overlay", "Soft Light",
+                                "Hard Light", "Difference", "Exclusion", "Min", "Max", "Divide", "Colour Dodge",
+                                "Colour Burn")
+
+
+# --- definitions ----------------------------------------------------------------------------------------------
+_DEFINITIONS: tuple[NodeKind, ...] = (
+    # --- sources ----------------------------------------------------------------------------------------------
+    NodeKind("input", "Input", "Source", (), outputs=(IMAGE_OUT,), removable=False,
+             description="The source image from disk"),
+    NodeKind("viewer", "Output", "Output", (), inputs=(IMAGE_IN,), outputs=(), removable=False,
+             description="A viewer showing the composite"),
+    _image_node("color", "Color", "Source", (_c("color", "Colour", "#808080"), _f("alpha", "Alpha", 0, 1, 1)),
+                inputs=(), description="A solid colour"),
+    _image_node("gradient", "Gradient", "Source", (
+        _e("type", "Type", ("Linear", "Radial", "Angular", "Diamond")),
+        _c("color1", "Start", "#000000"), _c("color2", "End", "#ffffff"),
+        _f("angle", "Angle", -180, 180, 0), _f("center_x", "Center X", 0, 1, 0.5),
+        _f("center_y", "Center Y", 0, 1, 0.5)), inputs=(), description="A linear or radial ramp"),
+    _image_node("checker", "Checker", "Source", (
+        _i("size", "Size", 2, 400, 32, suffix=" px"), _c("color1", "Colour A", "#202020"),
+        _c("color2", "Colour B", "#d0d0d0")), inputs=(), description="A checkerboard"),
+    _image_node("grid", "Grid", "Source", (
+        _i("size", "Size", 2, 400, 40, suffix=" px"), _i("thickness", "Thickness", 1, 40, 1),
+        _c("color1", "Background", "#101010"), _c("color2", "Line", "#e0e0e0")), inputs=(),
+        description="A grid of lines"),
+    NodeKind("noise", "Noise", "Source", (
+        _e("type", "Type", ("Fractal", "White", "Turbulence")), _f("scale", "Scale", 1, 400, 40),
+        _f("detail", "Detail", 0, 8, 2, step=0.1), _i("seed", "Seed", 0, 9999, 0),
+        _f("contrast", "Contrast", 0, 3, 1)), inputs=(),
+        outputs=(IMAGE_OUT, SocketSpec("value", "Value", SocketType.SCALAR)),
+        description="Procedural noise"),
+    NodeKind("voronoi", "Voronoi", "Source", (
+        _f("scale", "Scale", 2, 80, 12, step=0.1), _i("seed", "Seed", 0, 9999, 0),
+        _f("jitter", "Jitter", 0, 1, 1)), inputs=(),
+        outputs=(IMAGE_OUT, SocketSpec("value", "Value", SocketType.SCALAR)),
+        description="Cellular texture"),
+    NodeKind("wave", "Wave", "Source", (
+        _f("scale", "Scale", 1, 500, 60, step=1), _f("amplitude", "Amplitude", 0, 2, 1),
+        _e("direction", "Direction", ("Horizontal", "Vertical", "Radial")),
+        _f("phase", "Phase", -180, 180, 0)), inputs=(),
+        outputs=(IMAGE_OUT, SocketSpec("value", "Value", SocketType.SCALAR)),
+        description="A sine pattern"),
+    _image_node("bricks", "Bricks", "Source", (
+        _i("size", "Size", 4, 400, 60, suffix=" px"), _i("mortar", "Mortar", 0, 40, 4),
+        _c("color1", "Brick", "#8a4b3a"), _c("color2", "Mortar", "#d8d0c0")), inputs=(),
+        description="A brick pattern"),
+    NodeKind("shape", "Shape", "Source", (
+        _e("shape", "Shape", ("Rectangle", "Ellipse")), _f("width", "Width", 0, 2, 0.6),
+        _f("height", "Height", 0, 2, 0.6), _f("center_x", "Center X", 0, 1, 0.5),
+        _f("center_y", "Center Y", 0, 1, 0.5), _f("feather", "Feather", 0, 200, 0),
+        _c("color", "Colour", "#ffffff")), inputs=(),
+        outputs=(IMAGE_OUT, MATTE_OUT), description="A rectangular or elliptical shape"),
+    _image_node("read_image", "Read Image", "Source", (_file("path", "File"),), inputs=(),
+                description="A second image from disk"),
+    NodeKind("constant_mask", "Constant Mask", "Mask", (_f("value", "Value", 0, 1, 1),), inputs=(),
+             outputs=(MASK_OUT,), description="A uniform matte"),
+    NodeKind("noise_mask", "Noise Mask", "Mask", (
+        _f("scale", "Scale", 1, 400, 40), _f("detail", "Detail", 0, 8, 2, step=0.1),
+        _i("seed", "Seed", 0, 9999, 0)), inputs=(), outputs=(MASK_OUT,), description="A procedural matte"),
+    NodeKind("time", "Time", "Utility", (_i("frame", "Frame", 0, 100000, 1),), inputs=(),
+             outputs=(VALUE_OUT,), description="The current frame as a value"),
+    _image_node("color_ramp", "Colour Ramp", "Source", (
+        _c("color1", "Start", "#000000"), _c("color2", "End", "#ffffff")),
+        inputs=(VALUE_IN,), description="Map a value through a colour ramp"),
+
+    # --- colour ----------------------------------------------------------------------------------------------
+    _image_node("exposure", "Exposure", "Colour", (_f("gain", "Gain", 0.05, 8.0, 1.0, log=True, step=0.02),),
+                keywords=("brightness",)),
+    _image_node("gamma", "Gamma", "Colour", (_f("exponent", "Exponent", 0.2, 5.0, 1.0),), keywords=("curve",)),
+    _image_node("contrast", "Contrast", "Colour", (
+        _f("amount", "Amount", 0.0, 3.0, 1.0), _f("pivot", "Pivot", 0.0, 1.0, 0.5))),
+    _image_node("saturation", "Saturation", "Colour", (_f("amount", "Amount", 0.0, 3.0, 1.0),),
+                keywords=("desaturate", "vibrance")),
+    _image_node("brightness", "Brightness", "Colour", (_f("offset", "Offset", -1.0, 1.0, 0.0),)),
+    _image_node("levels", "Levels", "Colour", (
+        _f("black", "Black", 0.0, 1.0, 0.0), _f("white", "White", 0.0, 1.0, 1.0),
+        _f("gamma", "Gamma", 0.1, 4.0, 1.0), _i("channel", "Channel", 0, 4, 0)),
+        keywords=("black point", "white point")),
+    _image_node("curves", "Curves", "Colour", (
+        _f("black", "Black", 0.0, 1.0, 0.0), _f("shadows", "Shadows", 0.0, 1.0, 0.25),
+        _f("midtones", "Midtones", 0.0, 1.0, 0.5), _f("highlights", "Highlights", 0.0, 1.0, 0.75),
+        _f("white", "White", 0.0, 1.0, 1.0)), keywords=("tone curve", "s curve")),
+    _image_node("hue_saturation", "Hue / Saturation", "Colour", (
+        _f("hue", "Hue", -180, 180, 0), _f("saturation", "Saturation", 0, 3, 1),
+        _f("value", "Value", 0, 3, 1)), keywords=("hsv", "hsl")),
+    _image_node("hue_shift", "Hue Shift", "Colour", (_f("degrees", "Degrees", -180, 180, 0),)),
+    _image_node("color_balance", "Colour Balance", "Colour", (
+        _f("lift_r", "Lift R", -0.5, 0.5, 0), _f("lift_g", "Lift G", -0.5, 0.5, 0),
+        _f("lift_b", "Lift B", -0.5, 0.5, 0), _f("slope_r", "Slope R", 0, 2, 1),
+        _f("slope_g", "Slope G", 0, 2, 1), _f("slope_b", "Slope B", 0, 2, 1)),
+        keywords=("lift", "slope", "grading")),
+    _image_node("white_balance", "White Balance", "Colour", (
+        _f("temperature", "Temperature", -1, 1, 0), _f("tint", "Tint", -1, 1, 0))),
+    _image_node("cdl", "CDL", "Colour", (
+        _f("slope", "Slope", 0, 4, 1), _f("offset", "Offset", -1, 1, 0),
+        _f("power", "Power", 0.1, 4, 1), _f("saturation", "Saturation", 0, 3, 1)),
+        keywords=("asc", "grade")),
+    _image_node("channel_mixer", "Channel Mixer", "Colour", (
+        _f("rr", "R ← R", 0, 2, 1), _f("rg", "R ← G", 0, 2, 0), _f("rb", "R ← B", 0, 2, 0),
+        _f("gr", "G ← R", 0, 2, 0), _f("gg", "G ← G", 0, 2, 1), _f("gb", "G ← B", 0, 2, 0),
+        _f("br", "B ← R", 0, 2, 0), _f("bg", "B ← G", 0, 2, 0), _f("bb", "B ← B", 0, 2, 1))),
+    _image_node("invert", "Invert", "Colour", (
+        _e("channels", "Channels", ("RGB", "Alpha", "RGB and Alpha"))),
+        keywords=("negate",)),
+    _image_node("posterize", "Posterize", "Colour", (_i("levels", "Levels", 2, 64, 8),)),
+    _image_node("threshold", "Threshold", "Colour", (
+        _f("threshold", "Threshold", 0, 1, 0.5), _f("softness", "Softness", 0, 1, 0))),
+    _image_node("solarize", "Solarize", "Colour", (_f("threshold", "Threshold", 0, 1, 0.5),)),
+    _image_node("tint", "Tint", "Colour", (
+        _c("color", "Colour", "#c08060"), _f("amount", "Amount", 0, 1, 0.5))),
+    _image_node("vibrance", "Vibrance", "Colour", (_f("amount", "Amount", -1, 2, 0.5),)),
+    _image_node("split_toning", "Split Toning", "Colour", (
+        _c("shadow", "Shadow", "#304060"), _c("highlight", "Highlight", "#e0b080"),
+        _f("balance", "Balance", 0, 1, 0.5), _f("amount", "Amount", 0, 1, 1))),
+    _image_node("desaturate", "Desaturate", "Colour", (
+        _e("mode", "Mode", ("Luma (Rec.709)", "Average", "Max", "Min")),
+        _f("amount", "Amount", 0, 1, 1)), keywords=("black and white", "monochrome")),
+    _image_node("gradient_map", "Gradient Map", "Colour", (
+        _c("color1", "Low", "#000000"), _c("color2", "High", "#ffffff"),
+        _f("amount", "Amount", 0, 1, 1))),
+    _image_node("clamp", "Clamp", "Colour", (
+        _f("minimum", "Minimum", 0, 1, 0), _f("maximum", "Maximum", 0, 1, 1),
+        _f("softness", "Softness", 0, 1, 0))),
+    _image_node("tonemap", "Tonemap", "Colour", (
+        _e("mode", "Mode", ("Reinhard", "Filmic", "Exponential")),
+        _f("exposure", "Exposure", -5, 5, 0)), keywords=("hdr",)),
+    _image_node("color_space", "Colour Space", "Colour", (
+        _e("mode", "Mode", ("sRGB → linear", "Linear → sRGB"))),
+        keywords=("gamma", "srgb")),
+    _image_node("false_color", "False Colour", "Colour", (), keywords=("exposure check", "zebra")),
+    _image_node("bleach_bypass", "Bleach Bypass", "Colour", (_f("amount", "Amount", 0, 1, 1),)),
+    _image_node("color_suppress", "Colour Suppress", "Colour", (
+        _f("hue", "Hue", -180, 180, 120), _f("amount", "Amount", 0, 1, 1))),
+
+    # --- channels ---------------------------------------------------------------------------------------------
+    NodeKind("separate_rgba", "Separate RGBA", "Channels", (), inputs=(IMAGE_IN,),
+             outputs=(SocketSpec("r", "R", SocketType.SCALAR), SocketSpec("g", "G", SocketType.SCALAR),
+                      SocketSpec("b", "B", SocketType.SCALAR), SocketSpec("a", "A", SocketType.SCALAR)),
+             description="Split an image into four value outputs"),
+    NodeKind("combine_rgba", "Combine RGBA", "Channels", (),
+             inputs=(SocketSpec("r", "R", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("g", "G", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("b", "B", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("a", "A", SocketType.SCALAR, False, default=1.0)),
+             outputs=(IMAGE_OUT,), description="Pack four value inputs into an image"),
+    NodeKind("separate_rgb", "Separate RGB", "Channels", (), inputs=(IMAGE_IN,),
+             outputs=(SocketSpec("r", "R", SocketType.SCALAR), SocketSpec("g", "G", SocketType.SCALAR),
+                      SocketSpec("b", "B", SocketType.SCALAR)), description="Split the colour channels"),
+    NodeKind("combine_rgb", "Combine RGB", "Channels", (),
+             inputs=(SocketSpec("r", "R", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("g", "G", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("b", "B", SocketType.SCALAR, False, default=0.0)),
+             outputs=(IMAGE_OUT,), description="Pack three value inputs into an image"),
+    NodeKind("separate_hsva", "Separate HSVA", "Channels", (), inputs=(IMAGE_IN,),
+             outputs=(SocketSpec("h", "H", SocketType.SCALAR), SocketSpec("s", "S", SocketType.SCALAR),
+                      SocketSpec("v", "V", SocketType.SCALAR), SocketSpec("a", "A", SocketType.SCALAR)),
+             description="Split HSV and alpha"),
+    NodeKind("combine_hsva", "Combine HSVA", "Channels", (),
+             inputs=(SocketSpec("h", "H", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("s", "S", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("v", "V", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("a", "A", SocketType.SCALAR, False, default=1.0)),
+             outputs=(IMAGE_OUT,), description="Pack HSV and alpha"),
+    _image_node("shuffle", "Shuffle", "Channels", (
+        _e("r", "R from", ("R", "G", "B", "A", "Luma", "0", "1")),
+        _e("g", "G from", ("R", "G", "B", "A", "Luma", "0", "1"), "G"),
+        _e("b", "B from", ("R", "G", "B", "A", "Luma", "0", "1"), "B"),
+        _e("a", "A from", ("R", "G", "B", "A", "Luma", "0", "1"), "A")),
+        keywords=("channel copy",)),
+    _image_node("set_alpha", "Set Alpha", "Channels", (), inputs=(IMAGE_IN, MASK_IN),
+                description="Replace alpha from a matte"),
+    NodeKind("alpha_from_luma", "Alpha from Luma", "Channels", (), inputs=(IMAGE_IN,),
+             outputs=(IMAGE_OUT, MATTE_OUT), description="Derive a matte from luminance"),
+    _image_node("invert_alpha", "Invert Alpha", "Channels", ()),
+    _image_node("premultiply", "Premultiply", "Channels", ()),
+    _image_node("unpremultiply", "Unpremultiply", "Channels", ()),
+    _image_node("copy_alpha", "Copy Alpha", "Channels", (), inputs=(IMAGE_IN, SocketSpec("source", "Source", SocketType.IMAGE))),
+    _image_node("copy_rgb", "Copy RGB", "Channels", (), inputs=(IMAGE_IN, SocketSpec("source", "Source", SocketType.IMAGE))),
+    _image_node("channel_boolean", "Channel Boolean", "Channels", (
+        _e("operation", "Operation", ("Add", "Subtract", "Multiply", "Divide", "Min", "Max", "Difference")),
+        _f("value", "Value", -2, 2, 1)),
+        inputs=(IMAGE_IN, SocketSpec("b", "B", SocketType.IMAGE, False))),
+    _image_node("set_channel", "Set Channel", "Channels", (
+        _e("channel", "Channel", ("R", "G", "B", "A")), _f("value", "Value", -2, 2, 1))),
+    NodeKind("extract_pass", "Extract Pass", "Channels", (
+        _e("channel", "Channel", ("R", "G", "B", "A", "Luma")),), inputs=(IMAGE_IN,),
+        outputs=(SocketSpec("value", "Value", SocketType.SCALAR),), description="One channel as a value"),
+    NodeKind("combine_pass", "Combine Pass", "Channels", (),
+             inputs=(SocketSpec("r", "R", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("g", "G", SocketType.SCALAR, False, default=0.0),
+                     SocketSpec("b", "B", SocketType.SCALAR, False, default=0.0)),
+             outputs=(IMAGE_OUT,), description="Three values as a greyscale image"),
+    _image_node("alpha_threshold", "Alpha Threshold", "Channels", (
+        _f("threshold", "Threshold", 0, 1, 0.5), _f("softness", "Softness", 0, 1, 0))),
+
+    # --- transform --------------------------------------------------------------------------------------------
+    _image_node("transform", "Transform", "Transform", (
+        _f("translate_x", "Translate X", -2000, 2000, 0, step=1), _f("translate_y", "Translate Y", -2000, 2000, 0, step=1),
+        _f("rotate", "Rotate", -180, 180, 0), _f("scale", "Scale", 0.01, 10, 1, log=True, step=0.01),
+        _f("center_x", "Center X", 0, 1, 0.5), _f("center_y", "Center Y", 0, 1, 0.5),
+        _e("filter", "Filter", ("Bilinear", "Nearest", "Bicubic"))), keywords=("move", "rotate", "scale")),
+    _image_node("crop", "Crop", "Transform", (
+        _f("x", "X", 0, 1, 0), _f("y", "Y", 0, 1, 0), _f("width", "Width", 0, 1, 1),
+        _f("height", "Height", 0, 1, 1), _f("feather", "Feather", 0, 200, 0))),
+    _image_node("resize", "Resize", "Transform", (
+        _i("width", "Width", 1, 8192, 1920, suffix=" px"), _i("height", "Height", 1, 8192, 1080, suffix=" px"),
+        _e("filter", "Filter", ("Bilinear", "Nearest", "Bicubic"))), keywords=("scale", "resample")),
+    _image_node("reformat", "Reformat", "Transform", (
+        _i("width", "Width", 1, 8192, 1920), _i("height", "Height", 1, 8192, 1080),
+        _e("fit", "Fit", ("Stretch", "Fit", "Fill"))), keywords=("fit", "letterbox")),
+    _image_node("corner_pin", "Corner Pin", "Transform", (
+        _f("x0", "Top left X", -1, 2, 0), _f("y0", "Top left Y", -1, 2, 0),
+        _f("x1", "Top right X", -1, 2, 1), _f("y1", "Top right Y", -1, 2, 0),
+        _f("x2", "Bottom right X", -1, 2, 1), _f("y2", "Bottom right Y", -1, 2, 1),
+        _f("x3", "Bottom left X", -1, 2, 0), _f("y3", "Bottom left Y", -1, 2, 1)),
+        keywords=("perspective", "warp")),
+    _image_node("mirror", "Mirror", "Transform", (
+        _e("axis", "Axis", ("Horizontal", "Vertical", "Both")),)),
+    _image_node("rotate90", "Rotate 90", "Transform", (
+        _e("turns", "Turns", ("0°", "90°", "180°", "270°")),)),
+    _image_node("offset_wrap", "Offset / Wrap", "Transform", (
+        _f("x", "Offset X", -2000, 2000, 0, step=1), _f("y", "Offset Y", -2000, 2000, 0, step=1),
+        _b("wrap", "Wrap", True))),
+    _image_node("tile", "Tile", "Transform", (
+        _i("x", "Tiles X", 1, 16, 2), _i("y", "Tiles Y", 1, 16, 2), _b("mirror", "Mirror", False))),
+    _image_node("border_extend", "Border Extend", "Transform", (
+        _i("left", "Left", 0, 500, 16), _i("right", "Right", 0, 500, 16),
+        _i("top", "Top", 0, 500, 16), _i("bottom", "Bottom", 0, 500, 16),
+        _e("mode", "Mode", ("Edge", "Wrap", "Transparent")))),
+    _image_node("shear", "Shear", "Transform", (
+        _f("x", "X", -2, 2, 0), _f("y", "Y", -2, 2, 0))),
+    _image_node("polar", "Polar Coordinates", "Transform", (
+        _e("mode", "Mode", ("Linear → Polar", "Polar → Linear")),)),
+    _image_node("kaleidoscope", "Kaleidoscope", "Transform", (
+        _i("segments", "Segments", 2, 32, 6), _f("angle", "Angle", -180, 180, 0))),
+    _image_node("twirl", "Twirl", "Transform", (
+        _f("amount", "Amount", -10, 10, 2), _f("radius", "Radius", 0, 2, 0.5))),
+    _image_node("ripple", "Ripple", "Transform", (
+        _f("amplitude", "Amplitude", 0, 200, 20), _f("wavelength", "Wavelength", 2, 500, 100),
+        _f("phase", "Phase", -180, 180, 0),
+        _e("direction", "Direction", ("Horizontal", "Vertical", "Radial")))),
+    _image_node("displace", "Displace", "Transform", (_f("amount", "Amount", -500, 500, 20),),
+                inputs=(IMAGE_IN, SocketSpec("vector", "Vector", SocketType.VECTOR))),
+    _image_node("stmap", "STMap", "Transform", (), inputs=(IMAGE_IN, SocketSpec("vector", "UV", SocketType.VECTOR))),
+    _image_node("lens_distortion", "Lens Distortion", "Transform", (
+        _f("k1", "K1", -1, 1, 0.2), _f("k2", "K2", -1, 1, 0),
+        _f("center_x", "Center X", 0, 1, 0.5), _f("center_y", "Center Y", 0, 1, 0.5))),
+
+    # --- filters ----------------------------------------------------------------------------------------------
+    _image_node("blur", "Blur", "Filter", (_f("radius", "Radius", 0.0, 100.0, 0.0, step=0.25, suffix=" px"),),
+                keywords=("gaussian", "soften")),
+    _image_node("box_blur", "Box Blur", "Filter", (_f("radius", "Radius", 0, 100, 4, step=0.25, suffix=" px"),)),
+    _image_node("median", "Median", "Filter", (_i("size", "Size", 1, 31, 3),), keywords=("despeckle",)),
+    _image_node("bilateral", "Surface Blur", "Filter", (
+        _f("sigma_color", "Colour", 0, 1, 0.1), _f("sigma_space", "Space", 0, 100, 5, step=0.5)),
+        keywords=("bilateral", "denoise")),
+    _image_node("defocus", "Defocus", "Filter", (
+        _f("radius", "Radius", 0, 100, 8, step=0.25), _f("focus", "Focus depth", 0, 100, 10),
+        _f("range", "Depth range", 0.01, 100, 5)),
+        inputs=(IMAGE_IN, SocketSpec("depth", "Depth", SocketType.DEPTH, False)), keywords=("bokeh", "dof")),
+    _image_node("motion_blur", "Motion Blur", "Filter", (
+        _f("length", "Length", 0, 200, 20, step=0.5), _f("angle", "Angle", -180, 180, 0))),
+    _image_node("directional_blur", "Directional Blur", "Filter", (
+        _f("length", "Length", 0, 200, 20, step=0.5), _f("angle", "Angle", -180, 180, 0))),
+    _image_node("zoom_blur", "Zoom Blur", "Filter", (
+        _f("amount", "Amount", 0, 1, 0.2), _f("center_x", "Center X", 0, 1, 0.5),
+        _f("center_y", "Center Y", 0, 1, 0.5))),
+    _image_node("radial_blur", "Radial Blur", "Filter", (
+        _f("amount", "Amount", 0, 180, 20), _f("center_x", "Center X", 0, 1, 0.5),
+        _f("center_y", "Center Y", 0, 1, 0.5)), keywords=("spin",)),
+    _image_node("glow", "Glow", "Filter", (
+        _f("threshold", "Threshold", 0, 4, 1), _f("radius", "Radius", 0, 100, 20, step=0.25),
+        _f("intensity", "Intensity", 0, 5, 1)), keywords=("bloom",)),
+    _image_node("fog_glow", "Fog Glow", "Filter", (
+        _f("threshold", "Threshold", 0, 4, 1), _f("radius", "Radius", 0, 200, 40, step=0.25),
+        _f("intensity", "Intensity", 0, 5, 1))),
+    _image_node("streaks", "Streaks", "Filter", (
+        _f("threshold", "Threshold", 0, 4, 1), _f("length", "Length", 0, 500, 100, step=0.5),
+        _f("angle", "Angle", -180, 180, 0)), keywords=("anamorphic", "star")),
+    _image_node("high_pass", "High Pass", "Filter", (_f("radius", "Radius", 0, 100, 5, step=0.25),)),
+    _image_node("low_pass", "Low Pass", "Filter", (_f("radius", "Radius", 0, 100, 5, step=0.25),)),
+    _image_node("sharpen", "Sharpen", "Filter", (
+        _f("radius", "Radius", 0, 50, 2, step=0.1), _f("amount", "Amount", 0, 5, 1)),
+        keywords=("unsharp mask",)),
+    _image_node("edge_detect", "Edge Detect", "Filter", (
+        _e("mode", "Mode", ("Sobel", "Laplacian", "Prewitt")),)),
+    _image_node("emboss", "Emboss", "Filter", (
+        _f("strength", "Strength", 0, 5, 1), _f("angle", "Angle", -180, 180, 45))),
+    _image_node("erode", "Erode", "Filter", (_i("size", "Size", 0, 50, 2),)),
+    _image_node("dilate", "Dilate", "Filter", (_i("size", "Size", 0, 50, 2),)),
+    _image_node("open", "Open", "Filter", (_i("size", "Size", 0, 50, 2),)),
+    _image_node("close", "Close", "Filter", (_i("size", "Size", 0, 50, 2),)),
+    _image_node("denoise", "Denoise", "Filter", (
+        _f("strength", "Strength", 0, 1, 0.5), _i("size", "Size", 1, 9, 3))),
+    _image_node("pixelate", "Pixelate", "Filter", (_i("size", "Size", 1, 200, 8),), keywords=("mosaic",)),
+    _image_node("diffusion", "Diffusion", "Filter", (
+        _f("radius", "Radius", 0, 100, 20, step=0.25), _f("intensity", "Intensity", 0, 2, 0.5))),
+
+    # --- composite --------------------------------------------------------------------------------------------
+    _image_node("mix", "Mix", "Composite", (
+        _e("blend", "Blend", BLEND_MODES), _f("factor", "Factor", 0, 1, 1)),
+        inputs=(SocketSpec("fg", "Foreground", SocketType.IMAGE), SocketSpec("bg", "Background", SocketType.IMAGE),
+                SocketSpec("mask", "Mask", SocketType.MASK, False)), keywords=("blend",)),
+    _image_node("merge", "Merge", "Composite", (
+        _e("operation", "Operation", BLEND_MODES), _f("mix", "Mix", 0, 1, 1)),
+        inputs=(SocketSpec("a", "A", SocketType.IMAGE), SocketSpec("b", "B", SocketType.IMAGE),
+                SocketSpec("mask", "Mask", SocketType.MASK, False))),
+    _image_node("alpha_over", "Alpha Over", "Composite", (_f("factor", "Factor", 0, 1, 1),),
+                inputs=(SocketSpec("fg", "Foreground", SocketType.IMAGE), SocketSpec("bg", "Background", SocketType.IMAGE),
+                        SocketSpec("mask", "Mask", SocketType.MASK, False))),
+    _image_node("alpha_under", "Alpha Under", "Composite", (_f("factor", "Factor", 0, 1, 1),),
+                inputs=(SocketSpec("fg", "Foreground", SocketType.IMAGE), SocketSpec("bg", "Background", SocketType.IMAGE),
+                        SocketSpec("mask", "Mask", SocketType.MASK, False))),
+    _image_node("porter_duff", "Porter-Duff", "Composite", (
+        _e("mode", "Mode", ("Over", "In", "Out", "Atop", "Xor", "Under")),),
+        inputs=(SocketSpec("fg", "Foreground", SocketType.IMAGE), SocketSpec("bg", "Background", SocketType.IMAGE))),
+    _image_node("switch", "Switch", "Composite", (_i("index", "Index", 1, 4, 1),),
+                inputs=tuple(SocketSpec(f"input{i}", f"Input {i}", SocketType.IMAGE) for i in range(1, 5))),
+    _image_node("key_mix", "Key Mix", "Composite", (), inputs=(
+        SocketSpec("fg", "Foreground", SocketType.IMAGE), SocketSpec("bg", "Background", SocketType.IMAGE),
+        MASK_IN)),
+    NodeKind("z_combine", "Z Combine", "Composite", (
+        _f("mix", "Mix", 0, 1, 1),),
+        inputs=(SocketSpec("image_a", "Image A", SocketType.IMAGE),
+                SocketSpec("depth_a", "Depth A", SocketType.DEPTH),
+                SocketSpec("image_b", "Image B", SocketType.IMAGE),
+                SocketSpec("depth_b", "Depth B", SocketType.DEPTH)),
+        outputs=(IMAGE_OUT, SocketSpec("depth", "Depth", SocketType.DEPTH)),
+        description="Merge by depth"),
+    _image_node("depth_merge", "Depth Merge", "Composite", (),
+                inputs=(SocketSpec("image_a", "Image A", SocketType.IMAGE),
+                        SocketSpec("depth_a", "Depth A", SocketType.DEPTH),
+                        SocketSpec("image_b", "Image B", SocketType.IMAGE),
+                        SocketSpec("depth_b", "Depth B", SocketType.DEPTH))),
+    _image_node("dissolve", "Dissolve", "Composite", (_f("factor", "Factor", 0, 1, 0.5),),
+                inputs=(SocketSpec("a", "A", SocketType.IMAGE), SocketSpec("b", "B", SocketType.IMAGE))),
+    _image_node("difference", "Difference", "Composite", (_f("gain", "Amount", 0, 10, 1),),
+                inputs=(SocketSpec("a", "A", SocketType.IMAGE), SocketSpec("b", "B", SocketType.IMAGE)),
+                keywords=("compare",)),
+    _image_node("light_wrap", "Light Wrap", "Composite", (
+        _f("radius", "Radius", 0, 200, 30, step=0.25), _f("intensity", "Intensity", 0, 2, 0.6)),
+        inputs=(SocketSpec("fg", "Foreground", SocketType.IMAGE), SocketSpec("bg", "Background", SocketType.IMAGE),
+                SocketSpec("mask", "Mask", SocketType.MASK, False))),
+    _image_node("drop_shadow", "Drop Shadow", "Composite", (
+        _f("offset_x", "Offset X", -500, 500, 20, step=1), _f("offset_y", "Offset Y", -500, 500, 20, step=1),
+        _f("blur", "Blur", 0, 100, 12, step=0.25), _f("opacity", "Opacity", 0, 1, 0.6)),
+        inputs=(IMAGE_IN, SocketSpec("mask", "Mask", SocketType.MASK, False))),
+    _image_node("stroke", "Stroke", "Composite", (
+        _i("width", "Width", 0, 100, 4), _c("color", "Colour", "#ffffff")),
+        inputs=(IMAGE_IN, SocketSpec("mask", "Mask", SocketType.MASK, False))),
+    _image_node("texture_overlay", "Texture Overlay", "Composite", (
+        _e("mode", "Mode", ("Overlay", "Multiply", "Screen", "Soft Light")), _f("factor", "Factor", 0, 1, 1)),
+        inputs=(IMAGE_IN, SocketSpec("texture", "Texture", SocketType.IMAGE),
+                SocketSpec("mask", "Mask", SocketType.MASK, False))),
+    _image_node("premultiplied_merge", "Premultiplied Merge", "Composite", (_f("factor", "Factor", 0, 1, 1),),
+                inputs=(SocketSpec("fg", "Foreground", SocketType.IMAGE),
+                        SocketSpec("bg", "Background", SocketType.IMAGE))),
+
+    # --- masks ------------------------------------------------------------------------------------------------
+    NodeKind("rectangle_mask", "Rectangle Mask", "Mask", (
+        _f("width", "Width", 0, 2, 1), _f("height", "Height", 0, 2, 1),
+        _f("center_x", "Center X", 0, 1, 0.5), _f("center_y", "Center Y", 0, 1, 0.5),
+        _f("feather", "Feather", 0, 200, 0)), inputs=(), outputs=(MASK_OUT,), description="A rectangular matte"),
+    NodeKind("ellipse_mask", "Ellipse Mask", "Mask", (
+        _f("width", "Width", 0, 2, 1), _f("height", "Height", 0, 2, 1),
+        _f("center_x", "Center X", 0, 1, 0.5), _f("center_y", "Center Y", 0, 1, 0.5),
+        _f("feather", "Feather", 0, 200, 0)), inputs=(), outputs=(MASK_OUT,), description="An elliptical matte"),
+    NodeKind("mask_combine", "Mask Combine", "Mask", (
+        _e("operation", "Operation", ("Union", "Intersect", "Subtract", "Difference")),),
+        inputs=(SocketSpec("a", "A", SocketType.MASK), SocketSpec("b", "B", SocketType.MASK)),
+        outputs=(MASK_OUT,), description="Boolean mattes"),
+    NodeKind("mask_blur", "Mask Blur", "Mask", (_f("radius", "Radius", 0, 200, 8, step=0.25),),
+             inputs=(MASK_IN,), outputs=(MASK_OUT,), description="Feather a matte"),
+    NodeKind("mask_levels", "Mask Levels", "Mask", (
+        _f("black", "Black", 0, 1, 0), _f("white", "White", 0, 1, 1), _f("gamma", "Gamma", 0.1, 4, 1),
+        _b("invert", "Invert", False)), inputs=(MASK_IN,), outputs=(MASK_OUT,)),
+    NodeKind("luma_key", "Luma Key", "Mask", (
+        _f("low", "Low", 0, 1, 0.2), _f("high", "High", 0, 1, 0.8), _f("softness", "Softness", 0, 1, 0.1)),
+        inputs=(IMAGE_IN,), outputs=(IMAGE_OUT, MATTE_OUT), description="Key by luminance"),
+    NodeKind("chroma_key", "Chroma Key", "Mask", (
+        _c("key", "Key colour", "#00ff00"), _f("tolerance", "Tolerance", 0, 1, 0.15),
+        _f("softness", "Softness", 0, 1, 0.05), _f("despill", "Despill", 0, 1, 0.5)),
+        inputs=(IMAGE_IN, SocketSpec("clean", "Clean plate", SocketType.IMAGE, False)),
+        outputs=(IMAGE_OUT, MATTE_OUT), keywords=("green screen", "blue screen", "keying")),
+    NodeKind("difference_key", "Difference Key", "Mask", (
+        _f("tolerance", "Tolerance", 0, 1, 0.1),),
+        inputs=(IMAGE_IN, SocketSpec("clean", "Clean plate", SocketType.IMAGE)),
+        outputs=(MASK_OUT,), description="Matte from a clean plate"),
+    _image_node("despill", "Despill", "Mask", (_f("strength", "Strength", 0, 1, 0.5),),
+                inputs=(IMAGE_IN, MASK_IN)),
+    _image_node("spill_suppress", "Spill Suppress", "Mask", (_f("strength", "Strength", 0, 1, 0.5),)),
+    NodeKind("matte_cleanup", "Matte Cleanup", "Mask", (
+        _i("erode", "Erode", 0, 50, 0), _i("dilate", "Dilate", 0, 50, 0),
+        _f("blur", "Blur", 0, 100, 0, step=0.25)), inputs=(MASK_IN,), outputs=(MASK_OUT,)),
+    _image_node("edge_extend", "Edge Extend", "Mask", (
+        _f("radius", "Radius", 0, 100, 4, step=0.25),),
+        inputs=(IMAGE_IN, MASK_IN), keywords=("edge blur",)),
+    _image_node("holdout", "Holdout", "Mask", (), inputs=(IMAGE_IN, MASK_IN)),
+    NodeKind("alpha_matte", "Alpha Matte", "Mask", (), inputs=(IMAGE_IN,), outputs=(MASK_OUT,)),
+    _image_node("mask_mix", "Mask Mix", "Mask", (), inputs=(IMAGE_IN, MASK_IN)),
+    NodeKind("matte_from_depth", "Matte from Depth", "Mask", (
+        _f("near", "Near", 0, 100, 5), _f("far", "Far", 0, 100, 20)),
+        inputs=(SocketSpec("depth", "Depth", SocketType.DEPTH),), outputs=(MASK_OUT,)),
+
+    # --- utility ----------------------------------------------------------------------------------------------
+    NodeKind("math", "Math", "Utility", (
+        _e("operation", "Operation", ("Add", "Subtract", "Multiply", "Divide", "Power", "Min", "Max", "Absolute")),
+        _f("value", "Value", -10, 10, 1)), inputs=(VALUE_IN, SocketSpec("b", "B", SocketType.SCALAR, False)),
+        outputs=(VALUE_OUT,), description="Arithmetic on values"),
+    NodeKind("map_range", "Map Range", "Utility", (
+        _f("from_min", "From min", -10, 10, 0), _f("from_max", "From max", -10, 10, 1),
+        _f("to_min", "To min", -10, 10, 0), _f("to_max", "To max", -10, 10, 1)),
+        inputs=(VALUE_IN,), outputs=(VALUE_OUT,)),
+    NodeKind("scalar_clamp", "Value Clamp", "Utility", (
+        _f("minimum", "Minimum", -10, 10, 0), _f("maximum", "Maximum", -10, 10, 1)),
+        inputs=(VALUE_IN,), outputs=(VALUE_OUT,)),
+    NodeKind("scalar_mix", "Value Mix", "Utility", (
+        _f("factor", "Factor", 0, 1, 0.5),),
+        inputs=(VALUE_IN, SocketSpec("b", "B", SocketType.SCALAR),
+                SocketSpec("mask", "Mask", SocketType.MASK, False)), outputs=(VALUE_OUT,)),
+    NodeKind("compare", "Compare", "Utility", (
+        _e("operator", "Operator", ("Greater", "Less", "Equal", "Not Equal")),
+        _f("threshold", "Threshold", -10, 10, 0)),
+        inputs=(VALUE_IN, SocketSpec("b", "B", SocketType.SCALAR)), outputs=(VALUE_OUT,)),
+    NodeKind("switch_data", "Switch Value", "Utility", (_i("index", "Index", 1, 4, 1),),
+             inputs=tuple(SocketSpec(f"input{i}", f"Input {i}", SocketType.SCALAR) for i in range(1, 5)),
+             outputs=(VALUE_OUT,)),
+    NodeKind("value", "Value", "Utility", (_f("value", "Value", -10, 10, 0),), inputs=(),
+             outputs=(VALUE_OUT,), description="A constant value"),
 )
-NODE_KINDS: dict[str, NodeKind] = {
-    "input": NodeKind("input", "Input", removable=False),
-    "viewer": NodeKind("viewer", "Output", removable=False),
-    **{kind.key: kind for kind in GRADING_KINDS},
-}
 
 
-def default_params(kind: str) -> dict[str, float]:
+def _normalise_colour(value: Any, fallback: str) -> str:
+    """A ``#rrggbb`` / ``#rrggbbaa`` string, accepting a sequence too."""
+    if isinstance(value, (tuple, list)) and len(value) >= 3:
+        parts = [max(0, min(255, int(round(float(c) * 255)))) if float(c) <= 1.0 else max(0, min(255, int(c)))
+                 for c in value[:4]]
+        if len(parts) == 3:
+            return "#" + "".join(f"{p:02x}" for p in parts)
+        return "#" + "".join(f"{p:02x}" for p in parts)
+    text = str(value or "").strip()
+    if text.startswith("#") and len(text) in (4, 5, 7, 9):
+        try:
+            int(text[1:], 16)
+        except ValueError:
+            return fallback
+        if len(text) in (4, 5):                     # expand #rgb / #rgba
+            return "#" + "".join(ch * 2 for ch in text[1:])
+        return text.lower()
+    return fallback
+
+
+def parse_colour(value: Any, fallback: str = "#000000") -> str:
+    """A colour as a normalised ``#rrggbb`` / ``#rrggbbaa`` string."""
+    return _normalise_colour(value, fallback)
+
+
+def _colour(value: Any, fallback: str = "#000000") -> np.ndarray:
+    """A hex / sequence colour as a float32 RGBA vector."""
+    text = _normalise_colour(value, fallback)[1:]
+    if len(text) == 6:
+        text += "ff"
+    return np.array([int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4, 6)], dtype=np.float32)
+
+
+NODE_KINDS: dict[str, NodeKind] = {kind.key: kind for kind in _DEFINITIONS}
+ADDABLE_KINDS: tuple[NodeKind, ...] = tuple(kind for kind in _DEFINITIONS if kind.key not in ("input", "viewer"))
+GRADING_KINDS = ADDABLE_KINDS                     # backwards-compatible name
+
+
+def default_params(kind: str) -> dict[str, Any]:
     """The parameters of a fresh node of `kind` (an empty dict for input / viewer)."""
-    return {spec.name: spec.default for spec in NODE_KINDS[kind].params}
+    spec = NODE_KINDS.get(kind)
+    return {param.name: param.default for param in spec.params} if spec is not None else {}
 
 
-# --- processors -----------------------------------------------------------------------------------------------
-def process(kind: str, pixels: np.ndarray, params: dict[str, float]) -> np.ndarray:
-    """Apply node `kind` to a `(H, W, 4)` linear straight-alpha image."""
-    processor = _PROCESSORS.get(kind)
-    if processor is None:
-        return pixels
-    return processor(pixels, params)
+# --- values / evaluation context ------------------------------------------------------------------------------
+@dataclass
+class Value:
+    """One typed value on a wire."""
+    type: SocketType
+    array: np.ndarray
 
 
-def _exposure(pixels: np.ndarray, params: dict[str, float]) -> np.ndarray:
-    out = pixels.copy()
-    out[..., :3] *= float(params.get("gain", 1.0))
+@dataclass
+class EvalContext:
+    """What processors know about the evaluation: the working resolution and the source."""
+    width: int
+    height: int
+    source_path: str = ""
+    frame: int = 0
+    images: dict[str, np.ndarray] | None = None
+
+    def image_cache(self) -> dict[str, np.ndarray]:
+        if self.images is None:
+            self.images = {}
+        return self.images
+
+
+def image_value(array: np.ndarray) -> Value:
+    """An image-typed value (float32, C-contiguous)."""
+    return Value(SocketType.IMAGE, np.ascontiguousarray(array, dtype=np.float32))
+
+
+def mask_value(array: np.ndarray) -> Value:
+    """A mask-typed value."""
+    return Value(SocketType.MASK, np.ascontiguousarray(array, dtype=np.float32))
+
+
+def scalar_value(array: np.ndarray) -> Value:
+    """A scalar-typed value."""
+    return Value(SocketType.SCALAR, np.ascontiguousarray(array, dtype=np.float32))
+
+
+def depth_value(array: np.ndarray) -> Value:
+    """A depth-typed value."""
+    return Value(SocketType.DEPTH, np.ascontiguousarray(array, dtype=np.float32))
+
+
+def vector_value(array: np.ndarray) -> Value:
+    """A vector-typed value."""
+    return Value(SocketType.VECTOR, np.ascontiguousarray(array, dtype=np.float32))
+
+
+def colour_value(rgba: np.ndarray) -> Value:
+    """A constant-colour value."""
+    return Value(SocketType.COLOR, np.asarray(rgba, dtype=np.float32))
+
+
+Processor = Callable[[dict[str, Any], dict[str, Any], EvalContext], dict[str, Value]]
+_PROCESSORS: dict[str, Processor] = {}
+
+
+def _processor(*keys: str):
+    def register(function: Processor) -> Processor:
+        for key in keys:
+            _PROCESSORS[key] = function
+        return function
+    return register
+
+
+# --- conversion helpers ---------------------------------------------------------------------------------------
+def _fit_shape(plane: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Resize / crop / pad a 2-D plane to exactly (height, width)."""
+    plane = np.asarray(plane, dtype=np.float32)
+    if plane.shape == (height, width):
+        return plane
+    if plane.ndim != 2:
+        plane = plane.reshape(plane.shape[0], plane.shape[1]) if plane.ndim > 1 else np.full((height, width), float(plane))
+    zoom_y = height / max(1, plane.shape[0])
+    zoom_x = width / max(1, plane.shape[1])
+    if abs(zoom_y - 1.0) > 1e-6 or abs(zoom_x - 1.0) > 1e-6:
+        plane = ndimage.zoom(plane, (zoom_y, zoom_x), order=1, mode="nearest")
+    out = np.zeros((height, width), dtype=np.float32)
+    h = min(height, plane.shape[0])
+    w = min(width, plane.shape[1])
+    out[:h, :w] = plane[:h, :w]
     return out
 
 
-def _gamma(pixels: np.ndarray, params: dict[str, float]) -> np.ndarray:
-    exponent = max(1e-6, float(params.get("exponent", 1.0)))
-    out = pixels.copy()
-    out[..., :3] = np.power(np.clip(out[..., :3], 0.0, None), 1.0 / exponent)
+def _fit_channels(array: np.ndarray, height: int, width: int, channels: int) -> np.ndarray:
+    """Resize an image-like array to (H, W, channels)."""
+    array = np.asarray(array, dtype=np.float32)
+    if array.ndim == 2:
+        array = array[..., None]
+    out = np.zeros((height, width, channels), dtype=np.float32)
+    for index in range(min(channels, array.shape[2])):
+        out[..., index] = _fit_shape(array[..., index], height, width)
+    if channels > array.shape[2]:
+        for index in range(array.shape[2], channels):
+            out[..., index] = out[..., min(array.shape[2] - 1, index - 1)] if array.shape[2] else 0.0
     return out
 
 
-def _contrast(pixels: np.ndarray, params: dict[str, float]) -> np.ndarray:
-    amount = float(params.get("amount", 1.0))
-    out = pixels.copy()
-    out[..., :3] = 0.5 + (out[..., :3] - 0.5) * amount
-    return out
+def to_image(value: Value | None, context: EvalContext) -> np.ndarray:
+    """Coerce any value into a (H, W, 4) image at the working resolution."""
+    height, width = context.height, context.width
+    if value is None:
+        return np.zeros((height, width, 4), dtype=np.float32)
+    if value.type is SocketType.IMAGE:
+        array = np.asarray(value.array, dtype=np.float32)
+        if array.shape == (height, width, 4) and array.dtype == np.float32:
+            return array
+        return _fit_channels(array, height, width, 4)
+    if value.type is SocketType.COLOR:
+        return np.broadcast_to(np.asarray(value.array, np.float32).reshape(1, 1, 4), (height, width, 4)).copy()
+    plane = np.asarray(value.array, dtype=np.float32)
+    if value.type is SocketType.VECTOR:
+        plane = np.sqrt(np.sum(plane[..., :3] ** 2, axis=-1)) if plane.ndim == 3 else plane
+    elif plane.ndim == 3:
+        plane = plane[..., 0]
+    plane = _fit_shape(plane, height, width)
+    return np.stack([plane, plane, plane, np.ones_like(plane)], axis=-1)
 
 
-def _saturation(pixels: np.ndarray, params: dict[str, float]) -> np.ndarray:
-    amount = float(params.get("amount", 1.0))
-    out = pixels.copy()
-    lum = np.sum(out[..., :3] * REC709, axis=-1, keepdims=True)
-    out[..., :3] = lum + (out[..., :3] - lum) * amount
-    return out
+def to_mask(value: Value | None, context: EvalContext) -> np.ndarray:
+    """Coerce a value into a (H, W) matte at the working resolution."""
+    height, width = context.height, context.width
+    if value is None:
+        return np.zeros((height, width), dtype=np.float32)
+    if value.type is SocketType.IMAGE:
+        return _fit_shape(np.asarray(value.array)[..., 3], height, width)
+    if value.type is SocketType.COLOR:
+        return np.full((height, width), float(np.asarray(value.array)[3]), dtype=np.float32)
+    return to_scalar(value, context)
 
 
-def _blur(pixels: np.ndarray, params: dict[str, float]) -> np.ndarray:
-    radius = float(params.get("radius", 0.0))
-    if radius <= 0.0:
-        return pixels
-    sigma = max(1e-4, radius / 3.0)              # 3σ ≈ the requested radius
-    alpha = pixels[..., 3]
-    premultiplied = pixels[..., :3] * alpha[..., None]
+def to_scalar(value: Value | None, context: EvalContext) -> np.ndarray:
+    """Coerce a value into a (H, W) scalar field at the working resolution."""
+    height, width = context.height, context.width
+    if value is None:
+        return np.zeros((height, width), dtype=np.float32)
+    array = np.asarray(value.array, dtype=np.float32)
+    if value.type is SocketType.IMAGE:
+        return _fit_shape(np.sum(array[..., :3] * REC709, axis=-1), height, width)
+    if value.type is SocketType.COLOR:
+        return np.full((height, width), float(np.dot(array[:3], REC709)), dtype=np.float32)
+    if value.type is SocketType.VECTOR and array.ndim == 3:
+        return _fit_shape(np.sqrt(np.sum(array[..., :3] ** 2, axis=-1)), height, width)
+    if array.ndim == 3:
+        array = array[..., 0]
+    return _fit_shape(array, height, width)
+
+
+def to_vector(value: Value | None, context: EvalContext, channels: int = 3) -> np.ndarray:
+    """Coerce a value into a (H, W, channels) vector field."""
+    height, width = context.height, context.width
+    if value is None:
+        return np.zeros((height, width, channels), dtype=np.float32)
+    if value.type is SocketType.VECTOR:
+        return _fit_channels(value.array, height, width, channels)
+    if value.type is SocketType.IMAGE:
+        return _fit_channels(value.array, height, width, channels)
+    plane = to_scalar(value, context)
+    return np.repeat(plane[..., None], channels, axis=-1)
+
+
+def _resized(plane: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Bilinear resize of one plane (exported for tests)."""
+    return _fit_shape(plane, height, width)
+
+
+def _smoothstep(edge0: float, edge1: float, values: np.ndarray) -> np.ndarray:
+    """Hermite interpolation from 0 at `edge0` to 1 at `edge1` (safe for equal edges)."""
+    if abs(edge1 - edge0) < 1e-8:
+        return (values >= edge1).astype(np.float32)
+    x = np.clip((values - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return (x * x * (3.0 - 2.0 * x)).astype(np.float32)
+
+
+def _luma(image: np.ndarray) -> np.ndarray:
+    """Rec.709 luminance of an image."""
+    return np.sum(image[..., :3] * REC709, axis=-1).astype(np.float32)
+
+
+def _rgb_to_hsv(rgb: np.ndarray) -> np.ndarray:
+    """RGB 0..n → HSV with H in 0..1."""
+    rgb = np.asarray(rgb, dtype=np.float32)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    maxc = np.max(rgb[..., :3], axis=-1)
+    minc = np.min(rgb[..., :3], axis=-1)
+    delta = maxc - minc
+    safe = np.where(delta > 1e-8, delta, 1.0)
+    rc, gc, bc = (maxc - r) / safe, (maxc - g) / safe, (maxc - b) / safe
+    hue = np.where(maxc == r, bc - gc, np.where(maxc == g, 2.0 + rc - bc, 4.0 + gc - rc))
+    hue = (hue / 6.0) % 1.0
+    sat = np.where(maxc > 1e-8, delta / np.where(maxc > 1e-8, maxc, 1.0), 0.0)
+    return np.stack([hue, sat, maxc], axis=-1).astype(np.float32)
+
+
+def _hsv_to_rgb(hsv: np.ndarray) -> np.ndarray:
+    """HSV with H in 0..1 → RGB."""
+    hsv = np.asarray(hsv, dtype=np.float32)
+    hue = np.mod(hsv[..., 0], 1.0)
+    sat = np.clip(hsv[..., 1], 0.0, None)
+    val = np.clip(hsv[..., 2], 0.0, None)
+    sector = np.floor(hue * 6.0).astype(np.int32) % 6
+    frac = hue * 6.0 - np.floor(hue * 6.0)
+    p, q, t = val * (1.0 - sat), val * (1.0 - frac * sat), val * (1.0 - (1.0 - frac) * sat)
+    conditions = [sector == i for i in range(6)]
+    red = np.select(conditions, [val, q, p, p, t, val])
+    green = np.select(conditions, [t, val, val, q, p, p])
+    blue = np.select(conditions, [p, p, t, val, val, q])
+    return np.stack([red, green, blue], axis=-1).astype(np.float32)
+
+
+def _linear_to_srgb(values: np.ndarray) -> np.ndarray:
+    v = np.asarray(values, dtype=np.float32)
+    return np.where(v <= 0.0031308, v * 12.92,
+                    1.055 * np.power(np.clip(v, 0.0, None), 1.0 / 2.4) - 0.055).astype(np.float32)
+
+
+def _srgb_to_linear(values: np.ndarray) -> np.ndarray:
+    v = np.clip(np.asarray(values, dtype=np.float32), 0.0, None)
+    return np.where(v <= 0.04045, v / 12.92,
+                    np.power((v + 0.055) / 1.055, 2.4)).astype(np.float32)
+
+
+def _blur_plane(plane: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian blur a single plane (returns it unchanged when sigma ≤ 0)."""
+    if sigma <= 0.0:
+        return plane
+    return ndimage.gaussian_filter(plane, sigma=sigma, mode="nearest").astype(np.float32)
+
+
+def _blur_image(image: np.ndarray, sigma: float) -> np.ndarray:
+    """Blur premultiplied RGB and alpha (straight-alpha output, no dark fringe)."""
+    if sigma <= 0.0:
+        return image
+    image = np.asarray(image, dtype=np.float32)
+    alpha = image[..., 3]
+    premultiplied = image[..., :3] * alpha[..., None]
     blurred_rgb = ndimage.gaussian_filter(premultiplied, sigma=(sigma, sigma, 0.0), mode="nearest")
     blurred_alpha = ndimage.gaussian_filter(alpha, sigma=sigma, mode="nearest")
-    out = pixels.copy()
+    safe = np.where(blurred_alpha > 1e-8, blurred_alpha, 1.0)
+    out = image.copy()
     out[..., 3] = blurred_alpha
-    safe = blurred_alpha[..., None]
-    out[..., :3] = np.where(safe > 1e-8, blurred_rgb / np.where(safe > 1e-8, safe, 1.0), 0.0)
+    out[..., :3] = np.where(blurred_alpha[..., None] > 1e-8, blurred_rgb / safe[..., None], 0.0)
+    return out.astype(np.float32)
+
+
+def _blend_rgb(fg: np.ndarray, bg: np.ndarray, mode: str) -> np.ndarray:
+    """The raw blend of two RGB arrays (alpha handled by `_mix_images`)."""
+    fg = np.asarray(fg, np.float32)
+    bg = np.asarray(bg, np.float32)
+    mode = mode.lower()
+    if mode == "over":
+        return fg
+    if mode == "add":
+        return fg + bg
+    if mode == "subtract":
+        return bg - fg
+    if mode == "multiply":
+        return fg * bg
+    if mode == "screen":
+        return 1.0 - (1.0 - fg) * (1.0 - bg)
+    if mode == "overlay":
+        return np.where(bg <= 0.5, 2.0 * fg * bg, 1.0 - 2.0 * (1.0 - fg) * (1.0 - bg))
+    if mode == "soft light":
+        return np.where(fg <= 0.5, bg - (1.0 - 2.0 * fg) * bg * (1.0 - bg),
+                        bg + (2.0 * fg - 1.0) * (np.sqrt(np.clip(bg, 0.0, None)) - bg))
+    if mode == "hard light":
+        return np.where(fg <= 0.5, 2.0 * fg * bg, 1.0 - 2.0 * (1.0 - fg) * (1.0 - bg))
+    if mode == "difference":
+        return np.abs(fg - bg)
+    if mode == "exclusion":
+        return fg + bg - 2.0 * fg * bg
+    if mode == "min":
+        return np.minimum(fg, bg)
+    if mode == "max":
+        return np.maximum(fg, bg)
+    if mode == "divide":
+        return fg / np.where(np.abs(bg) > 1e-8, bg, 1e-8)
+    if mode == "colour dodge":
+        return np.where(fg >= 1.0, 1.0, np.minimum(1.0, bg / np.where(1.0 - fg > 1e-8, 1.0 - fg, 1e-8)))
+    if mode == "colour burn":
+        return np.where(fg <= 0.0, 0.0, 1.0 - np.minimum(1.0, (1.0 - bg) / np.where(fg > 1e-8, fg, 1e-8)))
+    return fg
+
+
+def _over(fg: np.ndarray, bg: np.ndarray) -> np.ndarray:
+    """Premultiplied alpha-over of two straight-alpha images."""
+    fa, ba = fg[..., 3:4], bg[..., 3:4]
+    out_a = fa + ba * (1.0 - fa)
+    safe = np.where(out_a > 1e-8, out_a, 1.0)
+    rgb = (fg[..., :3] * fa + bg[..., :3] * ba * (1.0 - fa)) / safe
+    return np.concatenate([rgb, np.clip(out_a, 0.0, 1.0)], axis=-1).astype(np.float32)
+
+
+def _mix_images(fg: np.ndarray, bg: np.ndarray, factor: float, mode: str = "Over",
+                mask: np.ndarray | None = None) -> np.ndarray:
+    """Blend `fg` over `bg` with an operation, factor and optional matte."""
+    fg = np.asarray(fg, np.float32)
+    bg = np.asarray(bg, np.float32)
+    weight = float(factor)
+    if mask is not None:
+        weight = weight * np.clip(mask, 0.0, 1.0)
+    weight = np.asarray(weight, np.float32)
+    if weight.ndim == 2:
+        weight = weight[..., None]
+    blended = _blend_rgb(fg[..., :3], bg[..., :3], mode)
+    fa = fg[..., 3:4] * weight
+    ba = bg[..., 3:4]
+    out_a = fa + ba * (1.0 - fa)
+    safe = np.where(out_a > 1e-8, out_a, 1.0)
+    rgb = (blended * fa + bg[..., :3] * ba * (1.0 - fa)) / safe
+    return np.concatenate([rgb, np.clip(out_a, 0.0, 1.0)], axis=-1).astype(np.float32)
+
+
+def _shift(image: np.ndarray, dx: float, dy: float, order: int = 1) -> np.ndarray:
+    """Translate an image (or plane) by (dx, dy) pixels."""
+    array = np.asarray(image, np.float32)
+    shift = (dy, dx) if array.ndim == 2 else (dy, dx) + (0.0,) * (array.ndim - 2)
+    return ndimage.shift(array, shift=shift, order=order, mode="constant", cval=0.0).astype(np.float32)
+
+
+def _sample(image: np.ndarray, source_x: np.ndarray, source_y: np.ndarray, order: int = 1) -> np.ndarray:
+    """Sample an image at floating-point source coordinates (inverse mapping)."""
+    image = np.asarray(image, np.float32)
+    out = np.zeros(source_x.shape + (image.shape[2],), dtype=np.float32)
+    for channel in range(image.shape[2]):
+        out[..., channel] = ndimage.map_coordinates(image[..., channel], [source_y, source_x], order=order,
+                                                    mode="constant", cval=0.0)
     return out
 
 
-_PROCESSORS: dict[str, Callable[[np.ndarray, dict[str, float]], np.ndarray]] = {
-    "exposure": _exposure,
-    "gamma": _gamma,
-    "contrast": _contrast,
-    "saturation": _saturation,
-    "blur": _blur,
-}
+def _grid(height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Normalised (0..1) x / y coordinate planes."""
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    return xx / max(1.0, width - 1.0), yy / max(1.0, height - 1.0)
 
 
-__all__ = ["NODE_KINDS", "GRADING_KINDS", "NodeKind", "ParamSpec", "default_params", "process", "REC709"]
+def _shape_mask(context: EvalContext, width: float, height: float, cx: float, cy: float,
+                feather: float, ellipse: bool) -> np.ndarray:
+    """A rectangle / ellipse matte at the working resolution."""
+    x, y = _grid(context.height, context.width)
+    if ellipse:
+        dx = (x - cx) / max(1e-6, width / 2.0)
+        dy = (y - cy) / max(1e-6, height / 2.0)
+        distance = np.sqrt(dx * dx + dy * dy)
+        inner, outer = 1.0, 1.0 + max(1e-6, feather / max(1.0, max(context.width, context.height)))
+        return np.clip((outer - distance) / max(1e-6, outer - inner), 0.0, 1.0).astype(np.float32)
+    half_w, half_h = max(1e-6, width / 2.0), max(1e-6, height / 2.0)
+    fx = max(1e-6, feather / max(1.0, context.width))
+    fy = max(1e-6, feather / max(1.0, context.height))
+    inside_x = _smoothstep(half_w + fx, half_w, np.abs(x - cx)) if feather else (np.abs(x - cx) <= half_w)
+    inside_y = _smoothstep(half_h + fy, half_h, np.abs(y - cy)) if feather else (np.abs(y - cy) <= half_h)
+    return (np.asarray(inside_x, np.float32) * np.asarray(inside_y, np.float32)).astype(np.float32)
+
+
+def _apply_gamma(image: np.ndarray, exponent: float) -> np.ndarray:
+    out = image.copy()
+    out[..., :3] = np.power(np.clip(out[..., :3], 0.0, None), 1.0 / max(1e-6, exponent))
+    return out
+
+
+def _push_brightness(image: np.ndarray, amount: float) -> np.ndarray:
+    out = image.copy()
+    out[..., :3] += float(amount)
+    return out
+
+
+def _rand_field(context: EvalContext, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(int(seed))
+    return rng.random((context.height, context.width), dtype=np.float32)
+
+
+def _fractal_noise(context: EvalContext, scale: float, detail: float, seed: int, turbulence: bool) -> np.ndarray:
+    """A cheap gaussian-random fractal field in 0..1."""
+    base = _rand_field(context, seed)
+    sigma = max(0.3, float(scale) / 8.0)
+    total = np.zeros_like(base)
+    weight = 1.0
+    for octave in range(max(1, int(round(detail)) + 1)):
+        layer = _blur_plane(base, sigma / (2 ** octave))
+        if turbulence:
+            layer = np.abs(layer - 0.5) * 2.0
+        total += layer * weight
+        weight *= 0.5
+    low, high = float(total.min()), float(total.max())
+    return ((total - low) / max(1e-6, high - low)).astype(np.float32)
+
+
+# --- colour processors ----------------------------------------------------------------------------------------
+@_processor("exposure")
+def _exposure(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    out = image.copy()
+    out[..., :3] *= float(params.get("gain", 1.0))
+    return {"output": image_value(out)}
+
+
+@_processor("gamma")
+def _gamma(inputs, params, context):
+    return {"output": image_value(_apply_gamma(to_image(inputs.get("input"), context),
+                                               float(params.get("exponent", 1.0))))}
+
+
+@_processor("contrast")
+def _contrast(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    amount, pivot = float(params.get("amount", 1.0)), float(params.get("pivot", 0.5))
+    out = image.copy()
+    out[..., :3] = pivot + (out[..., :3] - pivot) * amount
+    return {"output": image_value(out)}
+
+
+@_processor("saturation")
+def _saturation(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    amount = float(params.get("amount", 1.0))
+    out = image.copy()
+    lum = _luma(out)[..., None]
+    out[..., :3] = lum + (out[..., :3] - lum) * amount
+    return {"output": image_value(out)}
+
+
+@_processor("brightness")
+def _brightness(inputs, params, context):
+    return {"output": image_value(_push_brightness(to_image(inputs.get("input"), context),
+                                                   float(params.get("offset", 0.0))))}
+
+
+@_processor("levels")
+def _levels(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    black, white = float(params.get("black", 0.0)), float(params.get("white", 1.0))
+    gamma = float(params.get("gamma", 1.0))
+    channel = int(params.get("channel", 0))
+    out = image.copy()
+    span = max(1e-6, white - black)
+    values = np.clip((out[..., :3] - black) / span, 0.0, None) ** (1.0 / max(1e-6, gamma))
+    if channel in (1, 2, 3):
+        out[..., channel - 1] = values[..., channel - 1]
+    else:
+        out[..., :3] = values
+    return {"output": image_value(out)}
+
+
+@_processor("curves")
+def _curves(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    xs = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float32)
+    ys = np.array([params.get("black", 0.0), params.get("shadows", 0.25), params.get("midtones", 0.5),
+                   params.get("highlights", 0.75), params.get("white", 1.0)], dtype=np.float32)
+    out = image.copy()
+    out[..., :3] = np.interp(np.clip(out[..., :3], 0.0, 1.0), xs, ys).astype(np.float32)
+    return {"output": image_value(out)}
+
+
+@_processor("hue_saturation")
+def _hue_saturation(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    hsv = _rgb_to_hsv(image[..., :3])
+    hsv[..., 0] = (hsv[..., 0] + float(params.get("hue", 0.0)) / 360.0) % 1.0
+    hsv[..., 1] *= float(params.get("saturation", 1.0))
+    hsv[..., 2] *= float(params.get("value", 1.0))
+    out = image.copy()
+    out[..., :3] = _hsv_to_rgb(hsv)
+    return {"output": image_value(out)}
+
+
+@_processor("hue_shift")
+def _hue_shift(inputs, params, context):
+    return _hue_saturation(inputs, {"hue": params.get("degrees", 0.0)}, context)
+
+
+@_processor("color_balance")
+def _color_balance(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    out = image.copy()
+    for index, channel in enumerate("rgb"):
+        lift = float(params.get(f"lift_{channel}", 0.0))
+        slope = float(params.get(f"slope_{channel}", 1.0))
+        out[..., index] = out[..., index] * slope + lift
+    return {"output": image_value(out)}
+
+
+@_processor("white_balance")
+def _white_balance(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    temperature = float(params.get("temperature", 0.0))
+    tint = float(params.get("tint", 0.0))
+    out = image.copy()
+    out[..., 0] *= 1.0 + 0.25 * temperature
+    out[..., 2] *= 1.0 - 0.25 * temperature
+    out[..., 1] *= 1.0 + 0.15 * tint
+    return {"output": image_value(out)}
+
+
+@_processor("cdl")
+def _cdl(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    slope, offset = float(params.get("slope", 1.0)), float(params.get("offset", 0.0))
+    power, saturation = float(params.get("power", 1.0)), float(params.get("saturation", 1.0))
+    out = image.copy()
+    values = np.power(np.clip(out[..., :3] * slope + offset, 0.0, None), power)
+    lum = np.sum(values * REC709, axis=-1, keepdims=True)
+    out[..., :3] = lum + (values - lum) * saturation
+    return {"output": image_value(out)}
+
+
+@_processor("channel_mixer")
+def _channel_mixer(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    rgb = image[..., :3]
+    matrix = np.array([[params.get("rr", 1.0), params.get("rg", 0.0), params.get("rb", 0.0)],
+                       [params.get("gr", 0.0), params.get("gg", 1.0), params.get("gb", 0.0)],
+                       [params.get("br", 0.0), params.get("bg", 0.0), params.get("bb", 1.0)]], dtype=np.float32)
+    out = image.copy()
+    out[..., :3] = rgb @ matrix.T
+    return {"output": image_value(out)}
+
+
+@_processor("invert")
+def _invert(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    channels = str(params.get("channels", "RGB"))
+    out = image.copy()
+    if "RGB" in channels:
+        out[..., :3] = 1.0 - out[..., :3]
+    if "Alpha" in channels:
+        out[..., 3] = 1.0 - out[..., 3]
+    return {"output": image_value(out)}
+
+
+@_processor("posterize")
+def _posterize(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    levels = max(2, int(params.get("levels", 8)))
+    out = image.copy()
+    out[..., :3] = np.round(np.clip(out[..., :3], 0.0, 1.0) * (levels - 1)) / (levels - 1)
+    return {"output": image_value(out)}
+
+
+@_processor("threshold")
+def _threshold(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    threshold = float(params.get("threshold", 0.5))
+    softness = float(params.get("softness", 0.0))
+    matte = _smoothstep(threshold - softness, threshold + softness, _luma(image))
+    out = image.copy()
+    out[..., :3] = matte[..., None]
+    return {"output": image_value(out)}
+
+
+@_processor("solarize")
+def _solarize(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    threshold = float(params.get("threshold", 0.5))
+    lum = _luma(image)[..., None]
+    out = image.copy()
+    out[..., :3] = np.where(lum > threshold, 1.0 - out[..., :3], out[..., :3])
+    return {"output": image_value(out)}
+
+
+@_processor("tint")
+def _tint(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    colour = _colour(params.get("color", "#c08060"))[:3]
+    amount = float(params.get("amount", 0.5))
+    out = image.copy()
+    out[..., :3] = out[..., :3] * (1.0 - amount) + colour * amount
+    return {"output": image_value(out)}
+
+
+@_processor("vibrance")
+def _vibrance(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    amount = float(params.get("amount", 0.5))
+    lum = _luma(image)[..., None]
+    maximum = np.max(image[..., :3], axis=-1, keepdims=True)
+    out = image.copy()
+    out[..., :3] = lum + (out[..., :3] - lum) * (1.0 + amount * (1.0 - maximum))
+    return {"output": image_value(out)}
+
+
+@_processor("split_toning")
+def _split_toning(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    shadow = _colour(params.get("shadow", "#304060"))[:3]
+    highlight = _colour(params.get("highlight", "#e0b080"))[:3]
+    balance = float(params.get("balance", 0.5))
+    amount = float(params.get("amount", 1.0))
+    lum = _luma(image)[..., None]
+    shadow_weight = np.clip((balance - lum) / max(1e-6, balance), 0.0, 1.0)
+    highlight_weight = np.clip((lum - balance) / max(1e-6, 1.0 - balance), 0.0, 1.0)
+    out = image.copy()
+    out[..., :3] += (shadow - 0.5) * shadow_weight * amount + (highlight - 0.5) * highlight_weight * amount
+    return {"output": image_value(out)}
+
+
+@_processor("desaturate")
+def _desaturate(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    rgb = image[..., :3]
+    mode = str(params.get("mode", "Luma (Rec.709)"))
+    if mode == "Average":
+        grey = np.mean(rgb, axis=-1, keepdims=True)
+    elif mode == "Max":
+        grey = np.max(rgb, axis=-1, keepdims=True)
+    elif mode == "Min":
+        grey = np.min(rgb, axis=-1, keepdims=True)
+    else:
+        grey = _luma(image)[..., None]
+    amount = float(params.get("amount", 1.0))
+    out = image.copy()
+    out[..., :3] = out[..., :3] * (1.0 - amount) + grey * amount
+    return {"output": image_value(out)}
+
+
+@_processor("gradient_map")
+def _gradient_map(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    low, high = _colour(params.get("color1", "#000000"))[:3], _colour(params.get("color2", "#ffffff"))[:3]
+    amount = float(params.get("amount", 1.0))
+    lum = np.clip(_luma(image), 0.0, 1.0)[..., None]
+    mapped = low + (high - low) * lum
+    out = image.copy()
+    out[..., :3] = out[..., :3] * (1.0 - amount) + mapped * amount
+    return {"output": image_value(out)}
+
+
+@_processor("clamp")
+def _clamp(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    minimum, maximum = float(params.get("minimum", 0.0)), float(params.get("maximum", 1.0))
+    softness = float(params.get("softness", 0.0))
+    out = image.copy()
+    if softness > 0.0:
+        out[..., :3] = _soft_clip(out[..., :3], minimum, maximum, softness)
+    else:
+        out[..., :3] = np.clip(out[..., :3], minimum, maximum)
+    return {"output": image_value(out)}
+
+
+def _soft_clip(values: np.ndarray, minimum: float, maximum: float, softness: float) -> np.ndarray:
+    """A smooth shoulder approaching min / max instead of a hard clip."""
+    span = max(1e-6, softness)
+    below = minimum + span * np.log1p(np.exp((values - minimum) / span))
+    above = maximum - span * np.log1p(np.exp((maximum - values) / span))
+    return np.where(values < minimum, below, np.where(values > maximum, above, values)).astype(np.float32)
+
+
+@_processor("tonemap")
+def _tonemap(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    mode = str(params.get("mode", "Reinhard"))
+    exposure = float(params.get("exposure", 0.0))
+    values = np.clip(image[..., :3] * (2.0 ** exposure), 0.0, None)
+    if mode == "Filmic":
+        mapped = (values * (2.51 * values + 0.03)) / (values * (2.43 * values + 0.59) + 0.14)
+    elif mode == "Exponential":
+        mapped = 1.0 - np.exp(-values)
+    else:
+        mapped = values / (1.0 + values)
+    out = image.copy()
+    out[..., :3] = np.clip(mapped, 0.0, 1.0)
+    return {"output": image_value(out)}
+
+
+@_processor("color_space")
+def _color_space(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    mode = str(params.get("mode", "sRGB → linear"))
+    out = image.copy()
+    out[..., :3] = _srgb_to_linear(out[..., :3]) if mode.startswith("sRGB") else _linear_to_srgb(out[..., :3])
+    return {"output": image_value(out)}
+
+
+@_processor("false_color")
+def _false_color(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    lum = _luma(image)
+    colours = np.array([[0.0, 0.0, 0.2], [0.0, 0.2, 1.0], [0.0, 0.8, 0.8], [0.0, 0.8, 0.0],
+                        [0.8, 0.8, 0.0], [1.0, 0.4, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    indices = np.clip((lum * len(colours)).astype(np.int32), 0, len(colours) - 1)
+    out = image.copy()
+    out[..., :3] = colours[indices]
+    return {"output": image_value(out)}
+
+
+@_processor("bleach_bypass")
+def _bleach_bypass(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    amount = float(params.get("amount", 1.0))
+    lum = _luma(image)[..., None]
+    out = image.copy()
+    out[..., :3] = (lum + (out[..., :3] - lum) * (1.0 - 0.7 * amount)) * (1.0 + 0.25 * amount)
+    return {"output": image_value(out)}
+
+
+@_processor("color_suppress")
+def _color_suppress(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    target = float(params.get("hue", 120.0)) / 360.0
+    amount = float(params.get("amount", 1.0))
+    hsv = _rgb_to_hsv(image[..., :3])
+    distance = np.abs(((hsv[..., 0] - target + 0.5) % 1.0) - 0.5) * 2.0
+    weight = np.clip(1.0 - distance, 0.0, 1.0) ** 2 * amount
+    hsv[..., 1] *= (1.0 - weight)
+    out = image.copy()
+    out[..., :3] = _hsv_to_rgb(hsv)
+    return {"output": image_value(out)}
+
+
+# --- channel processors ---------------------------------------------------------------------------------------
+@_processor("separate_rgba")
+def _separate_rgba(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    return {key: scalar_value(image[..., index]) for index, key in enumerate(("r", "g", "b", "a"))}
+
+
+@_processor("separate_rgb")
+def _separate_rgb(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    return {key: scalar_value(image[..., index]) for index, key in enumerate(("r", "g", "b"))}
+
+
+@_processor("combine_rgba")
+def _combine_rgba(inputs, params, context):
+    channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
+    alpha = to_scalar(inputs.get("a"), context) if inputs.get("a") is not None else np.ones(
+        (context.height, context.width), np.float32)
+    return {"output": image_value(np.stack([*channels, alpha], axis=-1))}
+
+
+@_processor("combine_rgb")
+def _combine_rgb(inputs, params, context):
+    channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
+    alpha = np.ones((context.height, context.width), np.float32)
+    return {"output": image_value(np.stack([*channels, alpha], axis=-1))}
+
+
+@_processor("separate_hsva")
+def _separate_hsva(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    hsv = _rgb_to_hsv(image[..., :3])
+    return {"h": scalar_value(hsv[..., 0]), "s": scalar_value(hsv[..., 1]), "v": scalar_value(hsv[..., 2]),
+            "a": scalar_value(image[..., 3])}
+
+
+@_processor("combine_hsva")
+def _combine_hsva(inputs, params, context):
+    hsv = np.stack([to_scalar(inputs.get("h"), context), to_scalar(inputs.get("s"), context),
+                    to_scalar(inputs.get("v"), context)], axis=-1)
+    alpha = to_scalar(inputs.get("a"), context) if inputs.get("a") is not None else np.ones(
+        (context.height, context.width), np.float32)
+    return {"output": image_value(np.concatenate([_hsv_to_rgb(hsv), alpha[..., None]], axis=-1))}
+
+
+@_processor("shuffle")
+def _shuffle(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    lum = _luma(image)
+    sources = {"R": image[..., 0], "G": image[..., 1], "B": image[..., 2], "A": image[..., 3],
+               "Luma": lum, "0": np.zeros_like(lum), "1": np.ones_like(lum)}
+    channels = [sources.get(str(params.get(key, key.upper())), image[..., index])
+                for index, key in enumerate(("r", "g", "b", "a"))]
+    return {"output": image_value(np.stack(channels, axis=-1))}
+
+
+@_processor("set_alpha")
+def _set_alpha(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    alpha = to_mask(inputs.get("mask"), context)
+    out = image.copy()
+    out[..., 3] = alpha
+    return {"output": image_value(out)}
+
+
+@_processor("alpha_from_luma")
+def _alpha_from_luma(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    matte = np.clip(_luma(image), 0.0, 1.0)
+    out = image.copy()
+    out[..., 3] = matte
+    return {"output": image_value(out), "matte": mask_value(matte)}
+
+
+@_processor("invert_alpha")
+def _invert_alpha(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    out = image.copy()
+    out[..., 3] = 1.0 - out[..., 3]
+    return {"output": image_value(out)}
+
+
+@_processor("premultiply")
+def _premultiply(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    out = image.copy()
+    out[..., :3] *= out[..., 3:4]
+    return {"output": image_value(out)}
+
+
+@_processor("unpremultiply")
+def _unpremultiply(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    alpha = image[..., 3:4]
+    out = image.copy()
+    out[..., :3] = np.where(alpha > 1e-8, out[..., :3] / np.where(alpha > 1e-8, alpha, 1.0), 0.0)
+    return {"output": image_value(out)}
+
+
+@_processor("copy_alpha")
+def _copy_alpha(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    source = to_image(inputs.get("source"), context)
+    out = image.copy()
+    out[..., 3] = _fit_shape(source[..., 3], context.height, context.width)
+    return {"output": image_value(out)}
+
+
+@_processor("copy_rgb")
+def _copy_rgb(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    source = to_image(inputs.get("source"), context)
+    out = image.copy()
+    out[..., :3] = _fit_channels(source[..., :3], context.height, context.width, 3)
+    return {"output": image_value(out)}
+
+
+@_processor("channel_boolean")
+def _channel_boolean(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    other = to_image(inputs.get("b"), context)
+    operation = str(params.get("operation", "Add"))
+    value = float(params.get("value", 1.0))
+    a = image[..., :3]
+    b = other[..., :3] * value
+    if operation == "Subtract":
+        out = a - b
+    elif operation == "Multiply":
+        out = a * b
+    elif operation == "Divide":
+        out = a / np.where(np.abs(b) > 1e-8, b, 1e-8)
+    elif operation == "Min":
+        out = np.minimum(a, b)
+    elif operation == "Max":
+        out = np.maximum(a, b)
+    elif operation == "Difference":
+        out = np.abs(a - b)
+    else:
+        out = a + b
+    result = image.copy()
+    result[..., :3] = out
+    return {"output": image_value(result)}
+
+
+@_processor("set_channel")
+def _set_channel(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    index = {"R": 0, "G": 1, "B": 2, "A": 3}.get(str(params.get("channel", "R")), 0)
+    out = image.copy()
+    out[..., index] = float(params.get("value", 1.0))
+    return {"output": image_value(out)}
+
+
+@_processor("extract_pass")
+def _extract_pass(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    channel = str(params.get("channel", "R"))
+    if channel == "Luma":
+        return {"value": scalar_value(_luma(image))}
+    index = {"R": 0, "G": 1, "B": 2, "A": 3}.get(channel, 0)
+    return {"value": scalar_value(image[..., index])}
+
+
+@_processor("combine_pass")
+def _combine_pass(inputs, params, context):
+    channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
+    return {"output": image_value(np.stack([*channels, np.ones_like(channels[0])], axis=-1))}
+
+
+@_processor("alpha_threshold")
+def _alpha_threshold(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    threshold = float(params.get("threshold", 0.5))
+    softness = float(params.get("softness", 0.0))
+    out = image.copy()
+    out[..., 3] = _smoothstep(threshold - softness, threshold + softness, out[..., 3])
+    return {"output": image_value(out)}
+
+
+# --- transform processors -------------------------------------------------------------------------------------
+def _inverse_transform(image: np.ndarray, translate_x: float, translate_y: float, rotate: float, scale: float,
+                       center_x: float, center_y: float, order: int) -> np.ndarray:
+    """Resample `image` through the inverse of a translate / rotate / scale transform."""
+    height, width = image.shape[:2]
+    cx, cy = center_x * (width - 1), center_y * (height - 1)
+    angle = np.radians(-rotate)
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    px = x - cx - translate_x
+    py = y - cy - translate_y
+    sx = (cos_a * px - sin_a * py) / max(1e-6, scale) + cx
+    sy = (sin_a * px + cos_a * py) / max(1e-6, scale) + cy
+    return _sample(image, sx, sy, order)
+
+
+@_processor("transform")
+def _transform(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    order = {"Nearest": 0, "Bilinear": 1, "Bicubic": 3}.get(str(params.get("filter", "Bilinear")), 1)
+    out = _inverse_transform(image, float(params.get("translate_x", 0.0)), float(params.get("translate_y", 0.0)),
+                             float(params.get("rotate", 0.0)), float(params.get("scale", 1.0)),
+                             float(params.get("center_x", 0.5)), float(params.get("center_y", 0.5)), order)
+    return {"output": image_value(out)}
+
+
+@_processor("crop")
+def _crop(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    x0 = int(round(float(params.get("x", 0.0)) * (width - 1)))
+    y0 = int(round(float(params.get("y", 0.0)) * (height - 1)))
+    x1 = max(x0 + 1, int(round((float(params.get("x", 0.0)) + float(params.get("width", 1.0))) * width)))
+    y1 = max(y0 + 1, int(round((float(params.get("y", 0.0)) + float(params.get("height", 1.0))) * height)))
+    out = image[y0:min(height, y1), x0:min(width, x1)].copy()
+    feather = float(params.get("feather", 0.0))
+    if feather > 0.0 and out.size:
+        matte = _shape_mask(EvalContext(out.shape[1], out.shape[0]), 1.0, 1.0, 0.5, 0.5, feather, False)
+        out[..., 3] *= matte
+    return {"output": image_value(out)}
+
+
+@_processor("resize")
+def _resize(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    width = max(1, int(params.get("width", image.shape[1])))
+    height = max(1, int(params.get("height", image.shape[0])))
+    return {"output": image_value(_fit_channels(image, height, width, 4))}
+
+
+@_processor("reformat")
+def _reformat(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    width = max(1, int(params.get("width", image.shape[1])))
+    height = max(1, int(params.get("height", image.shape[0])))
+    mode = str(params.get("fit", "Stretch"))
+    if mode != "Stretch" and image.shape[0] > 0 and image.shape[1] > 0:
+        scale = max(width / image.shape[1], height / image.shape[0]) if mode == "Fill" else min(
+            width / image.shape[1], height / image.shape[0])
+        new_w, new_h = max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale))
+        scaled = _fit_channels(image, new_h, new_w, 4)
+        canvas = np.zeros((height, width, 4), np.float32)
+        x0, y0 = (width - new_w) // 2, (height - new_h) // 2
+        canvas[max(0, y0):max(0, y0) + new_h, max(0, x0):max(0, x0) + new_w] = \
+            scaled[:max(0, height - y0), :max(0, width - x0)]
+        return {"output": image_value(canvas)}
+    return {"output": image_value(_fit_channels(image, height, width, 4))}
+
+
+def _homography(source_points: np.ndarray, destination_points: np.ndarray) -> np.ndarray:
+    """The 3x3 homography mapping `source_points` to `destination_points`."""
+    matrix = []
+    for (sx, sy), (dx, dy) in zip(source_points, destination_points):
+        matrix.append([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy, -dx])
+        matrix.append([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy, -dy])
+    _, _, vh = np.linalg.svd(np.asarray(matrix, np.float64))
+    return (vh[-1] / vh[-1, -1]).reshape(3, 3)
+
+
+@_processor("corner_pin")
+def _corner_pin(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    destination = np.array([[params.get("x0", 0), params.get("y0", 0)],
+                            [params.get("x1", 1), params.get("y1", 0)],
+                            [params.get("x2", 1), params.get("y2", 1)],
+                            [params.get("x3", 0), params.get("y3", 1)]], dtype=np.float64)
+    source = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float64)
+    inverse = _homography(destination, source)                     # destination → source for sampling
+    y, x = np.mgrid[0:height, 0:width].astype(np.float64)
+    u = x / max(1.0, width - 1.0)
+    v = y / max(1.0, height - 1.0)
+    denom = inverse[2, 0] * u + inverse[2, 1] * v + inverse[2, 2]
+    denom = np.where(np.abs(denom) > 1e-12, denom, 1e-12)
+    sx = (inverse[0, 0] * u + inverse[0, 1] * v + inverse[0, 2]) / denom * (width - 1.0)
+    sy = (inverse[1, 0] * u + inverse[1, 1] * v + inverse[1, 2]) / denom * (height - 1.0)
+    return {"output": image_value(_sample(image, sx.astype(np.float32), sy.astype(np.float32), 1))}
+
+
+@_processor("mirror")
+def _mirror(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    axis = str(params.get("axis", "Horizontal"))
+    out = image
+    if axis in ("Horizontal", "Both"):
+        out = np.flip(out, axis=1)
+    if axis in ("Vertical", "Both"):
+        out = np.flip(out, axis=0)
+    return {"output": image_value(np.ascontiguousarray(out))}
+
+
+@_processor("rotate90")
+def _rotate90(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    turns = {"0°": 0, "90°": 1, "180°": 2, "270°": 3}.get(str(params.get("turns", "0°")), 0)
+    return {"output": image_value(np.ascontiguousarray(np.rot90(image, turns)))}
+
+
+@_processor("offset_wrap")
+def _offset_wrap(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    dx, dy = int(round(params.get("x", 0))), int(round(params.get("y", 0)))
+    if params.get("wrap", True):
+        out = np.roll(image, (dy, dx), axis=(0, 1))
+    else:
+        out = _shift(image, dx, dy, order=0)
+    return {"output": image_value(np.ascontiguousarray(out.astype(np.float32)))}
+
+
+@_processor("tile")
+def _tile(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    x, y = max(1, int(params.get("x", 2))), max(1, int(params.get("y", 2)))
+    if params.get("mirror", False):
+        image = np.concatenate([image, np.flip(image, axis=1)], axis=1)
+        image = np.concatenate([image, np.flip(image, axis=0)], axis=0)
+    out = np.tile(image, (y, x, 1))
+    return {"output": image_value(out)}
+
+
+@_processor("border_extend")
+def _border_extend(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    left, right = int(params.get("left", 0)), int(params.get("right", 0))
+    top, bottom = int(params.get("top", 0)), int(params.get("bottom", 0))
+    mode = str(params.get("mode", "Edge"))
+    if mode == "Transparent":
+        pad_mode, value = "constant", 0.0
+    elif mode == "Wrap":
+        pad_mode, value = "wrap", 0.0
+    else:
+        pad_mode, value = "edge", 0.0
+    padding = ((top, bottom), (left, right), (0, 0))
+    if pad_mode == "constant":
+        out = np.pad(image, padding, mode="constant", constant_values=value)
+    else:
+        out = np.pad(image, padding, mode=pad_mode)
+    return {"output": image_value(out)}
+
+
+@_processor("shear")
+def _shear(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    sx = x - float(params.get("x", 0.0)) * (y - height / 2.0)
+    sy = y - float(params.get("y", 0.0)) * (x - width / 2.0)
+    return {"output": image_value(_sample(image, sx, sy, 1))}
+
+
+@_processor("polar")
+def _polar(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    nx = (x / max(1.0, width - 1.0)) * 2.0 - 1.0
+    ny = (y / max(1.0, height - 1.0)) * 2.0 - 1.0
+    radius = np.sqrt(nx * nx + ny * ny)
+    angle = np.arctan2(ny, nx) / (2.0 * np.pi) + 0.5
+    if str(params.get("mode", "Linear → Polar")).startswith("Linear"):
+        sx, sy = angle * (width - 1.0), np.clip(radius, 0.0, 1.0) * (height - 1.0)
+    else:
+        sx, sy = np.clip(radius, 0.0, 1.0) * (width - 1.0), angle * (height - 1.0)
+    return {"output": image_value(_sample(image, sx.astype(np.float32), sy.astype(np.float32), 1))}
+
+
+@_processor("kaleidoscope")
+def _kaleidoscope(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    segments = max(2, int(params.get("segments", 6)))
+    offset = float(params.get("angle", 0.0)) / 360.0
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    nx = x / max(1.0, width - 1.0) - 0.5
+    ny = y / max(1.0, height - 1.0) - 0.5
+    angle = np.arctan2(ny, nx) / (2.0 * np.pi) + offset
+    radius = np.sqrt(nx * nx + ny * ny)
+    sector = np.mod(angle * segments, 1.0)
+    sector = np.where(sector > 0.5, 1.0 - sector, sector)
+    sx = (sector * 2.0) * (width - 1.0)
+    sy = np.clip(radius * 2.0, 0.0, 1.0) * (height - 1.0)
+    return {"output": image_value(_sample(image, sx.astype(np.float32), sy.astype(np.float32), 1))}
+
+
+@_processor("twirl")
+def _twirl(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    dx, dy = x - cx, y - cy
+    radius = np.sqrt(dx * dx + dy * dy) / max(1.0, min(width, height) / 2.0)
+    falloff = np.clip(1.0 - radius / max(1e-6, float(params.get("radius", 0.5))), 0.0, 1.0)
+    angle = float(params.get("amount", 2.0)) * falloff
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
+    sx = cos_a * dx - sin_a * dy + cx
+    sy = sin_a * dx + cos_a * dy + cy
+    return {"output": image_value(_sample(image, sx, sy, 1))}
+
+
+@_processor("ripple")
+def _ripple(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    amplitude = float(params.get("amplitude", 20.0))
+    wavelength = max(1.0, float(params.get("wavelength", 100.0)))
+    phase = np.radians(float(params.get("phase", 0.0)))
+    direction = str(params.get("direction", "Horizontal"))
+    if direction == "Vertical":
+        wave = np.sin(2.0 * np.pi * y / wavelength + phase)
+        sx, sy = x + amplitude * wave, y
+    elif direction == "Radial":
+        cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+        radius = np.sqrt((x - cx) ** 2 + (y - cy) ** 2)
+        wave = np.sin(2.0 * np.pi * radius / wavelength + phase)
+        sx, sy = x + amplitude * wave, y + amplitude * wave
+    else:
+        wave = np.sin(2.0 * np.pi * x / wavelength + phase)
+        sx, sy = x, y + amplitude * wave
+    return {"output": image_value(_sample(image, sx, sy, 1))}
+
+
+@_processor("displace")
+def _displace(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    vectors = to_vector(inputs.get("vector"), context, 2)
+    amount = float(params.get("amount", 20.0))
+    height, width = image.shape[:2]
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    sx = x + vectors[..., 0] * amount
+    sy = y + vectors[..., 1] * amount
+    return {"output": image_value(_sample(image, sx, sy, 1))}
+
+
+@_processor("stmap")
+def _stmap(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    uv = to_vector(inputs.get("vector"), context, 2)
+    height, width = image.shape[:2]
+    sx = np.clip(uv[..., 0], 0.0, 1.0) * (width - 1.0)
+    sy = np.clip(uv[..., 1], 0.0, 1.0) * (height - 1.0)
+    return {"output": image_value(_sample(image, sx.astype(np.float32), sy.astype(np.float32), 1))}
+
+
+@_processor("lens_distortion")
+def _lens_distortion(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    height, width = image.shape[:2]
+    cx, cy = float(params.get("center_x", 0.5)) * (width - 1), float(params.get("center_y", 0.5)) * (height - 1)
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    nx = (x - cx) / max(1.0, width / 2.0)
+    ny = (y - cy) / max(1.0, height / 2.0)
+    radius2 = nx * nx + ny * ny
+    factor = 1.0 + float(params.get("k1", 0.2)) * radius2 + float(params.get("k2", 0.0)) * radius2 * radius2
+    sx = nx * factor * (width / 2.0) + cx
+    sy = ny * factor * (height / 2.0) + cy
+    return {"output": image_value(_sample(image, sx, sy, 1))}
+
+
+# --- filter processors ----------------------------------------------------------------------------------------
+@_processor("blur")
+def _blur(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    radius = float(params.get("radius", 0.0))
+    if radius <= 0.0:
+        return {"output": image_value(image)}
+    return {"output": image_value(_blur_image(image, max(1e-4, radius / 3.0)))}
+
+
+@_processor("box_blur")
+def _box_blur(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    radius = int(round(float(params.get("radius", 4.0))))
+    if radius <= 0:
+        return {"output": image_value(image)}
+    size = 2 * radius + 1
+    out = np.stack([ndimage.uniform_filter(image[..., c], size=size, mode="nearest") for c in range(4)], axis=-1)
+    return {"output": image_value(out)}
+
+
+@_processor("median")
+def _median(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    size = max(1, int(params.get("size", 3)))
+    if size <= 1:
+        return {"output": image_value(image)}
+    out = np.stack([ndimage.median_filter(image[..., c], size=size, mode="nearest") for c in range(4)], axis=-1)
+    return {"output": image_value(out)}
+
+
+@_processor("bilateral")
+def _bilateral(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    sigma_color = max(1e-4, float(params.get("sigma_color", 0.1)))
+    sigma_space = max(0.1, float(params.get("sigma_space", 5.0)))
+    base = _blur_image(image, sigma_space / 3.0)
+    difference = np.mean((image[..., :3] - base[..., :3]) ** 2, axis=-1)
+    weight = np.exp(-difference / (2.0 * sigma_color * sigma_color))[..., None]
+    out = base * (1.0 - weight) + image * weight
+    return {"output": image_value(out)}
+
+
+@_processor("defocus")
+def _defocus(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    radius = float(params.get("radius", 8.0))
+    sigma = max(1e-4, radius / 3.0)
+    blurred = _blur_image(image, sigma)
+    depth_input = inputs.get("depth")
+    if depth_input is None:
+        return {"output": image_value(blurred)}
+    depth = to_scalar(depth_input, context)
+    focus = float(params.get("focus", 10.0))
+    depth_range = max(1e-4, float(params.get("range", 5.0)))
+    weight = np.clip(1.0 - np.abs(depth - focus) / depth_range, 0.0, 1.0)[..., None]
+    out = image * (1.0 - weight) + blurred * weight
+    return {"output": image_value(out)}
+
+
+def _average_shifts(image: np.ndarray, dx: float, dy: float, steps: int) -> np.ndarray:
+    """Average shifted copies along a direction (a cheap motion blur)."""
+    total = np.zeros_like(image)
+    for step in range(steps):
+        offset = (step - (steps - 1) / 2.0) / max(1, steps - 1)
+        total += _shift(image, dx * offset, dy * offset, order=1)
+    return (total / steps).astype(np.float32)
+
+
+@_processor("motion_blur", "directional_blur")
+def _motion_blur(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    length = float(params.get("length", 20.0))
+    if length <= 0.0:
+        return {"output": image_value(image)}
+    angle = np.radians(float(params.get("angle", 0.0)))
+    steps = max(2, min(64, int(abs(length)) + 2))
+    out = _average_shifts(image, np.cos(angle) * length, np.sin(angle) * length, steps)
+    return {"output": image_value(out)}
+
+
+@_processor("zoom_blur")
+def _zoom_blur(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    amount = float(params.get("amount", 0.2))
+    if amount <= 0.0:
+        return {"output": image_value(image)}
+    cx, cy = float(params.get("center_x", 0.5)), float(params.get("center_y", 0.5))
+    total = np.zeros_like(image)
+    steps = 12
+    for step in range(steps):
+        scale = 1.0 + amount * (step / (steps - 1))
+        total += _inverse_transform(image, 0.0, 0.0, 0.0, scale, cx, cy, 1)
+    return {"output": image_value(total / steps)}
+
+
+@_processor("radial_blur")
+def _radial_blur(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    amount = float(params.get("amount", 20.0))
+    if amount <= 0.0:
+        return {"output": image_value(image)}
+    cx, cy = float(params.get("center_x", 0.5)), float(params.get("center_y", 0.5))
+    total = np.zeros_like(image)
+    steps = 12
+    for step in range(steps):
+        angle = amount * (step / (steps - 1) - 0.5)
+        total += _inverse_transform(image, 0.0, 0.0, angle, 1.0, cx, cy, 1)
+    return {"output": image_value(total / steps)}
+
+
+def _bright_pass(image: np.ndarray, threshold: float) -> np.ndarray:
+    rgb = np.maximum(image[..., :3] - threshold, 0.0)
+    alpha = image[..., 3:4]
+    return np.concatenate([rgb * alpha, alpha], axis=-1).astype(np.float32)
+
+
+@_processor("glow", "fog_glow")
+def _glow(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    threshold = float(params.get("threshold", 1.0))
+    radius = float(params.get("radius", 20.0))
+    intensity = float(params.get("intensity", 1.0))
+    halo = _blur_image(_bright_pass(image, threshold), max(1e-4, radius / 3.0))
+    out = image.copy()
+    out[..., :3] += halo[..., :3] * intensity
+    out[..., 3] = np.maximum(out[..., 3], halo[..., 3] * intensity)
+    return {"output": image_value(out)}
+
+
+@_processor("streaks")
+def _streaks(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    length = float(params.get("length", 100.0))
+    if length <= 0.0:
+        return {"output": image_value(image)}
+    bright = _bright_pass(image, float(params.get("threshold", 1.0)))
+    angle = np.radians(float(params.get("angle", 0.0)))
+    streaks = _average_shifts(bright, np.cos(angle) * length, np.sin(angle) * length, 24)
+    out = image.copy()
+    out[..., :3] += streaks[..., :3]
+    return {"output": image_value(out)}
+
+
+@_processor("high_pass")
+def _high_pass(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    blurred = _blur_image(image, max(1e-4, float(params.get("radius", 5.0)) / 3.0))
+    out = image.copy()
+    out[..., :3] = image[..., :3] - blurred[..., :3] + 0.5
+    return {"output": image_value(out)}
+
+
+@_processor("low_pass")
+def _low_pass(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    return {"output": image_value(_blur_image(image, max(1e-4, float(params.get("radius", 5.0)) / 3.0)))}
+
+
+@_processor("sharpen")
+def _sharpen(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    blurred = _blur_image(image, max(1e-4, float(params.get("radius", 2.0)) / 3.0))
+    amount = float(params.get("amount", 1.0))
+    out = image.copy()
+    out[..., :3] = image[..., :3] + (image[..., :3] - blurred[..., :3]) * amount
+    return {"output": image_value(out)}
+
+
+@_processor("edge_detect")
+def _edge_detect(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    grey = _luma(image)
+    mode = str(params.get("mode", "Sobel"))
+    if mode == "Laplacian":
+        edge = np.abs(ndimage.laplace(grey))
+    elif mode == "Prewitt":
+        edge = np.hypot(ndimage.prewitt(grey, axis=0), ndimage.prewitt(grey, axis=1))
+    else:
+        edge = np.hypot(ndimage.sobel(grey, axis=0), ndimage.sobel(grey, axis=1))
+    edge = np.clip(edge, 0.0, 1.0)
+    out = image.copy()
+    out[..., :3] = edge[..., None]
+    return {"output": image_value(out)}
+
+
+@_processor("emboss")
+def _emboss(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    grey = _luma(image)
+    angle = np.radians(float(params.get("angle", 45.0)))
+    dx, dy = np.cos(angle), np.sin(angle)
+    embossed = ndimage.sobel(grey, axis=1) * dx + ndimage.sobel(grey, axis=0) * dy
+    out = image.copy()
+    out[..., :3] = 0.5 + embossed[..., None] * float(params.get("strength", 1.0)) * 0.5
+    return {"output": image_value(out)}
+
+
+def _morph_alpha(image: np.ndarray, size: int, operation: str) -> np.ndarray:
+    """Morphological change to alpha only (erode / dilate / open / close)."""
+    if size <= 0:
+        return image
+    alpha = image[..., 3]
+    if operation in ("erode", "open"):
+        alpha = ndimage.minimum_filter(alpha, size=size, mode="nearest")
+    if operation in ("open",):
+        alpha = ndimage.maximum_filter(alpha, size=size, mode="nearest")
+    if operation in ("dilate", "close"):
+        alpha = ndimage.maximum_filter(alpha, size=size, mode="nearest")
+    if operation in ("close",):
+        alpha = ndimage.minimum_filter(alpha, size=size, mode="nearest")
+    out = image.copy()
+    out[..., 3] = alpha
+    return out
+
+
+@_processor("erode")
+def _erode(inputs, params, context):
+    return {"output": image_value(_morph_alpha(to_image(inputs.get("input"), context),
+                                               int(params.get("size", 2)), "erode"))}
+
+
+@_processor("dilate")
+def _dilate(inputs, params, context):
+    return {"output": image_value(_morph_alpha(to_image(inputs.get("input"), context),
+                                               int(params.get("size", 2)), "dilate"))}
+
+
+@_processor("open")
+def _open(inputs, params, context):
+    return {"output": image_value(_morph_alpha(to_image(inputs.get("input"), context),
+                                               int(params.get("size", 2)), "open"))}
+
+
+@_processor("close")
+def _close(inputs, params, context):
+    return {"output": image_value(_morph_alpha(to_image(inputs.get("input"), context),
+                                               int(params.get("size", 2)), "close"))}
+
+
+@_processor("denoise")
+def _denoise(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    size = max(1, int(params.get("size", 3)))
+    strength = float(params.get("strength", 0.5))
+    if size <= 1 or strength <= 0.0:
+        return {"output": image_value(image)}
+    smoothed = np.stack([ndimage.median_filter(image[..., c], size=size, mode="nearest") for c in range(4)], axis=-1)
+    out = image * (1.0 - strength) + smoothed * strength
+    return {"output": image_value(out)}
+
+
+@_processor("pixelate")
+def _pixelate(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    size = max(1, int(params.get("size", 8)))
+    if size <= 1:
+        return {"output": image_value(image)}
+    height, width = image.shape[:2]
+    small = np.stack([ndimage.zoom(image[..., c], (1.0 / size, 1.0 / size), order=0) for c in range(4)], axis=-1)
+    small = _fit_channels(small, max(1, height // size), max(1, width // size), 4)
+    out = _fit_channels(small, height, width, 4)
+    return {"output": image_value(out)}
+
+
+@_processor("diffusion")
+def _diffusion(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    blurred = _blur_image(image, max(1e-4, float(params.get("radius", 20.0)) / 3.0))
+    intensity = float(params.get("intensity", 0.5))
+    out = image * (1.0 - intensity) + blurred * intensity
+    return {"output": image_value(out)}
+
+
+# --- composite processors -------------------------------------------------------------------------------------
+@_processor("mix", "merge")
+def _mix(inputs, params, context):
+    fg = to_image(inputs.get("fg") if "fg" in inputs else inputs.get("a"), context)
+    bg = to_image(inputs.get("bg") if "bg" in inputs else inputs.get("b"), context)
+    mode = str(params.get("blend", params.get("operation", "Over")))
+    factor = float(params.get("factor", params.get("mix", 1.0)))
+    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    return {"output": image_value(_mix_images(fg, bg, factor, mode, mask))}
+
+
+@_processor("alpha_over")
+def _alpha_over(inputs, params, context):
+    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    return {"output": image_value(_mix_images(fg, bg, float(params.get("factor", 1.0)), "Over", mask))}
+
+
+@_processor("alpha_under")
+def _alpha_under(inputs, params, context):
+    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    return {"output": image_value(_mix_images(bg, fg, float(params.get("factor", 1.0)), "Over", mask))}
+
+
+@_processor("porter_duff")
+def _porter_duff(inputs, params, context):
+    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    mode = str(params.get("mode", "Over"))
+    fa, ba = fg[..., 3:4], bg[..., 3:4]
+    if mode == "In":
+        rgb, alpha = fg[..., :3] * ba, fa * ba
+    elif mode == "Out":
+        rgb, alpha = fg[..., :3] * (1.0 - ba), fa * (1.0 - ba)
+    elif mode == "Atop":
+        rgb, alpha = fg[..., :3] * ba + bg[..., :3] * (1.0 - fa), ba
+    elif mode == "Xor":
+        rgb = fg[..., :3] * (1.0 - ba) + bg[..., :3] * (1.0 - fa)
+        alpha = fa * (1.0 - ba) + ba * (1.0 - fa)
+    elif mode == "Under":
+        return {"output": image_value(_over(bg, fg))}
+    else:
+        return {"output": image_value(_over(fg, bg))}
+    return {"output": image_value(np.concatenate([rgb, np.clip(alpha, 0.0, 1.0)], axis=-1))}
+
+
+@_processor("switch")
+def _switch(inputs, params, context):
+    index = max(1, int(params.get("index", 1)))
+    chosen = inputs.get(f"input{index}")
+    if chosen is None:
+        chosen = next((value for value in inputs.values() if value is not None), None)
+    return {"output": image_value(to_image(chosen, context))}
+
+
+@_processor("key_mix")
+def _key_mix(inputs, params, context):
+    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    mask = to_mask(inputs.get("mask"), context)
+    return {"output": image_value(_mix_images(fg, bg, 1.0, "Over", mask))}
+
+
+@_processor("z_combine", "depth_merge")
+def _z_combine(inputs, params, context):
+    image_a, image_b = to_image(inputs.get("image_a"), context), to_image(inputs.get("image_b"), context)
+    depth_a = to_scalar(inputs.get("depth_a"), context)
+    depth_b = to_scalar(inputs.get("depth_b"), context)
+    choose_a = depth_a <= depth_b
+    weight = np.where(choose_a, 1.0, 0.0)[..., None]
+    image = image_a * weight + image_b * (1.0 - weight)
+    return {"output": image_value(image), "depth": depth_value(np.minimum(depth_a, depth_b))}
+
+
+@_processor("dissolve")
+def _dissolve(inputs, params, context):
+    a, b = to_image(inputs.get("a"), context), to_image(inputs.get("b"), context)
+    factor = float(params.get("factor", 0.5))
+    return {"output": image_value(a * (1.0 - factor) + b * factor)}
+
+
+@_processor("difference")
+def _difference(inputs, params, context):
+    a, b = to_image(inputs.get("a"), context), to_image(inputs.get("b"), context)
+    gain = float(params.get("gain", 1.0))
+    out = a.copy()
+    out[..., :3] = np.abs(a[..., :3] - b[..., :3]) * gain
+    return {"output": image_value(out)}
+
+
+@_processor("light_wrap")
+def _light_wrap(inputs, params, context):
+    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    radius = max(0.1, float(params.get("radius", 30.0)) / 3.0)
+    intensity = float(params.get("intensity", 0.6))
+    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    wrap = _blur_image(bg, radius)
+    edge = (1.0 - np.clip(fg[..., 3], 0.0, 1.0))[..., None]
+    if mask is not None:
+        edge = edge * (1.0 - mask[..., None])
+    out = fg.copy()
+    out[..., :3] += wrap[..., :3] * edge * intensity
+    return {"output": image_value(out)}
+
+
+@_processor("drop_shadow")
+def _drop_shadow(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    matte = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else image[..., 3]
+    dx, dy = float(params.get("offset_x", 20.0)), float(params.get("offset_y", 20.0))
+    shadow_alpha = _blur_plane(_shift(matte, dx, dy, order=1), max(1e-4, float(params.get("blur", 12.0)) / 3.0))
+    shadow_alpha = np.clip(shadow_alpha, 0.0, 1.0) * float(params.get("opacity", 0.6))
+    shadow = np.zeros_like(image)
+    shadow[..., 3] = shadow_alpha
+    return {"output": image_value(_over(image, shadow))}
+
+
+@_processor("stroke")
+def _stroke(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    matte = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else image[..., 3]
+    width = max(1, int(params.get("width", 4)))
+    ring = np.clip(ndimage.maximum_filter(matte, size=2 * width + 1, mode="nearest") - matte, 0.0, 1.0)
+    colour = _colour(params.get("color", "#ffffff"))[:3]
+    out = image.copy()
+    out[..., :3] = out[..., :3] * (1.0 - ring[..., None]) + colour * ring[..., None]
+    out[..., 3] = np.maximum(out[..., 3], ring)
+    return {"output": image_value(out)}
+
+
+@_processor("texture_overlay")
+def _texture_overlay(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    texture = to_image(inputs.get("texture"), context)
+    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    mode = str(params.get("mode", "Overlay"))
+    return {"output": image_value(_mix_images(texture, image, float(params.get("factor", 1.0)), mode, mask))}
+
+
+@_processor("premultiplied_merge")
+def _premultiplied_merge(inputs, params, context):
+    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    factor = float(params.get("factor", 1.0))
+    fg = fg.copy()
+    fg[..., 3] *= factor
+    return {"output": image_value(_over(fg, bg))}
+
+
+# --- mask / keying processors ---------------------------------------------------------------------------------
+@_processor("rectangle_mask")
+def _rectangle_mask(inputs, params, context):
+    matte = _shape_mask(context, float(params.get("width", 1.0)), float(params.get("height", 1.0)),
+                        float(params.get("center_x", 0.5)), float(params.get("center_y", 0.5)),
+                        float(params.get("feather", 0.0)), False)
+    return {"output": mask_value(matte)}
+
+
+@_processor("ellipse_mask")
+def _ellipse_mask(inputs, params, context):
+    matte = _shape_mask(context, float(params.get("width", 1.0)), float(params.get("height", 1.0)),
+                        float(params.get("center_x", 0.5)), float(params.get("center_y", 0.5)),
+                        float(params.get("feather", 0.0)), True)
+    return {"output": mask_value(matte)}
+
+
+@_processor("mask_combine")
+def _mask_combine(inputs, params, context):
+    a, b = to_mask(inputs.get("a"), context), to_mask(inputs.get("b"), context)
+    operation = str(params.get("operation", "Union"))
+    if operation == "Intersect":
+        out = np.minimum(a, b)
+    elif operation == "Subtract":
+        out = np.clip(a - b, 0.0, 1.0)
+    elif operation == "Difference":
+        out = np.abs(a - b)
+    else:
+        out = np.maximum(a, b)
+    return {"output": mask_value(out)}
+
+
+@_processor("mask_blur")
+def _mask_blur(inputs, params, context):
+    matte = to_mask(inputs.get("mask"), context)
+    radius = float(params.get("radius", 8.0))
+    return {"output": mask_value(_blur_plane(matte, max(0.0, radius / 3.0)))}
+
+
+@_processor("mask_levels")
+def _mask_levels(inputs, params, context):
+    matte = to_mask(inputs.get("mask"), context)
+    black, white = float(params.get("black", 0.0)), float(params.get("white", 1.0))
+    gamma = float(params.get("gamma", 1.0))
+    out = np.clip((matte - black) / max(1e-6, white - black), 0.0, None) ** (1.0 / max(1e-6, gamma))
+    if params.get("invert", False):
+        out = 1.0 - out
+    return {"output": mask_value(np.clip(out, 0.0, 1.0))}
+
+
+@_processor("luma_key")
+def _luma_key(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    low, high = float(params.get("low", 0.2)), float(params.get("high", 0.8))
+    softness = float(params.get("softness", 0.1))
+    matte = _smoothstep(low - softness, high + softness, _luma(image))
+    out = image.copy()
+    out[..., 3] *= matte
+    return {"output": image_value(out), "matte": mask_value(matte)}
+
+
+@_processor("chroma_key")
+def _chroma_key(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    key = _colour(params.get("key", "#00ff00"))[:3]
+    tolerance = max(1e-4, float(params.get("tolerance", 0.15)))
+    softness = max(1e-4, float(params.get("softness", 0.05)))
+    distance = np.sqrt(np.sum((image[..., :3] - key) ** 2, axis=-1))
+    matte = _smoothstep(tolerance, tolerance + softness, distance)
+    out = image.copy()
+    strength = float(params.get("despill", 0.5))
+    if strength > 0.0:
+        spill = np.argmax(key)
+        if spill in (1, 2):
+            other = np.max(np.delete(out[..., :3], spill, axis=-1), axis=-1)
+            out[..., spill] = np.where(out[..., spill] > other,
+                                       out[..., spill] * (1.0 - strength) + other * strength, out[..., spill])
+    out[..., 3] *= matte
+    return {"output": image_value(out), "matte": mask_value(matte)}
+
+
+@_processor("difference_key")
+def _difference_key(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    clean = to_image(inputs.get("clean"), context)
+    difference = np.abs(_luma(image) - _luma(clean))
+    tolerance = max(1e-4, float(params.get("tolerance", 0.1)))
+    matte = _smoothstep(tolerance, 1.0, difference)
+    return {"output": mask_value(matte)}
+
+
+@_processor("despill", "spill_suppress")
+def _despill(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    strength = float(params.get("strength", 0.5))
+    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else np.ones(
+        (context.height, context.width), np.float32)
+    out = image.copy()
+    green_dominance = out[..., 1] - np.maximum(out[..., 0], out[..., 2])
+    reduction = np.clip(green_dominance, 0.0, None) * strength * mask
+    out[..., 1] -= reduction
+    return {"output": image_value(out)}
+
+
+@_processor("matte_cleanup")
+def _matte_cleanup(inputs, params, context):
+    matte = to_mask(inputs.get("mask"), context)
+    erode = int(params.get("erode", 0))
+    dilate = int(params.get("dilate", 0))
+    if erode > 0:
+        matte = ndimage.minimum_filter(matte, size=2 * erode + 1, mode="nearest")
+    if dilate > 0:
+        matte = ndimage.maximum_filter(matte, size=2 * dilate + 1, mode="nearest")
+    matte = _blur_plane(matte, max(0.0, float(params.get("blur", 0.0)) / 3.0))
+    return {"output": mask_value(np.clip(matte, 0.0, 1.0))}
+
+
+@_processor("edge_extend")
+def _edge_extend(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    matte = to_mask(inputs.get("mask"), context)
+    blurred = _blur_image(image, max(0.1, float(params.get("radius", 4.0)) / 3.0))
+    blend = np.clip(matte, 0.0, 1.0)[..., None]
+    out = image * blend + blurred * (1.0 - blend)
+    out[..., 3] = image[..., 3]
+    return {"output": image_value(out)}
+
+
+@_processor("holdout")
+def _holdout(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    matte = to_mask(inputs.get("mask"), context)
+    out = image.copy()
+    out[..., 3] *= (1.0 - matte)
+    return {"output": image_value(out)}
+
+
+@_processor("alpha_matte")
+def _alpha_matte(inputs, params, context):
+    return {"output": mask_value(to_mask(inputs.get("input"), context))}
+
+
+@_processor("mask_mix")
+def _mask_mix(inputs, params, context):
+    image = to_image(inputs.get("input"), context)
+    matte = to_mask(inputs.get("mask"), context)
+    out = image.copy()
+    out[..., 3] *= matte
+    return {"output": image_value(out)}
+
+
+@_processor("matte_from_depth")
+def _matte_from_depth(inputs, params, context):
+    depth = to_scalar(inputs.get("depth"), context)
+    near, far = float(params.get("near", 5.0)), float(params.get("far", 20.0))
+    matte = 1.0 - _smoothstep(near, far, depth)
+    return {"output": mask_value(matte)}
+
+
+# --- source / generator processors ----------------------------------------------------------------------------
+def _solid(context: EvalContext, colour: np.ndarray) -> np.ndarray:
+    image = np.empty((context.height, context.width, 4), dtype=np.float32)
+    image[...] = colour
+    return image
+
+
+@_processor("color")
+def _color(inputs, params, context):
+    colour = _colour(params.get("color", "#808080"))
+    colour[3] = float(params.get("alpha", 1.0))
+    return {"output": image_value(_solid(context, colour))}
+
+
+@_processor("gradient")
+def _gradient(inputs, params, context):
+    x, y = _grid(context.height, context.width)
+    cx, cy = float(params.get("center_x", 0.5)), float(params.get("center_y", 0.5))
+    angle = np.radians(float(params.get("angle", 0.0)))
+    kind = str(params.get("type", "Linear"))
+    dx, dy = x - cx, y - cy
+    if kind == "Radial":
+        value = np.sqrt(dx * dx + dy * dy) / 0.7071
+    elif kind == "Angular":
+        value = np.arctan2(dy, dx) / (2.0 * np.pi) + 0.5
+    elif kind == "Diamond":
+        value = np.abs(dx) + np.abs(dy)
+    else:
+        value = 0.5 + dx * np.cos(angle) + dy * np.sin(angle)
+    value = np.clip(value, 0.0, 1.0)[..., None]
+    low, high = _colour(params.get("color1", "#000000"))[:3], _colour(params.get("color2", "#ffffff"))[:3]
+    rgb = low + (high - low) * value
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = rgb
+    return {"output": image_value(image)}
+
+
+@_processor("checker")
+def _checker(inputs, params, context):
+    size = max(1, int(params.get("size", 32)))
+    x, y = _grid(context.height, context.width)
+    px, py = (x * max(1, context.width - 1)).astype(np.int32), (y * max(1, context.height - 1)).astype(np.int32)
+    parity = ((px // size) + (py // size)) % 2
+    low, high = _colour(params.get("color1", "#202020"))[:3], _colour(params.get("color2", "#d0d0d0"))[:3]
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = np.where(parity[..., None] == 0, low, high)
+    return {"output": image_value(image)}
+
+
+@_processor("grid")
+def _grid_node(inputs, params, context):
+    size = max(2, int(params.get("size", 40)))
+    thickness = max(1, int(params.get("thickness", 1)))
+    y, x = np.mgrid[0:context.height, 0:context.width]
+    lines = ((x % size) < thickness) | ((y % size) < thickness)
+    low, high = _colour(params.get("color1", "#101010"))[:3], _colour(params.get("color2", "#e0e0e0"))[:3]
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = np.where(lines[..., None], high, low)
+    return {"output": image_value(image)}
+
+
+@_processor("noise")
+def _noise(inputs, params, context):
+    kind = str(params.get("type", "Fractal"))
+    field = _rand_field(context, int(params.get("seed", 0))) if kind == "White" else _fractal_noise(
+        context, float(params.get("scale", 40.0)), float(params.get("detail", 2.0)),
+        int(params.get("seed", 0)), kind == "Turbulence")
+    field = np.clip((field - 0.5) * float(params.get("contrast", 1.0)) + 0.5, 0.0, 1.0)
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = field[..., None]
+    return {"output": image_value(image), "value": scalar_value(field)}
+
+
+@_processor("voronoi")
+def _voronoi(inputs, params, context):
+    count = max(2, int(params.get("scale", 12)))
+    rng = np.random.default_rng(int(params.get("seed", 0)))
+    jitter = float(params.get("jitter", 1.0))
+    points = [(rng.random() * context.width, rng.random() * context.height) for _ in range(count)]
+    y, x = np.mgrid[0:context.height, 0:context.width].astype(np.float32)
+    distance = np.full((context.height, context.width), np.inf, dtype=np.float32)
+    for px, py in points:
+        d = np.hypot(x - px, y - py)
+        distance = np.minimum(distance, d)
+    distance = distance / max(1.0, distance.max())
+    wave = np.sin(distance * np.pi * jitter)
+    field = np.clip(0.5 + 0.5 * wave, 0.0, 1.0)
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = field[..., None]
+    return {"output": image_value(image), "value": scalar_value(field)}
+
+
+@_processor("wave")
+def _wave_node(inputs, params, context):
+    x, y = _grid(context.height, context.width)
+    scale = max(1.0, float(params.get("scale", 60.0)))
+    direction = str(params.get("direction", "Horizontal"))
+    phase = np.radians(float(params.get("phase", 0.0)))
+    if direction == "Vertical":
+        argument = y * context.height / scale
+    elif direction == "Radial":
+        argument = np.hypot(x - 0.5, y - 0.5) * max(context.width, context.height) / scale
+    else:
+        argument = x * context.width / scale
+    field = 0.5 + 0.5 * np.sin(2.0 * np.pi * argument + phase) * float(params.get("amplitude", 1.0))
+    field = np.clip(field, 0.0, 1.0).astype(np.float32)
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = field[..., None]
+    return {"output": image_value(image), "value": scalar_value(field)}
+
+
+@_processor("bricks")
+def _bricks(inputs, params, context):
+    size = max(4, int(params.get("size", 60)))
+    mortar = max(0, int(params.get("mortar", 4)))
+    y, x = np.mgrid[0:context.height, 0:context.width]
+    row = y // size
+    shifted = x + (row % 2) * (size // 2)
+    in_x = (shifted % size) >= mortar
+    in_y = (y % size) >= mortar
+    brick = in_x & in_y
+    low, high = _colour(params.get("color1", "#8a4b3a"))[:3], _colour(params.get("color2", "#d8d0c0"))[:3]
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = np.where(brick[..., None], low, high)
+    return {"output": image_value(image)}
+
+
+@_processor("shape")
+def _shape(inputs, params, context):
+    ellipse = str(params.get("shape", "Rectangle")) == "Ellipse"
+    matte = _shape_mask(context, float(params.get("width", 0.6)), float(params.get("height", 0.6)),
+                        float(params.get("center_x", 0.5)), float(params.get("center_y", 0.5)),
+                        float(params.get("feather", 0.0)), ellipse)
+    colour = _colour(params.get("color", "#ffffff"))
+    image = _solid(context, colour)
+    image[..., 3] = matte
+    return {"output": image_value(image), "matte": mask_value(matte)}
+
+
+@_processor("read_image")
+def _read_image(inputs, params, context):
+    path = str(params.get("path", "")).strip()
+    if not path:
+        return {"output": image_value(np.zeros((context.height, context.width, 4), np.float32))}
+    cache = context.image_cache()
+    if path not in cache:
+        try:
+            from .images import load_image
+            cache[path] = load_image(path).pixels
+        except Exception:                                                 # noqa: BLE001 - a missing file is not fatal
+            cache[path] = np.zeros((1, 1, 4), np.float32)
+    return {"output": image_value(_fit_channels(cache[path], context.height, context.width, 4))}
+
+
+@_processor("constant_mask")
+def _constant_mask(inputs, params, context):
+    return {"output": mask_value(np.full((context.height, context.width), float(params.get("value", 1.0)),
+                                         dtype=np.float32))}
+
+
+@_processor("noise_mask")
+def _noise_mask(inputs, params, context):
+    field = _fractal_noise(context, float(params.get("scale", 40.0)), float(params.get("detail", 2.0)),
+                           int(params.get("seed", 0)), False)
+    return {"output": mask_value(field)}
+
+
+@_processor("time")
+def _time(inputs, params, context):
+    frame = float(params.get("frame", context.frame or 1))
+    return {"output": scalar_value(np.full((context.height, context.width), frame, dtype=np.float32))}
+
+
+@_processor("color_ramp")
+def _color_ramp(inputs, params, context):
+    value = np.clip(to_scalar(inputs.get("input"), context), 0.0, 1.0)[..., None]
+    low, high = _colour(params.get("color1", "#000000"))[:3], _colour(params.get("color2", "#ffffff"))[:3]
+    image = np.ones((context.height, context.width, 4), dtype=np.float32)
+    image[..., :3] = low + (high - low) * value
+    return {"output": image_value(image)}
+
+
+@_processor("value")
+def _value(inputs, params, context):
+    return {"output": scalar_value(np.full((context.height, context.width), float(params.get("value", 0.0)),
+                                           dtype=np.float32))}
+
+
+# --- utility processors ---------------------------------------------------------------------------------------
+def _scalar_input(inputs, key: str, context: EvalContext, default: float = 0.0) -> np.ndarray:
+    value = inputs.get(key)
+    if value is None:
+        return np.full((context.height, context.width), float(default), dtype=np.float32)
+    return to_scalar(value, context)
+
+
+@_processor("math")
+def _math(inputs, params, context):
+    a = _scalar_input(inputs, "input", context)
+    b = _scalar_input(inputs, "b", context, float(params.get("value", 1.0)))
+    operation = str(params.get("operation", "Add"))
+    if operation == "Subtract":
+        out = a - b
+    elif operation == "Multiply":
+        out = a * b
+    elif operation == "Divide":
+        out = a / np.where(np.abs(b) > 1e-8, b, 1e-8)
+    elif operation == "Power":
+        out = np.power(np.clip(a, 0.0, None), b)
+    elif operation == "Min":
+        out = np.minimum(a, b)
+    elif operation == "Max":
+        out = np.maximum(a, b)
+    elif operation == "Absolute":
+        out = np.abs(a)
+    else:
+        out = a + b
+    return {"output": scalar_value(out)}
+
+
+@_processor("map_range")
+def _map_range(inputs, params, context):
+    value = _scalar_input(inputs, "input", context)
+    fmin, fmax = float(params.get("from_min", 0.0)), float(params.get("from_max", 1.0))
+    tmin, tmax = float(params.get("to_min", 0.0)), float(params.get("to_max", 1.0))
+    fraction = (value - fmin) / max(1e-6, fmax - fmin)
+    return {"output": scalar_value(tmin + fraction * (tmax - tmin))}
+
+
+@_processor("scalar_clamp")
+def _scalar_clamp(inputs, params, context):
+    value = _scalar_input(inputs, "input", context)
+    return {"output": scalar_value(np.clip(value, float(params.get("minimum", 0.0)),
+                                           float(params.get("maximum", 1.0))))}
+
+
+@_processor("scalar_mix")
+def _scalar_mix(inputs, params, context):
+    a = _scalar_input(inputs, "input", context)
+    b = _scalar_input(inputs, "b", context)
+    factor = float(params.get("factor", 0.5))
+    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else np.ones_like(a)
+    weight = factor * np.clip(mask, 0.0, 1.0)
+    return {"output": scalar_value(a * (1.0 - weight) + b * weight)}
+
+
+@_processor("compare")
+def _compare(inputs, params, context):
+    a = _scalar_input(inputs, "input", context)
+    b = _scalar_input(inputs, "b", context)
+    operation = str(params.get("operator", "Greater"))
+    threshold = float(params.get("threshold", 0.0))
+    if operation == "Less":
+        out = (a - b) < threshold
+    elif operation == "Equal":
+        out = np.abs(a - b) <= abs(threshold) + 1e-6
+    elif operation == "Not Equal":
+        out = np.abs(a - b) > abs(threshold) + 1e-6
+    else:
+        out = (a - b) > threshold
+    return {"output": scalar_value(out.astype(np.float32))}
+
+
+@_processor("switch_data")
+def _switch_data(inputs, params, context):
+    index = max(1, int(params.get("index", 1)))
+    chosen = inputs.get(f"input{index}")
+    if chosen is None:
+        chosen = next((value for value in inputs.values() if value is not None), None)
+    if chosen is None:
+        return {"output": scalar_value(np.zeros((context.height, context.width), np.float32))}
+    return {"output": scalar_value(to_scalar(chosen, context))}
+
+
+# --- public entry points --------------------------------------------------------------------------------------
+def process_node(kind: str, inputs: dict[str, Value], params: dict[str, Any],
+                 context: EvalContext) -> dict[str, Value]:
+    """Run one node's processor on typed inputs and return its typed outputs."""
+    function = _PROCESSORS.get(kind)
+    if function is None:
+        return {}
+    return function(inputs, params, context)
+
+
+def process(kind: str, pixels: np.ndarray, params: dict[str, Any]) -> np.ndarray:
+    """Apply node `kind` to a `(H, W, 4)` linear straight-alpha image (the legacy convenience API)."""
+    spec = NODE_KINDS.get(kind)
+    if spec is None or not spec.outputs:
+        return pixels
+    context = EvalContext(pixels.shape[1], pixels.shape[0])
+    outputs = process_node(kind, {"input": image_value(pixels)}, params, context)
+    value = outputs.get(spec.outputs[0].key)
+    return value.array if value is not None else pixels
+
+
+__all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
+           "Value", "EvalContext", "default_params", "process", "process_node", "image_value", "mask_value",
+           "scalar_value", "depth_value", "vector_value", "colour_value", "to_image", "to_mask", "to_scalar",
+           "to_vector", "parse_colour", "REC709", "BLEND_MODES"]

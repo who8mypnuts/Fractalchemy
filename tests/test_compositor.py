@@ -11,7 +11,7 @@ from fractalchemy.compositor.document import CompositorDocument
 from fractalchemy.compositor.evaluate import evaluate, linear_to_srgb, recipe, to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.graph import CompositorGraph, Link
 from fractalchemy.compositor.images import ImageLoadError, load_image
-from fractalchemy.compositor.io import load_graph, save_graph
+from fractalchemy.compositor.io import (delete_preset, load_graph, load_presets, save_graph, save_preset)
 from fractalchemy.compositor.nodes import default_params, process
 from fractalchemy.render.exr import write_exr
 
@@ -223,6 +223,79 @@ def test_listeners_fire_on_edit_undo_and_redo():
     assert len(calls) == 4
 
 
+def test_setting_a_new_source_keeps_the_graph_and_its_history():
+    document = CompositorDocument()
+    node = document.add_node("gamma", 0, 0)
+    calls = []
+    document.add_listener(lambda: calls.append(1))
+    document.set_source_path("/renders/other.exr")
+    assert document.source_path == "/renders/other.exr"
+    assert node.id in document.graph.nodes and document.can_undo
+    assert len(calls) == 1
+    document.set_source_path("/renders/other.exr")
+    assert len(calls) == 1                                              # the same path changes nothing
+
+
+def test_a_new_node_inserted_on_a_link_rewires_both_sides_in_one_step():
+    document = CompositorDocument()
+    graph = document.graph
+    link = graph.incoming(graph.viewer_node().id)
+    undo_before = len(document._undo)
+    node = document.insert_on_link(link, "gamma", 200, 200)
+    assert node is not None and node.kind == "gamma"
+    assert graph.source_of(node.id) == graph.input_node().id
+    assert graph.source_of(graph.viewer_node().id) == node.id
+    assert link not in graph.links and graph.validate() == []
+    assert len(document._undo) == undo_before + 1
+    assert document.undo()
+    assert document.graph.source_of(document.graph.viewer_node().id) == document.graph.input_node().id
+
+
+def test_an_existing_unwired_node_can_be_spliced_but_a_wired_one_cannot():
+    document = CompositorDocument()
+    graph = document.graph
+    node = document.add_node("contrast", 200, 200)
+    link = graph.incoming(graph.viewer_node().id)
+    assert document.splice_on_link(link, node.id)
+    assert graph.source_of(node.id) == graph.input_node().id
+    assert graph.source_of(graph.viewer_node().id) == node.id
+    assert graph.validate() == []
+    other = document.add_node("gamma", 400, 200)
+    document.connect(node.id, other.id)
+    assert not document.splice_on_link(graph.incoming(graph.viewer_node().id), other.id)
+    assert graph.source_of(graph.viewer_node().id) == node.id
+
+
+def test_a_stale_link_or_a_protected_kind_is_refused_without_changing_the_graph():
+    document = CompositorDocument()
+    graph = document.graph
+    stale = graph.incoming(graph.viewer_node().id)
+    graph.remove_link(stale)
+    before = graph.to_dict()
+    assert document.insert_on_link(stale, "blur", 0, 0) is None
+    assert graph.to_dict() == before
+    assert document.insert_on_link(Link(graph.input_node().id, graph.viewer_node().id), "input", 0, 0) is None
+    assert graph.to_dict() == before
+
+
+def test_cutting_several_links_is_one_undo_step_and_one_notification():
+    document = CompositorDocument()
+    graph = document.graph
+    exposure = document.add_node("exposure", 100, 100)
+    gamma = document.add_node("gamma", 200, 200)
+    document.connect(graph.input_node().id, exposure.id)
+    document.connect(exposure.id, gamma.id)
+    document.connect(gamma.id, graph.viewer_node().id)
+    calls = []
+    document.add_listener(lambda: calls.append(1))
+    links = list(graph.links)
+    undo_before = len(document._undo)
+    assert document.remove_links(links) == len(links)
+    assert graph.links == [] and len(document._undo) == undo_before + 1 and len(calls) == 1
+    assert document.undo()
+    assert len(document.graph.links) == len(links)
+
+
 # --- persistence ---------------------------------------------------------------------------------------------
 def test_graphs_persist_per_source_path(qapp, tmp_path):
     settings = QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat)
@@ -233,3 +306,33 @@ def test_graphs_persist_per_source_path(qapp, tmp_path):
     assert len(load_graph(settings, "/a/one.exr").nodes) == 3
     assert len(load_graph(settings, "/a/two.exr").nodes) == 2                # an unseen path gets a fresh graph
     assert load_graph(settings, None).validate() == []
+
+
+def test_named_presets_round_trip_and_are_independent_of_source_paths(qapp, tmp_path):
+    settings = QSettings(str(tmp_path / "p.ini"), QSettings.Format.IniFormat)
+    graph = CompositorGraph.default()
+    exposure = graph.add_node("exposure", 200, 300, {"gain": 2.0})
+    gamma = graph.add_node("gamma", 320, 300, {"exponent": 1.4})
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, gamma.id)
+    graph.connect(gamma.id, graph.viewer_node().id)
+
+    save_preset(settings, "  Warm look  ", graph)
+    presets = load_presets(settings)
+    assert list(presets) == ["Warm look"]
+    loaded = presets["Warm look"]
+    assert loaded.nodes[exposure.id].params["gain"] == pytest.approx(2.0)
+    assert loaded.nodes[gamma.id].params["exponent"] == pytest.approx(1.4)
+    assert loaded.links == graph.links
+    assert delete_preset(settings, "Warm look") and load_presets(settings) == {}
+    assert not delete_preset(settings, "Warm look")
+
+
+def test_replacing_the_graph_is_one_undo_step():
+    document = CompositorDocument()
+    replacement = CompositorGraph.default()
+    node = replacement.add_node("contrast", 300, 300)
+    assert document.replace_graph(replacement)
+    assert node.id in document.graph.nodes and len(document._undo) == 1
+    assert document.undo() and node.id not in document.graph.nodes
+    assert not document.replace_graph(document.graph.copy())                # an identical graph records nothing

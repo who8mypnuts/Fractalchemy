@@ -8,21 +8,47 @@ reads an image from disk, grades it in linear light, and writes a new composite.
 ## The window
 
 ```
-┌ Add ▾  Undo  Redo │ Refresh  Save… │ Close ───────────────────────────────┐
-│                                                                           │
-│        [Input] ────────────────► [Exposure] ───► [Output: the composite]   │  Source / Composite facts
-│                                                                           │  (size, channels, colour space,
-│                                                                           │   alpha mode, values, problems)
-└───────────────────────────────────────────────────────────────────────────┘
+┌ Add ▾  Preset ▾  Add Viewer │ Undo  Redo │ Refresh  Save  Save As… │ Close ─────┐
+│                                                                               │
+│   [Input] ─────► [Exposure] ─────► [Output: the composite]                     │  Source / Composite facts
+│        └──────► [Blur] ──────────► [Output 2: another view]                    │  Properties (selected node)
+│                                                                               │
+└───────────────────────────────────────────────────────────────────────────────┘
 ```
 
 * **Input** — one per graph, not deletable. Shows the source path and a *Browse…* picker (any format the renderer can
-  write, EXR included). Re-pointing it re-keys the graph: a seen path restores its own graph, an unseen one starts fresh.
-* **Grading nodes** — Exposure, Gamma, Contrast, Saturation, Blur. Parameters are sliders inside the node.
-* **Output** — one per graph, not deletable. It shows the composite scaled to fit and is the save source.
-* Double-click empty canvas or *Add ▾* adds a node; drag nodes to move them; drag from an output socket to an input
-  socket to wire or rewire; right-click a node / link to duplicate or delete; Del / Backspace deletes the selection;
-  an unwired Output shows nothing.
+  write, EXR included). Changing it keeps the current node setup (the graph is not reset) and stores that setup under
+  the new path; the first open of a path restores the graph stored for it, or a fresh one.
+* **Processing nodes** — 142 kinds in the add menu, grouped as Source, Colour, Filter, Transform, Channels,
+  Composite, Mask and Utility (grading, blur / sharpen / glow, transforms and corner pin, channel shuffle and
+  separate / combine, keys and mattes, Mix / Merge with fifteen blend modes, ramps / checker / noise / shape
+  generators, Read Image). The first five parameters are sliders inside the node; hold `Ctrl` while dragging a
+  slider for ten times finer movement. Click a value to type an exact number (Enter or clicking away commits, Esc
+  cancels; it is clamped to the parameter's range). Every other parameter — enums, booleans, colours, file paths,
+  text, and any slider the frame cannot fit — is edited in the **Properties** panel; each edit is one undo step.
+* **Typed sockets** — every input and output declares a `SocketType`: image, mask, scalar, depth, vector or colour.
+  Inputs stack down the left edge, outputs down the right, each painted in its type's colour. A wire may widen
+  safely (image → mask / scalar / depth / vector, scalar / mask → image, …) but nothing collapses into a colour, and
+  only an image, another vector or a colour can become a vector — a scalar, matte or depth plane cannot; an
+  incompatible drop is refused with a status message. Nodes with one port
+  per side keep the socket centred, so simple graphs look exactly as before.
+* **Output** — one or more per graph. *Add Viewer* adds another Output (connected to the selected node when it has
+  an image output); the last remaining one cannot be deleted. Every Output is evaluated in one pass and draws its
+  own composite fitted to its cell; the selected Output is the **active viewer**, named in the facts panel and
+  written by *Save*. An unwired Output shows nothing.
+* **Adding** — `Shift+A`, *Add ▾*, double-click empty canvas and right-click → *Add node…* all open the same
+  searchable popup at the pointer. Type a title, a parameter label (`gain` finds Exposure), a keyword or a category,
+  ↑ / ↓ choose, Enter adds, Esc cancels. The new node lands where the popup was opened.
+* **Presets** — *Preset ▾ → Save Preset…* names the current node setup; the menu then lists every saved setup, and
+  choosing one replaces the graph in one undo step. *Delete Preset…* removes one. Presets are independent of the
+  source image, so the same look can be reused across renders.
+* **Wiring** — drag from an output socket to an input socket to wire or rewire; drop on a node body and the first
+  free compatible input takes the wire. Drag an unwired, single-image-in/out node onto a wire to splice it in
+  (`source → node → target`, one undo step; the wire highlights while the drop is valid). A node with several ports
+  is added beside the wire instead. Right-click a node / link to duplicate or delete; Del / Backspace deletes the
+  selection.
+* **Cutting** — `Ctrl`+right-drag draws a dashed stroke and cuts every wire it crosses (one undo step); a plain
+  right-click still opens the context menu, and Esc cancels a cut. An unwired Output shows nothing.
 
 The canvas is a painted `QWidget` with explicit mouse handling (the same idiom as the timeline and triangle views),
 backed by a pure-Python model — pan by dragging empty canvas, zoom with the wheel about the cursor.
@@ -30,8 +56,10 @@ backed by a pure-Python model — pan by dragging empty canvas, zoom with the wh
 ### Undo
 
 The in-memory undo history is per graph and is a stack of graph snapshots. A **gesture** is one step: a slider sweep or
-a node drag is merged until the mouse is released (`begin_gesture` / `end_gesture` in the document); a menu action or a
-discrete edit is one step. No-op edits record nothing. Undo history is never persisted.
+a node drag (including a splice on release) is merged until the mouse is released (`begin_gesture` / `end_gesture` in the
+document); a menu action or a discrete edit is one step, and so are inserting a new node between two nodes, cutting
+several wires with one stroke, typing a value into a node and loading a preset. No-op edits record nothing. Undo
+history is never persisted.
 
 ## The data model
 
@@ -45,13 +73,37 @@ edges:
 | Display | linear → sRGB, quantised to 8-bit for the viewer only |
 | Save | linear → display uint16, then the renderer's shared writer |
 
-The graph itself (`CompositorGraph`) is plain Python: nodes with positions and parameters, links carrying the one image
-type, validation (one input, one output, no dangling links, no cycles — a cycle is refused at `connect` time), and a
-topological order for evaluation. Evaluation runs on the GUI thread after a short debounce
-(`config.COMPOSITOR_EVAL_MS`); the linear result is cached. Only the viewer is downscaled; the working image stays at
-full resolution (4K float RGBA is ≈ 256 MB — the compositor is honest about that).
+The graph itself (`CompositorGraph`) is plain Python: nodes with positions and parameters, **typed** links carrying a
+source socket and a target socket key, validation (exactly one Input, at least one Output, every required input
+wired, no dangling links, no cycles — a cycle is refused at `connect` time), and a topological order for evaluation.
+Evaluation is **pull-based and memoised**: each node's outputs are computed once per pass, however many wires read
+them, and a split node therefore feeds two branches from one evaluation. It runs on the GUI thread after a short
+debounce (`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output node. Only the viewers are downscaled;
+the working image stays at full resolution (4K float RGBA is ≈ 256 MB — the compositor is honest about that).
+Generators (Ramp, Checker, Noise, Shape …) use the source / project resolution passed in the evaluation context, so a
+generator feeding an Output is the size of the render.
 
 ### Node kinds
+
+Every kind declares its category, description, search keywords, typed inputs and outputs, and its parameters with
+kind, range and default (`NODE_KINDS` in `compositor/nodes.py`; 142 are addable). Processor functions are registered by
+key and always return every declared output, filling unconnected inputs with sensible defaults (transparent black,
+zero vectors, the input itself), so a half-wired graph still previews. Parameters are `float`, `int`, `bool`, `enum`,
+`color`, `text` or `file`; `clamp` coerces and ranges each value, `fraction` / `value_at` drive log sliders, and
+`format` renders a readable recipe value.
+
+| category | kinds (examples) |
+|---|---|
+| Source | Read Image, Colour Ramp, Gradient, Checker, Noise, Shape |
+| Colour | Exposure, Gamma, Contrast, Saturation, Levels, Curves, Colour Balance, Hue / Saturation, Invert |
+| Filter | Blur, Sharpen, Glow, Fog Glow, Defocus, Median, Erode / Dilate |
+| Transform | Transform, Crop, Reformat, Corner Pin, Displace, Mirror, Rotate 90 |
+| Channels | Shuffle, Separate / Combine RGBA, Set Alpha, Premultiply, Copy RGB / Alpha |
+| Composite | Mix, Merge, Alpha Over, Difference, Light Wrap, Drop Shadow, Texture Overlay |
+| Mask | Luma / Chroma / Difference Key, Mask Blur, Mask Levels, Alpha Matte, Matte from Depth |
+| Utility | Math, Map Range, Value Mix, Switch Value, Value, Time |
+
+The original grading set remains the reference for the linear maths:
 
 | kind | parameters | operation (linear float32) |
 |---|---|---|
@@ -60,6 +112,12 @@ full resolution (4K float RGBA is ≈ 256 MB — the compositor is honest about 
 | `contrast` | `amount` 0–3, default 1 | 0.5 + (RGB − 0.5) × amount (pivot 0.5, linear) |
 | `saturation` | `amount` 0–3, default 1 | lum + (RGB − lum) × amount (Rec.709 luma) |
 | `blur` | `radius` 0–25 px, default 0 | Gaussian blur in premultiplied space (transparent edges do not darken) |
+
+Only kinds with exactly one image input and one image output (`splices_into_a_wire`) may be spliced into a wire; a
+multi-port node dropped on a wire is added beside it. Sockets widen along the safe-conversion table in
+`graph.sockets_compatible`: image, mask, scalar, depth and vector may all become an image / mask / scalar / depth
+plane, and a vector may only come from an image, another vector or a constant colour (a matte is not a motion field);
+nothing may collapse into a colour.
 
 ## EXR handling
 
@@ -75,7 +133,10 @@ first plane as grey; a missing alpha is opaque.
 
 ## Saving
 
-*Save…* (`Ctrl+S`) opens a dialog (file, format, depth, encoding, transparent background) and then calls the shared
+*Save* (`Ctrl+S`) writes the **active Output's** composite (the selected Output, or the first one); the **first** save
+asks where (*Save As…*, `Ctrl+Shift+S`), defaulting to `<source stem>-composited.png` beside the render — it never
+overwrites the source render. Later saves reuse that file,
+format and encoding, and *Save As…* writes another version under a new name. Both call the shared
 `render/output.py::save_image` — the same writer, formats and limits as every render. The composite is converted to
 display-referred uint16 first; EXR output follows the writer's path (display → linear, premultiplied when transparent).
 The grading recipe — the node list in order with its parameters, plus the source path — is embedded as plain text (PNG
@@ -90,8 +151,13 @@ Graphs live in `QSettings` under `compositor/graphs`:
 {"<source path>": {…graph…}, "": {…the default graph…}}
 ```
 
-Every edit writes the current graph under its source path. The window geometry is stored under `compositor/geometry`.
-The graph is not a file, not a sidecar, and does not count as "saving" in the File sense; undo history is not stored.
+Every edit writes the current graph under its source path; switching the source stores the kept setup under the new
+path too. Graphs serialise as version 2: each link records its `source_socket` / `target_socket` and each node may carry
+a `title_override`. A version-1 graph (socket-less links) is migrated on load by attaching each link to its nodes'
+primary images sockets, so old sessions and presets keep opening. Opening a path in a fresh compositor restores its stored graph (or a fresh one), while changing the source of
+an open compositor never resets it. Named node setups live separately under `compositor/presets` as
+`{"<name>": {…graph…}}`, independent of any source path. The window geometry is stored under `compositor/geometry`. The
+graph is not a file, not a sidecar, and does not count as "saving" in the File sense; undo history is not stored.
 
 ## Integration
 
@@ -115,22 +181,24 @@ The graph is not a file, not a sidecar, and does not count as "saving" in the Fi
 fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 ├── __init__.py                  exports
 ├── images.py                    LoadedImage, load_image — always from the hard drive
-├── nodes.py                     NODE_KINDS, ParamSpec, the numpy processors
-├── graph.py                     GraphNode, Link, CompositorGraph
-├── evaluate.py                  evaluate, linear_to_srgb, to_display_uint16, recipe
+├── nodes.py                     NODE_KINDS, SocketSpec / SocketType, ParamSpec, the numpy processors
+├── graph.py                     GraphNode, typed Link, CompositorGraph, socket compatibility
+├── evaluate.py                  GraphEvaluator, evaluate, evaluate_all, to_display_uint16, recipe
 ├── document.py                  CompositorDocument — edits, gesture undo, listeners
-└── io.py                        to/from dict and QSettings persistence
+└── io.py                        to/from dict, per-source graphs and named presets
 
 fractalchemy/ui/compositor/      the Qt window
 ├── __init__.py
-├── window.py                    CompositorWindow (toolbar, canvas, facts, status)
-├── canvas.py                    GraphCanvas — the painted graph
-├── nodes.py                     the painted node cells (layout + hit testing)
-├── panel.py                     FactsPanel — source and composite facts, the path picker
+├── window.py                    CompositorWindow (toolbar, canvas, facts, properties, Add Viewer, saves)
+├── add_menu.py                  AddNodeMenu — the searchable, category-aware add-node popup
+├── canvas.py                    GraphCanvas — the painted graph, per-socket wiring and viewer images
+├── nodes.py                     the painted node cells (typed ports, layout + hit testing)
+├── panel.py                     FactsPanel and PropertiesPanel — source / composite facts and node editors
 └── save_dialog.py               CompositorSaveDialog and the writer wrapper
 
-tests/test_compositor.py         the core
-tests/test_compositor_window.py  the window, the canvas and the render-window buttons
+tests/test_compositor.py         the legacy single-image core
+tests/test_compositor_typed.py   typed sockets, multi-port nodes, several viewers, migration
+tests/test_compositor_window.py  the window, the canvas, the panels and the render-window buttons
 ```
 
 ## Phases
@@ -141,6 +209,7 @@ tests/test_compositor_window.py  the window, the canvas and the render-window bu
    menu entries; the quit / restore tests.
 3. **Docs and review** — this document, the README section and the TASK_STATE entry.
 
-Recorded non-goals: video input, multiple inputs / viewers, other grading nodes (levels, sharpen, denoise, alpha), a
-graph sidecar file, and undo history across images. A dedicated `linear=True` save option is a candidate improvement;
-the compositor deliberately reuses the renderer's display-referred writer.
+Recorded non-goals: video input, a graph sidecar file, and undo history across images. Multiple inputs and viewers,
+typed sockets and a broad node library (grading, filters, transforms, channels, keys, compositing, generators) are now
+in. A dedicated `linear=True` save option is a candidate improvement; the compositor deliberately reuses the
+renderer's display-referred writer.

@@ -2,33 +2,34 @@
 
 A tool window of the main window (closing hides it).  It is handed only the **path** of a render; the
 image is always re-read from disk (on open and on Refresh), so the compositor never carries a render's
-array.  The graph persists in QSettings keyed by that path.  Editing re-evaluates on the GUI thread
-after a short debounce (`config.COMPOSITOR_EVAL_MS`); the viewer shows the composite scaled to fit.
+array.  The graph persists in QSettings keyed by that path; changing the path keeps the current node
+setup and stores it under the new path.  Editing re-evaluates on the GUI thread after a short debounce
+(`config.COMPOSITOR_EVAL_MS`); the viewer shows the composite scaled to fit.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
-from PySide6.QtWidgets import (QDialog, QFileDialog, QMainWindow, QMenu, QMessageBox, QSplitter, QStatusBar, QToolBar,
-                               QToolButton, QWidget)
+from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer
+from PySide6.QtGui import QAction, QCloseEvent, QCursor, QKeySequence
+from PySide6.QtWidgets import (QDialog, QFileDialog, QInputDialog, QMainWindow, QMenu, QMessageBox, QSplitter,
+                               QStatusBar, QToolBar, QToolButton, QWidget)
 
 from ... import config
 from ...compositor.document import CompositorDocument
-from ...compositor.evaluate import evaluate, recipe, to_display_rgba8
+from ...compositor.evaluate import evaluate_all, recipe, to_display_rgba8
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
-from ...compositor.io import load_graph, save_graph
-from ...compositor.nodes import GRADING_KINDS
-from ...render.output import FORMATS
+from ...compositor.io import delete_preset, load_graph, load_presets, save_graph, save_preset
+from ...render.output import FORMATS, SaveOptions, format_for_path
 from ...widgets.icons import render_icon
 from ...widgets.images import rgba_to_qimage
 from ...widgets.theming import on_theme_changed
 from ...widgets.windows import bring_to_front
+from .add_menu import AddNodeMenu
 from .canvas import GraphCanvas
-from .panel import FactsPanel
+from .panel import FactsPanel, PropertiesPanel
 from .save_dialog import CompositorSaveDialog, save_composite
 
 WINDOW_TITLE = "Compositor"
@@ -52,11 +53,18 @@ class CompositorWindow(QMainWindow):
         self._settings = settings if settings is not None else QSettings()
         self._source_path = ""
         self._source_error = ""
+        self._last_saved: Path | None = None
+        self._save_format = None
+        self._save_options: SaveOptions | None = None
+        self._add_world = QPointF()
+        self._active_viewer_id: str | None = None
         self.image: LoadedImage | None = None
         self.composite = None
+        self._composites: dict = {}                        # the last evaluated image of every Output
         self.document = CompositorDocument(CompositorGraph.default())
         self.canvas = GraphCanvas(self.document, self)
         self.panel = FactsPanel(self)
+        self.properties = PropertiesPanel(self)
         self._timer = QTimer(self, singleShot=True, interval=config.COMPOSITOR_EVAL_MS)
         self._timer.timeout.connect(self._evaluate)
         self._build_actions()
@@ -70,13 +78,30 @@ class CompositorWindow(QMainWindow):
 
     # --- construction -----------------------------------------------------------------------------------------
     def _build_actions(self) -> None:
-        self.add_menu = QMenu("Add node", self)
-        for kind in GRADING_KINDS:
-            self.add_menu.addAction(kind.title, lambda _checked=False, k=kind.key: self.canvas.add_node(k))
+        self.add_menu = AddNodeMenu(self)
+        self.add_menu.chosen.connect(self._add_chosen)
         self.add_button = QToolButton(self)
         self.add_button.setText("Add ▾")
-        self.add_button.setMenu(self.add_menu)
-        self.add_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.add_button.setToolTip("Add a node (Shift+A)")
+        self.add_button.clicked.connect(lambda _checked=False: self._start_add())
+
+        self.preset_menu = QMenu(self)
+        self.preset_menu.aboutToShow.connect(self._fill_preset_menu)
+        self.preset_button = QToolButton(self)
+        self.preset_button.setText("Preset ▾")
+        self.preset_button.setToolTip("Save the current node setup, or reuse a saved one")
+        self.preset_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.preset_button.setMenu(self.preset_menu)
+
+        self.add_viewer_action = QAction("Add Viewer", self)
+        self.add_viewer_action.setToolTip("Add another Output node showing the selected node")
+        self.add_viewer_action.triggered.connect(self.add_viewer)
+
+        self.add_action = QAction("Add node…", self)
+        self.add_action.setShortcut(QKeySequence("Shift+A"))
+        self.add_action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        self.add_action.triggered.connect(self._add_under_cursor)
+        self.canvas.addAction(self.add_action)                       # the canvas itself only: a field keeps its keys
 
         self.undo_action = QAction("Undo", self)
         self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
@@ -88,43 +113,57 @@ class CompositorWindow(QMainWindow):
         self.refresh_action.setToolTip("Re-read the source file from disk and re-evaluate (Ctrl+R)")
         self.refresh_action.setShortcut(QKeySequence("Ctrl+R"))
         self.refresh_action.triggered.connect(self.refresh)
-        self.save_action = QAction("Save…", self)
-        self.save_action.setToolTip("Save the composite through the renderer's image writer (Ctrl+S)")
+        self.save_action = QAction("Save", self)
+        self.save_action.setToolTip("Save the composite; the first time asks where (Ctrl+S)")
         self.save_action.setShortcut(QKeySequence.StandardKey.Save)
         self.save_action.triggered.connect(self.save)
+        self.save_as_action = QAction("Save As…", self)
+        self.save_as_action.setToolTip("Save the composite under a new name or format (Ctrl+Shift+S)")
+        self.save_as_action.setShortcut(QKeySequence.StandardKey.SaveAs)
+        self.save_as_action.triggered.connect(self.save_as)
         self.close_action = QAction("Close", self)
         self.close_action.triggered.connect(self.close)
 
         self.toolbar = QToolBar("Compositor", self)
         self.toolbar.setMovable(False)
         self.toolbar.addWidget(self.add_button)
+        self.toolbar.addWidget(self.preset_button)
+        self.toolbar.addAction(self.add_viewer_action)
         self.toolbar.addSeparator()
         for action in (self.undo_action, self.redo_action):
             self.toolbar.addAction(action)
         self.toolbar.addSeparator()
-        for action in (self.refresh_action, self.save_action):
+        for action in (self.refresh_action, self.save_action, self.save_as_action):
             self.toolbar.addAction(action)
         self.toolbar.addSeparator()
         self.toolbar.addAction(self.close_action)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
 
     def _build_layout(self) -> None:
+        sidebar = QSplitter(Qt.Orientation.Vertical, self)
+        sidebar.addWidget(self.panel)
+        sidebar.addWidget(self.properties)
+        sidebar.setStretchFactor(0, 0)
+        sidebar.setStretchFactor(1, 1)
+        sidebar.setSizes([260, 420])
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         splitter.addWidget(self.canvas)
-        splitter.addWidget(self.panel)
+        splitter.addWidget(sidebar)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 0)
-        splitter.setSizes([820, 330])
+        splitter.setSizes([820, 340])
         self.setCentralWidget(splitter)
-        self.resize(1160, 720)
+        self.resize(1180, 760)
 
     def _connect(self) -> None:
-        self.canvas.add_requested.connect(self._show_add_menu)
+        self.canvas.add_requested.connect(self._start_add)
         self.canvas.browse_requested.connect(self._browse)
         self.canvas.status.connect(lambda message: self.statusBar().showMessage(message, 6000))
-        self.canvas.selection_changed.connect(lambda _node: self._refresh_actions())
+        self.canvas.selection_changed.connect(self._on_selection_changed)
         self.panel.browse_requested.connect(self._browse)
         self.panel.path_changed.connect(self._set_source_path)
+        self.properties.changed.connect(self._on_property_changed)
+        self.properties.browse_requested.connect(self._browse_read_image)
 
     def _load_settings(self) -> None:
         try:
@@ -135,17 +174,32 @@ class CompositorWindow(QMainWindow):
             pass
 
     # --- source -----------------------------------------------------------------------------------------------
-    def open_with_path(self, path: str | Path) -> None:
-        """Open the compositor on `path`, restoring that image's own graph."""
+    def open_with_path(self, path: str | Path, keep_graph: bool | None = None) -> None:
+        """Open the compositor on `path`.
+
+        Changing the source of an already-open compositor keeps the current node setup
+        (`keep_graph=None` means that); the setup is then stored under the new path too.  The first
+        open of a path restores its stored graph (or a fresh one); `keep_graph=False` forces that.
+        """
         path = str(Path(path))
+        if path != self._source_path:
+            self._last_saved = None                          # a new image asks for its own destination
+            self._save_format = None
+            self._save_options = None
         if self._source_path and self._source_path != path:
             self._persist()
-        graph = self._load_graph(path)
-        self.document.set_graph(graph, path)
+        if keep_graph is None:
+            keep_graph = bool(self._source_path)
+        if keep_graph:
+            self.document.set_source_path(path)              # the same graph, and its undo history, stays
+        else:
+            self.document.set_graph(self._load_graph(path), path)
         self._source_path = path
         self.canvas.set_path(path)
         self.panel.set_path(path)
+        self._active_viewer_id = None
         self._read_source()
+        self._persist()
 
     def open_with_source(self, source: str | Path) -> None:
         """Alias for `open_with_path` (the render windows' hand-off)."""
@@ -161,6 +215,8 @@ class CompositorWindow(QMainWindow):
     def _read_source(self) -> None:
         """(Re-)read the source file from disk and evaluate."""
         self._timer.stop()
+        self.canvas.clear_viewer_images()
+        self._composites = {}
         self._source_error = ""
         try:
             self.image = load_image(self._source_path)
@@ -192,48 +248,113 @@ class CompositorWindow(QMainWindow):
     # --- evaluation -------------------------------------------------------------------------------------------
     def _on_changed(self) -> None:
         self._persist()
+        node = self.document.graph.nodes.get(self.canvas.selected) if self.canvas.selected else None
+        self.properties.set_node(node)
         self._refresh_actions()
         self.statusBar().showMessage("Evaluating…")
         self._timer.start()
 
     def _evaluate(self) -> None:
-        """Run the graph (GUI thread, debounced) and show the composite."""
+        """Run the graph once (GUI thread, debounced) and paint every Output node."""
         self.panel.set_problems(self.document.graph.validate())
         if self.image is None:
             self.composite = None
-            self.canvas.set_viewer_image(None)
+            self.canvas.clear_viewer_images()
             self._show_facts()
             self._refresh_actions()
             return
+        images: dict = {}
         try:
-            self.composite = evaluate(self.document.graph, self.image.pixels)
+            images = evaluate_all(self.document.graph, self.image.pixels, self._source_path)
         except Exception as exc:  # noqa: BLE001 - a broken graph must not take the window down
-            self.composite = None
+            images = {}
             self.statusBar().showMessage(f"Could not evaluate the graph: {exc}", 8000)
-        if self.composite is None:
-            self.canvas.set_viewer_image(None)
-        else:
-            self.canvas.set_viewer_image(rgba_to_qimage(to_display_rgba8(self.composite)))
+        viewers = self.document.graph.viewer_nodes()
+        self.canvas.prune_viewer_images({viewer.id for viewer in viewers})
+        for viewer in viewers:
+            image = images.get(viewer.id)
+            self.canvas.set_viewer_image(None if image is None else rgba_to_qimage(to_display_rgba8(image)),
+                                         viewer.id)
+        self._composites = images
+        active = self.active_viewer()
+        self.composite = images.get(active.id) if active is not None else None
         self._show_facts()
         self._refresh_actions()
         if self.composite is not None:
             self.statusBar().showMessage(f"Composite {self.image.size_text}", 4000)
 
+    def active_viewer(self):
+        """The Output node whose composite is shown and saved."""
+        graph = self.document.graph
+        node = graph.nodes.get(self._active_viewer_id) if self._active_viewer_id else None
+        if node is not None and node.kind == "viewer":
+            return node
+        return graph.viewer_node()
+
+    def _on_selection_changed(self, node_id) -> None:
+        graph = self.document.graph
+        node = graph.nodes.get(node_id) if node_id else None
+        if node is not None and node.kind == "viewer":
+            self._active_viewer_id = node.id
+            self.composite = self._composites.get(node.id)    # Save follows the Output you selected
+            self._show_facts()
+        self.properties.set_node(node)
+        self._refresh_actions()
+
+    def _on_property_changed(self, node_id: str, name: str, value) -> None:
+        """Apply one panel edit as a single undo step."""
+        self.document.begin_gesture()
+        try:
+            self.document.set_param(node_id, name, value)
+        finally:
+            self.document.end_gesture()
+
+    def _browse_read_image(self, node_id: str, name: str) -> None:
+        """Pick a file for a Read Image node's path parameter."""
+        start = self._source_path or str(Path.home())
+        chosen, _selected = QFileDialog.getOpenFileName(self, "Open an image", start, IMAGE_FILTER)
+        if chosen:
+            self._on_property_changed(node_id, name, chosen)
+
+    def add_viewer(self) -> None:
+        """Add another Output node, fed by the selected node (or left unwired)."""
+        graph = self.document.graph
+        viewers = graph.viewer_nodes()
+        x = max((node.x for node in viewers), default=480.0)
+        y = max((node.y for node in viewers), default=100.0) + 270.0
+        source_id = self.canvas.selected
+        source = graph.nodes.get(source_id) if source_id else None
+        node = self.document.add_viewer(x, y)
+        if source is not None and source.outputs:
+            try:
+                self.document.connect(source.id, node.id)
+            except ValueError as exc:
+                self.statusBar().showMessage(str(exc), 5000)
+        else:
+            self.statusBar().showMessage("Added an unwired Output — select a node to feed it", 5000)
+        self._active_viewer_id = node.id
+        self.canvas.select(node.id)
+        self._timer.start()
+
     def _show_facts(self) -> None:
         self.panel.set_source(self.image, self._source_error)
+        viewers = self.document.graph.viewer_nodes()
+        active = self.active_viewer()
+        label = active.title if active is not None else ""
         if self.image is None:
             self.panel.set_composite("", self._source_error or "No source image")
         elif self.composite is None:
             self.panel.set_composite("", "The Output node has no input.")
         else:
             height, width = self.composite.shape[:2]
-            self.panel.set_composite(f"{width} × {height}")
+            self.panel.set_composite(f"{width} × {height}", viewers=len(viewers), active=label)
         self.panel.set_problems(self.document.graph.validate())
 
     def _refresh_actions(self) -> None:
         self.undo_action.setEnabled(self.document.can_undo)
         self.redo_action.setEnabled(self.document.can_redo)
         self.save_action.setEnabled(self.composite is not None)
+        self.save_as_action.setEnabled(self.composite is not None)
         self.setWindowTitle(f"{WINDOW_TITLE} — {Path(self._source_path).name}" if self._source_path else WINDOW_TITLE)
 
     def _recolour(self, _theme=None) -> None:
@@ -242,16 +363,110 @@ class CompositorWindow(QMainWindow):
         self.canvas.update()
 
     # --- actions ----------------------------------------------------------------------------------------------
-    def _show_add_menu(self) -> None:
-        self.add_menu.exec(self.canvas.mapToGlobal(self.canvas.rect().center()))
+    def _start_add(self, world: QPointF | None = None, global_pos: QPoint | None = None) -> None:
+        """Open the searchable add popup at `global_pos`; the chosen node lands at `world`."""
+        if world is None:
+            world = self.canvas.view_center_world()
+        if global_pos is None:
+            global_pos = self.canvas.mapToGlobal(self.canvas.world_to_screen(world).toPoint())
+        self._add_world = QPointF(world)
+        self.add_menu.open_at(global_pos)
+
+    def _add_under_cursor(self) -> None:
+        """`Shift+A`: add under the pointer when it is over the canvas, else at the view centre."""
+        cursor = QCursor.pos()
+        local = self.canvas.mapFromGlobal(cursor)
+        if self.canvas.rect().contains(local):
+            self._start_add(self.canvas.screen_to_world(QPointF(local)), cursor)
+        else:
+            self._start_add()
+
+    def _add_chosen(self, kind: str) -> None:
+        if self.canvas.add_node_at(kind, self._add_world) is None:
+            self.statusBar().showMessage("Could not add the node there", 4000)
+
+    # --- presets ----------------------------------------------------------------------------------------------
+    def _fill_preset_menu(self) -> None:
+        """Rebuild the Preset menu just before it opens."""
+        self.preset_menu.clear()
+        save = self.preset_menu.addAction("Save Preset…")
+        save.triggered.connect(self._save_preset)
+        presets = load_presets(self._settings)
+        self.preset_menu.addSeparator()
+        if not presets:
+            empty = self.preset_menu.addAction("No saved presets")
+            empty.setEnabled(False)
+            return
+        for name in sorted(presets, key=str.casefold):
+            action = self.preset_menu.addAction(name)
+            action.triggered.connect(lambda _checked=False, chosen=name: self._load_preset(chosen))
+        self.preset_menu.addSeparator()
+        delete = self.preset_menu.addAction("Delete Preset…")
+        delete.triggered.connect(self._delete_preset)
+
+    def _save_preset(self) -> None:
+        """Name the current node setup and store it for reuse."""
+        presets = load_presets(self._settings)
+        name, ok = QInputDialog.getText(self, "Save preset", "Preset name:", text=f"Preset {len(presets) + 1}")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in presets:
+            answer = QMessageBox.question(self, "Save preset", f"Replace the preset {name!r}?",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        save_preset(self._settings, name, self.document.graph)
+        self.statusBar().showMessage(f"Saved preset {name}", 5000)
+
+    def _load_preset(self, name: str) -> None:
+        """Replace the graph with a saved node setup (one undo step)."""
+        graph = load_presets(self._settings).get(name)
+        if graph is None:
+            self.statusBar().showMessage(f"Preset {name!r} no longer exists", 4000)
+            return
+        self._timer.stop()
+        self.canvas.clear_selection()
+        self.canvas.clear_viewer_images()
+        self._active_viewer_id = None
+        self._composites = {}
+        self.composite = None
+        self.properties.set_node(None)
+        if self.document.replace_graph(graph):
+            self.statusBar().showMessage(f"Loaded preset {name}", 5000)
+
+    def _delete_preset(self) -> None:
+        """Delete a named preset, after asking which one."""
+        names = sorted(load_presets(self._settings), key=str.casefold)
+        if not names:
+            self.statusBar().showMessage("No saved presets", 4000)
+            return
+        name, ok = QInputDialog.getItem(self, "Delete preset", "Preset:", names, 0, False)
+        if not ok or not name:
+            return
+        answer = QMessageBox.question(self, "Delete preset", f"Delete the preset {name!r}?",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if delete_preset(self._settings, name):
+            self.statusBar().showMessage(f"Deleted preset {name}", 5000)
 
     def save(self) -> None:
-        """Ask where / how, then write the composite through the shared writer."""
+        """Write to the chosen destination; the first time this asks where (Save As)."""
         if self.composite is None:
             self.statusBar().showMessage("Nothing to save yet", 4000)
             return
-        default = str(Path(self._source_path).with_name(f"{Path(self._source_path).stem}-composited.png")) \
-            if self._source_path else str(Path.home() / "composite.png")
+        if self._last_saved is None:
+            self.save_as()
+            return
+        self._write(self._last_saved, self._save_format, self._save_options)
+
+    def save_as(self) -> None:
+        """Ask for a new destination and encoding, then write the composite there."""
+        if self.composite is None:
+            self.statusBar().showMessage("Nothing to save yet", 4000)
+            return
+        default = str(self._last_saved) if self._last_saved is not None else self._default_save_path()
         dialog = CompositorSaveDialog(default, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -264,14 +479,30 @@ class CompositorWindow(QMainWindow):
                                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
                 return
+        self._write(path, dialog.selected_format(), dialog.options())
+
+    def _default_save_path(self) -> str:
+        """A first guess beside the source render (`<stem>-composited.png`)."""
+        if self._source_path:
+            source = Path(self._source_path)
+            return str(source.with_name(f"{source.stem}-composited.png"))
+        return str(Path.home() / "composite.png")
+
+    def _write(self, path: Path, fmt=None, options: SaveOptions | None = None) -> None:
+        """Write the composite to `path`; the chosen format / options are reused by later saves."""
+        if fmt is None:
+            fmt = format_for_path(path)
+        if options is None:
+            options = SaveOptions()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            save_composite(self.composite, path, dialog.selected_format(), dialog.options(),
-                           recipe(self.document.graph, self._source_path))
+            save_composite(self.composite, path, fmt, options, recipe(self.document.graph, self._source_path))
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, WINDOW_TITLE, f"Could not save the composite:\n{exc}")
             return
         self._last_saved = path
+        self._save_format = fmt
+        self._save_options = options
         self.statusBar().showMessage(f"Saved {path}", 6000)
 
     # --- window -----------------------------------------------------------------------------------------------

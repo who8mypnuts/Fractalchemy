@@ -742,14 +742,31 @@ image from disk, never carries a render's array, and never touches the fractal.
 
 * **The graph** — a painted, pannable / zoomable canvas (wheel zooms about the cursor, drag empty canvas to pan).
   One **Input** node (the image; the path field and *Browse…* live in the facts panel, and the node paints the path
-  and its own Browse button — any image the renderer can write, EXR included), any number of grading nodes, and one
-  **Output** node that cannot be deleted and shows the composite fitted to its
-  cell. Double-click empty canvas or use *Add ▾* for a node; drag a node to move it; drag from an output socket to an
-  input socket to wire (or to rewire); right-click a node or a link to duplicate / delete; Del / Backspace deletes the
-  selection. Cycles are refused and reported.
-* **Nodes** — Exposure (gain 0.05–8, logarithmic slider), Gamma (exponent 0.2–5), Contrast (0–3 about the linear
-  0.5 pivot), Saturation (0–3, Rec.709 luma), Blur (Gaussian radius 0–25 px). Parameters are sliders inside the node;
-  a slider sweep or a node drag is **one undo step** (`Ctrl+Z` / `Ctrl+Shift+Z`), merged until release.
+  and its own Browse button — any image the renderer can write, EXR included), any number of processing nodes, and
+  one or more **Output** nodes: the last remaining one cannot be deleted, and *Add Viewer* adds further Outputs fed
+  by the selected node. Typed sockets stack down the node edges (image, matte, value, depth, vector, colour); safe
+  conversions such as image → matte are allowed, lossy ones are refused with a reason. `Shift+A`, *Add ▾*,
+  double-click empty canvas or right-click → *Add node…* open a searchable popup at the pointer; drag a node to
+  move it; drag from an output socket to an input socket to wire (or to rewire); drop a node on a wire to splice it
+  in (the wire highlights when the drop is valid; nodes with several ports are added beside the wire instead);
+  `Ctrl`+right-drag cuts every wire the stroke crosses (a plain right-click still opens the context menu);
+  right-click a node or a link to duplicate / delete; Del / Backspace deletes the selection. Cycles are refused and
+  reported.
+* **Nodes** — 142 node kinds in the add menu, grouped as Source, Colour, Filter, Transform, Channels, Composite,
+  Mask and Utility: grading (Exposure, Gamma, Contrast, Saturation, Levels, Colour Balance…), filters (Blur,
+  Sharpen, Glow, Fog Glow…), transforms (Transform, Crop, Corner Pin, Displace…), channel and matte tools (Shuffle,
+  Separate / Combine RGBA, Luma / Chroma / Difference Key…), compositing (Mix, Merge, over a dozen blend modes),
+  generators (Ramp, Checker, Noise, Shape…) and Read Image. The first five parameters get a slider inside the node;
+  hold `Ctrl` while dragging for ten times finer movement, or click a value to type an exact number. Every
+  parameter — enums, booleans, colours, file paths and the ones the frame cannot fit — is edited in the
+  **Properties** panel beside the facts, one undo step per edit. A slider sweep, a typed value or a node drag is
+  **one undo step** (`Ctrl+Z` / `Ctrl+Shift+Z`), merged until release.
+* **Several viewers** — *Add Viewer* (toolbar) adds an Output node connected to the selected node; select an Output
+  to make it the active viewer, which the facts panel names and *Save* writes. All Outputs are evaluated in one
+  pass, each drawn fitted to its own cell.
+* **Presets** — *Preset ▾ → Save Preset…* names the current node setup; the menu lists every saved setup, and
+  choosing one replaces the graph as one undo step. *Delete Preset…* removes one. Setups are stored independently of
+  the source image in `QSettings` (`compositor/presets`), so a look can be reused across renders.
 * **Linear light** — the working image is `(H, W, 4)` float32, linear, straight alpha. Display values are sRGB, and
   EXR data is linear; non-EXR files are linearised on load, and an associated-alpha EXR is unpremultiplied. The facts
   panel says what the file held: size, channels, colour space, alpha mode and values. Our own render
@@ -758,11 +775,14 @@ image from disk, never carries a render's array, and never touches the fractal.
 * **Refresh** (`Ctrl+R`) re-reads the source file and re-evaluates. Edits re-evaluate on the GUI thread after a short
   debounce (`config.COMPOSITOR_EVAL_MS`); only the viewer is downscaled — the working image stays full resolution.
 * **Save…** (`Ctrl+S`) writes through the renderer's own writer, so every shared format and its options behave the
-  same (16-bit PNG / TIFF, linear half / float EXR, …). The composite is quantised to display-referred uint16 first;
-  the grading recipe (the node list and parameters, plain text) is embedded in the file.
-* **Persistence** — each source image keeps its own graph in `QSettings` (`compositor/graphs`, keyed by the path),
-  written on every edit; reopening the same image restores it. Undo history is not persisted. Closing the window
-  hides it (the graph stays); the main window hides it on quit.
+  same (16-bit PNG / TIFF, linear half / float EXR, …). The first save asks where (*Save As…*, `Ctrl+Shift+S`), beside
+  the source by default; later saves reuse that name and encoding, while *Save As…* writes another version. The
+  composite is quantised to display-referred uint16 first; the grading recipe (the node list and parameters, plain
+  text) is embedded in the file.
+* **Persistence** — the graph is stored in `QSettings` (`compositor/graphs`, keyed by the source path) on every edit;
+  reopening an image restores its setup, and changing the input keeps the setup (storing it under the new path)
+  instead of resetting it. Undo history is not persisted. Closing the window hides it (the graph stays); the main
+  window hides it on quit.
 
 ### Gradient Library window
 Its own *File* (Open, Save, Save As, Close Window), *Edit* (Edit Library…) and *View* (Show/Hide

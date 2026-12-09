@@ -1,10 +1,11 @@
-"""Saving and loading compositor graphs in QSettings, one per source path.
+"""Saving and loading compositor graphs in QSettings, one per source path, plus named presets.
 
-The store is a single JSON object under `compositor/graphs`:
+The per-source store is a single JSON object under `compositor/graphs`:
 
     {"<source path>": {…graph…}, "": {…the toolbar's default graph…}}
 
-Opening an image restores its graph; an unseen path gets a fresh one.  Undo history is not stored.
+Opening an image restores its graph; an unseen path gets a fresh one.  Named node setups ("presets")
+live separately under `compositor/presets` as `{"<name>": {…graph…}}`.  Undo history is not stored.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ if TYPE_CHECKING:                                    # the core stays importable
     from PySide6.QtCore import QSettings
 
 GRAPHS_KEY = "compositor/graphs"
+PRESETS_KEY = "compositor/presets"
 
 
 def graph_key(source_path: str | Path | None) -> str:
@@ -26,8 +28,9 @@ def graph_key(source_path: str | Path | None) -> str:
     return str(source_path) if source_path else ""
 
 
-def _read_all(settings: QSettings) -> dict:
-    raw = settings.value(GRAPHS_KEY, "")
+def _read_store(settings: QSettings, key: str) -> dict:
+    """A JSON object under `key`; malformed / missing data reads as empty."""
+    raw = settings.value(key, "")
     if isinstance(raw, dict):
         return dict(raw)
     if not raw:
@@ -39,9 +42,13 @@ def _read_all(settings: QSettings) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _write_store(settings: QSettings, key: str, store: dict) -> None:
+    settings.setValue(key, json.dumps(store))
+
+
 def load_graph(settings: QSettings, source_path: str | Path | None) -> CompositorGraph:
     """The stored graph for a source path, or a fresh default graph."""
-    data = _read_all(settings).get(graph_key(source_path))
+    data = _read_store(settings, GRAPHS_KEY).get(graph_key(source_path))
     if isinstance(data, dict):
         try:
             return CompositorGraph.from_dict(data)
@@ -52,16 +59,50 @@ def load_graph(settings: QSettings, source_path: str | Path | None) -> Composito
 
 def save_graph(settings: QSettings, source_path: str | Path | None, graph: CompositorGraph) -> None:
     """Store `graph` under the source path's key (the rest of the store is kept)."""
-    store = _read_all(settings)
+    store = _read_store(settings, GRAPHS_KEY)
     store[graph_key(source_path)] = graph.to_dict()
-    settings.setValue(GRAPHS_KEY, json.dumps(store))
+    _write_store(settings, GRAPHS_KEY, store)
 
 
 def forget_graph(settings: QSettings, source_path: str | Path | None) -> None:
     """Remove a source path's stored graph, if any."""
-    store = _read_all(settings)
+    store = _read_store(settings, GRAPHS_KEY)
     if store.pop(graph_key(source_path), None) is not None:
-        settings.setValue(GRAPHS_KEY, json.dumps(store))
+        _write_store(settings, GRAPHS_KEY, store)
 
 
-__all__ = ["GRAPHS_KEY", "graph_key", "load_graph", "save_graph", "forget_graph"]
+# --- named node setups (presets) ---------------------------------------------------------------------------------
+def load_presets(settings: QSettings) -> dict[str, CompositorGraph]:
+    """Every saved node setup, by name (malformed entries are skipped)."""
+    presets: dict[str, CompositorGraph] = {}
+    for name, data in _read_store(settings, PRESETS_KEY).items():
+        if not isinstance(name, str) or not isinstance(data, dict):
+            continue
+        try:
+            presets[name] = CompositorGraph.from_dict(data)
+        except (TypeError, ValueError, KeyError):
+            continue
+    return presets
+
+
+def save_preset(settings: QSettings, name: str, graph: CompositorGraph) -> None:
+    """Store `graph` as the named preset, replacing a previous one with that name."""
+    name = name.strip()
+    if not name:
+        raise ValueError("a preset needs a name")
+    store = _read_store(settings, PRESETS_KEY)
+    store[name] = graph.to_dict()
+    _write_store(settings, PRESETS_KEY, store)
+
+
+def delete_preset(settings: QSettings, name: str) -> bool:
+    """Remove the named preset; returns whether it existed."""
+    store = _read_store(settings, PRESETS_KEY)
+    if store.pop(name, None) is None:
+        return False
+    _write_store(settings, PRESETS_KEY, store)
+    return True
+
+
+__all__ = ["GRAPHS_KEY", "PRESETS_KEY", "graph_key", "load_graph", "save_graph", "forget_graph",
+           "load_presets", "save_preset", "delete_preset"]

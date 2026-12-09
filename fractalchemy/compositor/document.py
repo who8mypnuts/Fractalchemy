@@ -9,9 +9,9 @@ undo history is never persisted.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Iterable
 
-from .graph import CompositorGraph, GraphNode
+from .graph import CompositorGraph, GraphNode, Link
 from .nodes import NODE_KINDS
 
 UNDO_LIMIT = 200
@@ -106,7 +106,7 @@ class CompositorDocument:
         return result, True
 
     def set_graph(self, graph: CompositorGraph, source_path: str | None = None) -> None:
-        """Replace the graph (loading a saved one / another source): history is reset, listeners fire."""
+        """Replace the graph (loading a saved one): history is reset, listeners fire."""
         self.graph = graph
         if source_path is not None:
             self.source_path = source_path
@@ -116,11 +116,27 @@ class CompositorDocument:
         self._gesture_recorded = False
         self._notify()
 
-    def add_node(self, kind: str, x: float, y: float, params: dict[str, float] | None = None) -> GraphNode | None:
-        """Add a grading node; returns it (or None for an unknown kind)."""
+    def set_source_path(self, source_path: str) -> None:
+        """Point the same graph at another source (the graph and its undo history are kept)."""
+        if source_path == self.source_path:
+            return
+        self.source_path = source_path
+        self._notify()
+
+    def replace_graph(self, graph: CompositorGraph) -> bool:
+        """Replace the whole graph as one undo step (loading a preset); returns whether it changed."""
+        return self._apply(lambda: setattr(self, "graph", graph))[1]
+
+    def add_node(self, kind: str, x: float, y: float, params: dict | None = None) -> GraphNode | None:
+        """Add a node; returns it (or None for an unknown kind)."""
         if kind not in NODE_KINDS:
             return None
         node, _changed = self._apply(lambda: self.graph.add_node(kind, x, y, params))
+        return node
+
+    def add_viewer(self, x: float, y: float) -> GraphNode:
+        """Add another Output (viewer) node as one undo step."""
+        node, _changed = self._apply(lambda: self.graph.add_node("viewer", x, y))
         return node
 
     def remove_node(self, node_id: str) -> bool:
@@ -131,32 +147,72 @@ class CompositorDocument:
             return False
         return changed
 
+    def can_remove(self, node_id: str) -> bool:
+        """Whether `node_id` may be deleted (the Input node and the last Output node may not)."""
+        node = self.graph.nodes.get(node_id)
+        if node is None:
+            return False
+        if node.kind == "viewer":
+            return len(self.graph.viewer_nodes()) > 1
+        return node.removable
+
     def move_node(self, node_id: str, x: float, y: float) -> bool:
         """Move a node."""
         return self._apply(lambda: self.graph.move_node(node_id, x, y))[1]
 
-    def set_param(self, node_id: str, name: str, value: float) -> bool:
+    def set_param(self, node_id: str, name: str, value) -> bool:
         """Set a parameter."""
         return self._apply(lambda: self.graph.set_param(node_id, name, value))[1]
 
-    def connect(self, source: str, target: str) -> bool:
-        """Wire two nodes (cycles raise `ValueError` from the graph)."""
-        return self._apply(lambda: self.graph.connect(source, target))[1]
+    def connect(self, source: str, target: str, source_socket: str | None = None,
+                target_socket: str | None = None) -> bool:
+        """Wire two sockets (cycles raise `ValueError` from the graph)."""
+        return self._apply(lambda: self.graph.connect(source, target, source_socket, target_socket))[1]
 
-    def disconnect(self, target: str) -> bool:
-        """Remove the input of `target`."""
-        return self._apply(lambda: self.graph.disconnect(target))[1]
+    def disconnect(self, target: str, socket: str | None = None) -> bool:
+        """Remove the input (or one input socket) of `target`."""
+        return self._apply(lambda: self.graph.disconnect(target, socket))[1]
 
     def remove_link(self, link) -> bool:
         """Remove exactly one link."""
         return self._apply(lambda: self.graph.remove_link(link))[1]
 
+    def remove_links(self, links: Iterable[Link]) -> int:
+        """Remove several links as one undo step; returns how many were present."""
+        links = list(links)
+
+        def remove() -> int:
+            return sum(1 for link in links if self.graph.remove_link(link))
+
+        return self._apply(remove)[0]
+
+    def insert_on_link(self, link: Link, kind: str, x: float, y: float) -> GraphNode | None:
+        """Split `link` with a new grading node (one undo step); returns it or None if refused."""
+        if kind not in NODE_KINDS:
+            return None
+        try:
+            node, _changed = self._apply(lambda: self.graph.insert_on_link(link, kind, x, y))
+        except ValueError:
+            return None
+        return node
+
+    def splice_on_link(self, link: Link, node_id: str) -> bool:
+        """Insert an existing unwired node into `link` (one undo step)."""
+        try:
+            return self._apply(lambda: self.graph.splice_on_link(link, node_id))[1]
+        except ValueError:
+            return False
+
     def duplicate_node(self, node_id: str) -> GraphNode | None:
-        """Copy a grading node (same parameters, offset 32 px, no links)."""
+        """Copy a node (same parameters, offset 32 px, no links)."""
         node = self.graph.nodes.get(node_id)
         if node is None or not node.removable:
             return None
         return self.add_node(node.kind, node.x + 32.0, node.y + 32.0, dict(node.params))
+
+    def reset_to_default(self) -> bool:
+        """Replace the graph with a fresh Input → Output as one undo step."""
+        return self.replace_graph(CompositorGraph.default())
 
 
 __all__ = ["CompositorDocument", "UNDO_LIMIT"]
