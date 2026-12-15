@@ -766,3 +766,29 @@ The whole suite was run one module at a time (the single-process run exceeded 30
 330 while two Experimental examples need 400 / 410, and the parameter inventory differs from the checked-in snapshot
 (`tools/fragments_snapshot.py` was not regenerated). `tests/test_gradient_gestures.py` had drifted from the current
 `menu_at` API and a missing `to_units`; that pre-existing mismatch was repaired so the suite can run.
+
+## Round 15: starting from scratch
+
+**Blank start.** `fractalchemy/fractal/defaults.py: blank_flame()` builds the canonical new document: one linear transform
+on the reference triangle, the default 800 × 600 camera (`scale = width / 4`, the Apophysis framing) and the
+*Yellow · cyan · magenta* preset gradient, named `untitled`.
+
+**Main window.** `File ▸ New Fractal` (`Ctrl+N`, toolbar New) calls `MainWindow.new_fractal()`: `show_flame(blank_flame())`
+then `show_editor()`. The new flame has no source path, so the title reads *Fractalchemy — untitled* until Save falls
+through to *Save As ▸ New File*; replacing a modified fractal shelves its edits exactly like opening another file.
+
+**Transform Editor.** `New flame` and `Add transform` are no longer `flame_dependent`: with no document,
+`TransformOperations.new_flame()` / `add()` start `blank_flame()` instead of returning / doing nothing. The editor then
+follows the usual `flame_replaced` path (selection 0, rebuilt triangles, fit).
+
+Tests: `test_main_window.py` (the menu / toolbar entries, the untitled default, Save As routing, the unsaved shelf) and
+`test_editor.py` (New flame and Add transform from an empty document); the exact toolbar list in `test_image_panel.py`
+was updated. README documents the action and the editor's empty-document behaviour.
+
+### Verification (round 15)
+```
+QT_QPA_PLATFORM=offscreen python3 -m pytest -q tests/test_main_window.py tests/test_editor.py \
+    tests/test_image_panel.py tests/test_recovery.py
+# 83 passed (22 + 31 + 17 + 13)
+python3 -m pyflakes fractalchemy tests main.py tools    # clean apart from the script templates' expected names
+```

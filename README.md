@@ -19,7 +19,7 @@ python -m pytest
 ## What it does today
 
 ### Main window
-* Menu bar: *File* (Open Fractal…, **Open Recent ▸**, **Recover ▸**, Save Fractal `Ctrl+S`, Save Fractal As ▸ New Entry /
+* Menu bar: *File* (**New Fractal** `Ctrl+N`, Open Fractal…, **Open Recent ▸**, **Recover ▸**, Save Fractal `Ctrl+S`, Save Fractal As ▸ New Entry /
   New File `Ctrl+Shift+S` / Into Existing File, Exit), *Edit* (Undo `Ctrl+Z`, Redo `Ctrl+Shift+Z` — both named after the
   step, "Undo Gamma" —, Copy Parameters `Ctrl+Shift+C`, **Copy Parameters As ▸** Fractalchemy / Apophysis / Chaotica, Paste
   Parameters `Ctrl+Shift+V`, Edit Fractal Library…), *View* (Show/Hide Fractal Library `Ctrl+L`,
@@ -37,7 +37,7 @@ python -m pytest
   file entry. Showing another fractal never asks, but puts the unsaved edits on the **shelf** (*File ▸ Recover*, the 20
   newest). Quitting with unsaved fractal edits asks *Save / Discard / Cancel*.
 * **Open Recent** lists the last ten fractals opened or saved (file and entry); missing files are shown disabled.
-* Toolbar: **Open**, **Save**, **Save As ▾** (new entry in this file / new `.flame` or `.fa` file / into another file),
+* Toolbar: **New**, **Open**, **Save**, **Save As ▾** (new entry in this file / new `.flame` or `.fa` file / into another file),
   **Undo**, **Redo**, **Copy Parameters** (the whole fractal, gradient included, as `.fa` text), **Paste Parameters**
   (`.fa`, Apophysis `<flame>` XML or a Chaotica world from the clipboard, undoable), **Transform Editor** (`F4`),
   **Gradient Library**, **Animation** (`F9`), **Random Batch** (`F7`), **Mutate & Breed** (`Ctrl+M`),
@@ -45,6 +45,11 @@ python -m pytest
   **Render Image** (`Ctrl+R`), **Compositor** (`Ctrl+Alt+1`).
   Nothing is ever written unless you save: edits only change the preview, the title shows `*`, and Save / Save As
   let you keep as many versions as you like.
+* **New Fractal** (`Ctrl+N`, the toolbar's **New**) shows an untitled blank fractal — one linear transform on the
+  reference triangle, the default 800 × 600 camera and the bright *Yellow · cyan · magenta* gradient — and opens the
+  Transform Editor. Nothing is loaded from the library and nothing is written: the title reads *Fractalchemy —
+  untitled* until *Save* asks where to put it. The Transform Editor's **New flame** does the same when nothing is
+  open, so a fresh launch can start from scratch without opening a file.
 * **Open Fractal…** shows the file's first flame and lists *all* of the file's flames in a temporary section at the
   top of the Fractal Library, above a separator; opening another file replaces it. The section follows the file:
   rename / delete / duplicate its flames there, or drag them into library files.
@@ -217,7 +222,8 @@ shown in the main window, every change is undoable from either window (`Ctrl+Z`)
   variations in the corner; the status bar shows the cursor position, the zoom and what a drag did. **Grips** around the
   selected triangle (*View ▸ Show grips*, on by default): drag the round one above it to rotate, a square one at its
   corners to scale — about the pivot, Shift snapping — and double-click one to reset the rotation / scale.
-* **Toolbar**: new flame (one linear transform, camera reset; palette and colouring kept), add / duplicate /
+* **Toolbar**: new flame (one linear transform, camera reset; palette and colouring kept — with nothing open it
+  starts the same untitled default flame as *File ▸ New Fractal*), add / duplicate /
   delete / link transforms (a *linked* transform takes over the selected transform's xaos links, as in
   Apophysis), undo / redo, copy / paste triangle coordinates, the select / move / rotate / scale modes, world
   pivot, rotate 90°, flip, **variation preview** (`V`: a grid of points sent through the selected transform is

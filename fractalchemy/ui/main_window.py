@@ -15,6 +15,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QMainWindow, QMenu, QMessageBox, QToolButton
 
 from .. import config
+from ..fractal.defaults import blank_flame
 from ..fractal.formats import flame_from_text, load_flame, open_dialog_filter
 from ..fractal.formats.clipboard import CLIPBOARD_FORMATS, flame_to_text as clipboard_text
 from ..fractal.scene import Flame
@@ -173,6 +174,8 @@ class MainWindow(QMainWindow):
         self.actionEditor.triggered.connect(self.show_editor)
         self.actionAnimation.setIcon(animation_icon())
         self.actionAnimation.triggered.connect(self.show_animation)
+        self.actionNewFractal.setIcon(action_icon("new"))
+        self.actionNewFractal.triggered.connect(self.new_fractal)
         self.actionOpenFractal.setIcon(self.style().standardIcon(self.style().StandardPixmap.SP_DialogOpenButton))
         self.actionOpenFractal.triggered.connect(self.open_file)
         self.actionSaveFractal.setIcon(action_icon("save"))
@@ -302,6 +305,12 @@ class MainWindow(QMainWindow):
             self.viewport.settings = settings
 
     # --- fractal loading ----------------------------------------------------
+    def new_fractal(self) -> None:
+        """*File ▸ New Fractal*: show an untitled blank fractal and open the Transform Editor on it."""
+        self.show_flame(blank_flame())
+        self.show_editor()
+        self._message("New fractal — add transforms in the Transform Editor")
+
     def open_file(self) -> None:
         """Prompt for a fractal file and show its first flame."""
         start = str(self.document.source_path.parent) if self.document.source_path else ""

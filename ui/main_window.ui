@@ -63,6 +63,7 @@
      <addaction name="actionSaveAsNewFile"/>
      <addaction name="actionSaveAsIntoFile"/>
     </widget>
+    <addaction name="actionNewFractal"/>
     <addaction name="actionOpenFractal"/>
     <addaction name="actionSaveFractal"/>
     <addaction name="menuSaveAs"/>
@@ -149,6 +150,7 @@
    <attribute name="toolBarBreak">
     <bool>false</bool>
    </attribute>
+   <addaction name="actionNewFractal"/>
    <addaction name="actionOpenFractal"/>
    <addaction name="actionSaveFractal"/>
    <addaction name="actionSaveAs"/>
@@ -172,6 +174,12 @@
    <addaction name="actionCompositor"/>
   </widget>
   <widget class="QStatusBar" name="statusbar"/>
+  <action name="actionNewFractal">
+   <property name="text"><string>New Fractal</string></property>
+   <property name="toolTip"><string>Start a new fractal from scratch (Ctrl+N)</string></property>
+   <property name="shortcut"><string>Ctrl+N</string></property>
+   <property name="statusTip"><string>Show an untitled blank fractal and open the Transform Editor</string></property>
+  </action>
   <action name="actionOpenFractal">
    <property name="text"><string>Open Fractal…</string></property>
    <property name="toolTip"><string>Open a fractal file</string></property>

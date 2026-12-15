@@ -392,7 +392,7 @@ def test_main_window_toolbar_undo_copy_paste_and_save_flows(qapp, tmp_path, samp
     win.show()
     try:
         names = [a.text() for a in win.toolBar.actions() if a.text()]
-        assert names == ["Open Fractal…", "Save Fractal", "Save Fractal As", "Undo", "Redo", "Copy Parameters", "Paste Parameters",
+        assert names == ["New Fractal", "Open Fractal…", "Save Fractal", "Save Fractal As", "Undo", "Redo", "Copy Parameters", "Paste Parameters",
                          "Transform Editor", "Gradient Library", "Animation", "Random Batch…", "Mutate && Breed…",
                          "Script Editor", "Formula Editor", "3D Editor", "Fragments", "Render Image…", "Compositor"]
         assert [a.text() for a in win.menuSaveAs.actions()] == ["As New Entry in This File…", "As New File…", "Into Existing File…"]

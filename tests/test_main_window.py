@@ -44,9 +44,43 @@ def test_menu_bar_has_windows_and_help_menus(window):
     assert [a.text() for a in window.menuHelp.actions()] == ["Command Palette…", "Formulas…", "", "About Fractalchemy…", "About Qt…"]
     assert [a.text() for a in window.menuView.actions()][-2:] == ["Toolbar", "Status Bar"]
     assert window.theme_menu.menuAction() in window.menuView.actions() and window.theme_menu.title() == "Theme"
-    assert [a.text() for a in window.menuFile.actions() if a.text()] == ["Open Fractal…", "Open Recent", "Recover", "Save Fractal",
-                                                                      "Save Fractal As", "Exit"]
+    assert [a.text() for a in window.menuFile.actions() if a.text()] == ["New Fractal", "Open Fractal…", "Open Recent", "Recover",
+                                                                      "Save Fractal", "Save Fractal As", "Exit"]
     assert not window.actionSaveFractal.isEnabled() and not window.actionSaveAs.isEnabled()   # nothing loaded
+
+
+def test_new_fractal_starts_an_untitled_reference_triangle_and_opens_the_editor(window):
+    assert window.actionNewFractal in window.toolBar.actions()
+    assert window.actionNewFractal.shortcut().toString() == "Ctrl+N"
+    window.actionNewFractal.trigger()
+    flame = window.document.flame
+    assert flame is not None and flame.name == "untitled" and len(flame.xforms) == 1
+    assert flame.xforms[0].variations == {"linear": 1.0}
+    assert flame.camera.center == (0.0, 0.0) and flame.camera.zoom == 0.0 and flame.camera.rotate == 0.0
+    assert (flame.camera.width, flame.camera.height, flame.camera.scale) == (800, 600, 200.0)
+    from fractalchemy.model.presets import preset_gradient
+    assert flame.palette == list(preset_gradient("Yellow · cyan · magenta").sample(256))
+    assert window.document.source_path is None and not window.document.modified
+    assert window.windowTitle() == "Fractalchemy — untitled"
+    assert window.editor.isVisible() and window.editor.context.selected == 0
+    assert [entry.key for entry in window.editor.view.entries()] == [0]
+    assert window.actionSaveFractal.isEnabled() and not window.files.can_save_in_place()
+
+
+def test_saving_a_new_fractal_asks_for_a_file(window, monkeypatch):
+    window.actionNewFractal.trigger()
+    asked = []
+    monkeypatch.setattr(window.files, "save_as_new_file", lambda: asked.append(window.document.flame.name) or True)
+    assert window.files.save() and asked == ["untitled"]
+
+
+def test_new_fractal_shelves_the_unsaved_edits(window):
+    window.actionNewFractal.trigger()
+    window.document.set_view(zoom=1.5)
+    assert window.document.modified
+    window.actionNewFractal.trigger()
+    shelf = window.recovery.shelf()
+    assert [entry.name for entry in shelf] == ["untitled"] and shelf[0].labels == ["Camera"]
 
 
 def test_toolbar_holds_the_gradient_library_button_with_popup_text(window):
