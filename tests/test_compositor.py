@@ -11,7 +11,8 @@ from fractalchemy.compositor.document import CompositorDocument
 from fractalchemy.compositor.evaluate import evaluate, linear_to_srgb, recipe, to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.graph import CompositorGraph, Link
 from fractalchemy.compositor.images import ImageLoadError, load_image
-from fractalchemy.compositor.io import (delete_preset, load_graph, load_presets, save_graph, save_preset)
+from fractalchemy.compositor.io import (DISPLAY_TRANSFORM_KEY, delete_preset, load_display_transform, load_graph,
+                                        load_presets, save_display_transform, save_graph, save_preset)
 from fractalchemy.compositor.nodes import default_params, process
 from fractalchemy.render.exr import write_exr
 
@@ -297,6 +298,47 @@ def test_cutting_several_links_is_one_undo_step_and_one_notification():
 
 
 # --- persistence ---------------------------------------------------------------------------------------------
+def test_display_transform_setting_defaults_saves_and_round_trips(qapp, tmp_path, test_transform):
+    path = tmp_path / "colour.ini"
+    settings = QSettings(str(path), QSettings.Format.IniFormat)
+    assert load_display_transform(settings) == "srgb"
+    assert settings.value(DISPLAY_TRANSFORM_KEY, None) in ("", None)
+
+    save_display_transform(settings, test_transform)
+    settings.sync()
+    assert settings.value(DISPLAY_TRANSFORM_KEY) == test_transform
+    assert load_display_transform(QSettings(str(path), QSettings.Format.IniFormat)) == test_transform
+
+    save_display_transform(settings, "srgb")
+    settings.sync()
+    assert load_display_transform(QSettings(str(path), QSettings.Format.IniFormat)) == "srgb"
+
+    graph = CompositorGraph.default()
+    save_graph(settings, "/a/one.exr", graph)
+    save_preset(settings, "warm", graph)
+    assert load_graph(settings, "/a/one.exr").to_dict() == graph.to_dict()
+    assert list(load_presets(settings)) == ["warm"]
+
+
+def test_malformed_display_transform_setting_falls_back_silently(qapp, tmp_path):
+    path = tmp_path / "colour.ini"
+    settings = QSettings(str(path), QSettings.Format.IniFormat)
+    for raw in ("bogus", "", "123", 123, ["not", "a", "transform"], "test-invert"):
+        settings.setValue(DISPLAY_TRANSFORM_KEY, raw)
+        settings.sync()
+        before = path.read_bytes()
+        assert load_display_transform(settings) == "srgb"
+        assert path.read_bytes() == before
+
+
+def test_io_module_constants_are_additive():
+    from fractalchemy.compositor import io
+
+    assert io.GRAPHS_KEY == "compositor/graphs"
+    assert io.PRESETS_KEY == "compositor/presets"
+    assert io.DISPLAY_TRANSFORM_KEY == "compositor/display_transform"
+
+
 def test_graphs_persist_per_source_path(qapp, tmp_path):
     settings = QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat)
     first = CompositorGraph.default()

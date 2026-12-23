@@ -53,6 +53,29 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.fixture
+def test_transform():
+    """A test-only display transform registered under the public registry seam and removed afterwards."""
+    import numpy as np
+
+    from fractalchemy.compositor.colour import register_display_transform, unregister_display_transform
+
+    def invert(linear: np.ndarray) -> np.ndarray:
+        linear = np.asarray(linear, dtype=np.float32)
+        out = np.empty(linear.shape, dtype=np.float32)
+        out[..., :3] = 1.0 - np.clip(linear[..., :3], 0.0, 1.0)
+        if linear.shape[-1] > 3:
+            out[..., 3] = np.clip(linear[..., 3], 0.0, 1.0)
+        return out
+
+    transform_id = "test-invert"
+    register_display_transform(transform_id, "Test Invert", invert)
+    try:
+        yield transform_id
+    finally:
+        unregister_display_transform(transform_id)
+
+
 @pytest.fixture(autouse=True)
 def _reset_keyboard_modifiers():
     """Synthetic key events sent with `QApplication.sendEvent` leave their modifiers in `QApplication.keyboardModifiers()`

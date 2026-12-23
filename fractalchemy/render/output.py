@@ -133,6 +133,7 @@ class SaveOptions:
         parameters: Flame XML to embed ("" = none).
         attributes: Extra metadata (name → text) for formats with free-form headers (OpenEXR).
         parameters_key: The PNG text keyword / EXR attribute the parameters go under (`flame`; `frAg` for fragments).
+        graph_json: A compositor graph document to embed in OpenEXR (`fractalchemy:graph`; "" = none).
     """
     depth: int = 8
     transparent: bool = False
@@ -141,6 +142,7 @@ class SaveOptions:
     parameters: str = ""
     attributes: dict[str, str] = field(default_factory=dict)
     parameters_key: str = PARAMETERS_KEY
+    graph_json: str = ""
 
 
 def parameters_text(flame: Flame) -> str:
@@ -219,23 +221,78 @@ def _write_pillow(path: Path, image: np.ndarray, fmt: OutputFormat, alpha: bool,
 
 
 # --- OpenEXR ------------------------------------------------------------------------------------------
-def _write_exr_image(path: Path, image: np.ndarray, alpha: bool, options: SaveOptions) -> None:
-    """Linear-light float channels with associated (premultiplied) alpha, plus metadata attributes."""
-    rgb = srgb_to_linear(image[..., :3].astype(np.float32) / 65535.0)
+def _exr_channels(image: np.ndarray, alpha: bool, *, display_referred: bool) -> dict[str, np.ndarray]:
+    """EXR float channels: associated (premultiplied) RGB / A when `alpha`, without display conversion for linear data."""
+    pixels = np.asarray(image)
+    if display_referred:
+        rgb = srgb_to_linear(pixels[..., :3].astype(np.float32) / 65535.0)
+    else:
+        rgb = pixels[..., :3].astype(np.float32)
     channels = {"R": rgb[..., 0], "G": rgb[..., 1], "B": rgb[..., 2]}
     if alpha:
-        a = image[..., 3].astype(np.float32) / 65535.0
+        if display_referred:
+            a = pixels[..., 3].astype(np.float32) / 65535.0
+        else:
+            a = pixels[..., 3].astype(np.float32)
         channels = {name: plane * a for name, plane in channels.items()}
         channels["A"] = a
+    return channels
+
+
+def _exr_attributes(options: SaveOptions, *, colorspace: str, alpha: bool) -> dict[str, str]:
+    """Standard EXR metadata plus caller attributes / embedded parameters / graph JSON."""
     attributes = {
         "writer": f"{config.APP_NAME} {config.APP_VERSION}",
-        "fractalchemy:colorspace": "linear Rec.709 / sRGB primaries; display values linearised with the inverse sRGB curve",
+        "fractalchemy:colorspace": colorspace,
         "fractalchemy:alpha": "associated (premultiplied)" if alpha else "none (opaque)",
     }
     attributes.update(options.attributes)
     if options.parameters:
         attributes[options.parameters_key] = options.parameters
+    if options.graph_json:
+        attributes["fractalchemy:graph"] = options.graph_json
+    return attributes
+
+
+def _write_exr_image(path: Path, image: np.ndarray, alpha: bool, options: SaveOptions) -> None:
+    """Linear-light float channels with associated (premultiplied) alpha, plus metadata attributes."""
+    channels = _exr_channels(image, alpha, display_referred=True)
+    attributes = _exr_attributes(
+        options,
+        colorspace="linear Rec.709 / sRGB primaries; display values linearised with the inverse sRGB curve",
+        alpha=alpha,
+    )
     write_exr(path, channels, attributes, half=options.depth <= 16)
+
+
+def save_linear_image(image: np.ndarray, path: str | Path, fmt: OutputFormat, options: SaveOptions) -> None:
+    """Write a linear straight-alpha float RGBA array to a scene-linear OpenEXR file.
+
+    Unlike `save_image`, values are not display-coded or quantised to uint16: values outside 0..1 and
+    float precision are preserved.  ``options.depth == 16`` writes half floats; every other depth (32,
+    the compositor default, and accidental / default 8) writes float32.
+
+    Raises:
+        ValueError: If `fmt` is not OpenEXR, cannot hold the image, or is not installed.
+        OSError: If the file cannot be written.
+    """
+    if fmt.key != "exr":
+        raise ValueError(f"{fmt.label} cannot store scene-linear float values; use the display-referred "
+                         f"save_image path for display-coded uint16 data")
+    path = Path(path)
+    if not fmt.available:
+        raise ValueError(f"{fmt.label} output is not available: {fmt.hint}")
+    problem = size_problem(fmt, image.shape[1], image.shape[0])
+    if problem:
+        raise ValueError(problem)
+    alpha = options.transparent and fmt.alpha
+    channels = _exr_channels(image, alpha, display_referred=False)
+    attributes = _exr_attributes(
+        options,
+        colorspace="linear Rec.709 / sRGB primaries; scene-linear float values",
+        alpha=alpha,
+    )
+    write_exr(path, channels, attributes, half=options.depth == 16)
 
 
 # --- SVG ------------------------------------------------------------------------------------------
@@ -281,4 +338,4 @@ def read_embedded_parameters(path: str | Path, key: str = PARAMETERS_KEY) -> str
 
 __all__ = ["OutputFormat", "FORMATS", "FORMAT_BY_KEY", "DEPTH_LABELS", "FLOAT_DEPTH_LABELS", "output_format", "format_for_path",
            "with_extension", "size_problem",
-           "SaveOptions", "save_image", "write_sidecar", "parameters_text", "read_embedded_parameters"]
+           "SaveOptions", "save_image", "save_linear_image", "write_sidecar", "parameters_text", "read_embedded_parameters"]

@@ -14,28 +14,9 @@ from typing import Any
 
 import numpy as np
 
+from .colour import linear_to_srgb, to_display_rgba8, to_display_uint16
 from .graph import CompositorGraph
 from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node, to_image
-
-
-def linear_to_srgb(values: np.ndarray) -> np.ndarray:
-    """The sRGB transfer function on linear 0..1 values (float32 in, float32 out)."""
-    v = np.asarray(values, dtype=np.float32)
-    return np.where(v <= 0.0031308, v * 12.92, 1.055 * np.power(np.clip(v, 0.0, None), 1.0 / 2.4) - 0.055).astype(np.float32)
-
-
-def to_display_uint16(image: np.ndarray) -> np.ndarray:
-    """A linear straight-alpha float32 image as display-referred uint16 RGBA (what `save_image` takes)."""
-    out = np.empty(image.shape, dtype=np.uint16)
-    rgb = np.clip(linear_to_srgb(image[..., :3]), 0.0, 1.0)
-    out[..., :3] = np.round(rgb * 65535.0).astype(np.uint16)
-    out[..., 3] = np.round(np.clip(image[..., 3], 0.0, 1.0) * 65535.0).astype(np.uint16)
-    return out
-
-
-def to_display_rgba8(image: np.ndarray) -> np.ndarray:
-    """A linear straight-alpha float32 image as 8-bit sRGB RGBA for the viewer."""
-    return (to_display_uint16(image).astype(np.uint32) // 257).astype(np.uint8)
 
 
 class GraphEvaluator:

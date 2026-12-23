@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
 from .graph import CompositorGraph
 
 if TYPE_CHECKING:                                    # the core stays importable without Qt; persistence needs it
@@ -21,6 +22,7 @@ if TYPE_CHECKING:                                    # the core stays importable
 
 GRAPHS_KEY = "compositor/graphs"
 PRESETS_KEY = "compositor/presets"
+DISPLAY_TRANSFORM_KEY = "compositor/display_transform"
 
 
 def graph_key(source_path: str | Path | None) -> str:
@@ -44,6 +46,19 @@ def _read_store(settings: QSettings, key: str) -> dict:
 
 def _write_store(settings: QSettings, key: str, store: dict) -> None:
     settings.setValue(key, json.dumps(store))
+
+
+def load_display_transform(settings: QSettings) -> str:
+    """The saved display transform id; missing, malformed or unknown values fall back to sRGB."""
+    raw = settings.value(DISPLAY_TRANSFORM_KEY, "")
+    if isinstance(raw, str) and raw in display_transform_ids():
+        return raw
+    return DEFAULT_DISPLAY_TRANSFORM_ID
+
+
+def save_display_transform(settings: QSettings, transform_id: str) -> None:
+    """Save the selected display transform id (the caller resolves unknown ids to the default first)."""
+    settings.setValue(DISPLAY_TRANSFORM_KEY, str(transform_id))
 
 
 def load_graph(settings: QSettings, source_path: str | Path | None) -> CompositorGraph:
@@ -104,5 +119,6 @@ def delete_preset(settings: QSettings, name: str) -> bool:
     return True
 
 
-__all__ = ["GRAPHS_KEY", "PRESETS_KEY", "graph_key", "load_graph", "save_graph", "forget_graph",
-           "load_presets", "save_preset", "delete_preset"]
+__all__ = ["GRAPHS_KEY", "PRESETS_KEY", "DISPLAY_TRANSFORM_KEY", "graph_key", "load_display_transform",
+           "save_display_transform", "load_graph", "save_graph", "forget_graph", "load_presets", "save_preset",
+           "delete_preset"]

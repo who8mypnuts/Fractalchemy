@@ -27,6 +27,8 @@ from typing import Any, Callable
 import numpy as np
 from scipy import ndimage
 
+from .colour import linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
+
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
 
@@ -919,18 +921,6 @@ def _hsv_to_rgb(hsv: np.ndarray) -> np.ndarray:
     green = np.select(conditions, [t, val, val, q, p, p])
     blue = np.select(conditions, [p, p, t, val, val, q])
     return np.stack([red, green, blue], axis=-1).astype(np.float32)
-
-
-def _linear_to_srgb(values: np.ndarray) -> np.ndarray:
-    v = np.asarray(values, dtype=np.float32)
-    return np.where(v <= 0.0031308, v * 12.92,
-                    1.055 * np.power(np.clip(v, 0.0, None), 1.0 / 2.4) - 0.055).astype(np.float32)
-
-
-def _srgb_to_linear(values: np.ndarray) -> np.ndarray:
-    v = np.clip(np.asarray(values, dtype=np.float32), 0.0, None)
-    return np.where(v <= 0.04045, v / 12.92,
-                    np.power((v + 0.055) / 1.055, 2.4)).astype(np.float32)
 
 
 def _blur_plane(plane: np.ndarray, sigma: float) -> np.ndarray:

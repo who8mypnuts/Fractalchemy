@@ -7,9 +7,11 @@ Nodes additionally exchange typed values (masks, scalar fields, depth, vectors, 
 `nodes.to_image` / `to_mask` / `to_scalar` widen at the edge of an image processor.
 """
 
+from .colour import (apply_display_transform, decode_colour_param, display_transform_ids,
+                     display_transform_label, linear_to_srgb, srgb_to_linear, to_display_rgba8,
+                     to_display_uint16)
 from .document import CompositorDocument
-from .evaluate import (GraphEvaluator, evaluate, evaluate_all, linear_to_srgb, recipe, to_display_rgba8,
-                       to_display_uint16)
+from .evaluate import GraphEvaluator, evaluate, evaluate_all, recipe
 from .graph import CompositorGraph, GraphNode, Link, sockets_compatible
 from .images import ImageLoadError, LoadedImage, load_image
 from .nodes import (ADDABLE_KINDS, BLEND_MODES, EvalContext, NODE_KINDS, NodeKind, ParamSpec, SocketSpec,
@@ -40,6 +42,11 @@ __all__ = [
     "evaluate_all",
     "GraphEvaluator",
     "linear_to_srgb",
+    "srgb_to_linear",
+    "decode_colour_param",
+    "display_transform_ids",
+    "display_transform_label",
+    "apply_display_transform",
     "recipe",
     "to_display_rgba8",
     "to_display_uint16",
