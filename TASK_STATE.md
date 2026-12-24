@@ -732,9 +732,10 @@ path in `QSettings` (`compositor/graphs`); the image is always re-read from disk
 **The pipeline.** One image type — linear, straight-alpha `(H, W, 4)` float32 — converted only at the edges. Loading
 linearises LDR files and reads EXR header facts (`fractalchemy:colorspace` / `fractalchemy:alpha` are the authority;
 foreign EXRs are assumed linear Rec.709 / sRGB primaries with associated alpha, and unpremultiplied). Display goes
-through sRGB; saving quantises to display-referred uint16 and calls the renderer's shared `render/output.py` writer, so
-every format and its options behave the same; the grading recipe is embedded as plain text. Evaluation is GUI-thread,
-debounced by `config.COMPOSITOR_EVAL_MS`, cached; *Refresh* re-reads and re-evaluates.
+through the display-transform registry (initially sRGB); **amended by WP1 below**: OpenEXR saves are scene-linear
+float (`save_linear_image`), while display-referred formats quantise to display uint16 and call the renderer's shared
+`render/output.py` writer, so every format and its options behave the same; the grading recipe is embedded as plain
+text. Evaluation is GUI-thread, debounced by `config.COMPOSITOR_EVAL_MS`, cached; *Refresh* re-reads and re-evaluates.
 
 **Hand-off.** `JobWindowBase` gained `_extra_buttons()` / `_refresh_extra_controls()`. **Compositor** buttons are in the
 Render Image, Render Animation, 3D render and Render Fragment windows, enabled only when a finished render left an
@@ -791,4 +792,51 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest -q tests/test_main_window.py tests/t
     tests/test_image_panel.py tests/test_recovery.py
 # 83 passed (22 + 31 + 17 + 13)
 python3 -m pyflakes fractalchemy tests main.py tools    # clean apart from the script templates' expected names
+```
+
+## Compositor WP1 — linear save/display boundary
+
+Branch `compositor`, tasks WP1-1 through WP1-6 from `plans/compositor-tasks.md` (pinned contract in
+`plans/compositor-tests.md`). The compositor pipeline remains linear straight-alpha float32; the save and display edges
+now respect that boundary instead of assuming display-referred uint16 everywhere.
+
+* **WP1-1 / WP1-2 (colour single owner + registry)** — `fractalchemy/compositor/colour.py` owns the sRGB EOTF/OETF,
+  colour-parameter decoding and the display-transform registry (`register_display_transform` /
+  `unregister_display_transform`, default `"srgb"` labelled *Standard sRGB*; unknown ids fall back silently).
+  `io.py` owns `DISPLAY_TRANSFORM_KEY = "compositor/display_transform"` with `load_display_transform` /
+  `save_display_transform`; `tests/conftest.py` adds the `test_transform` fixture (`"test-invert"`).
+* **WP1-3 (additive linear writer)** — `fractalchemy/render/output.py::save_linear_image` writes a scene-linear float
+  RGBA array to OpenEXR (32-bit float unless `SaveOptions.depth == 16` → half, associated/premultiplied alpha when
+  transparent, HDR values > 1 and float precision preserved, scene-linear colourspace attribute); `SaveOptions`
+  gained `graph_json`. The renderer's existing display-referred `save_image` path is unchanged.
+* **WP1-4 (format-aware saves + dialog)** — `save_composite()` takes a defaulted `display_transform="srgb"` sixth
+  argument: EXR dispatches to `save_linear_image` (no uint16 quantisation), LDR formats go through
+  `to_display_uint16(composite, display_transform)` then `save_image`. `CompositorSaveDialog` defaults a new EXR save
+  to 32-bit float depth while preserving an explicit 16-bit half choice across format switches; the renderer's
+  `OutputPanel` default stays 16-bit. Facts panel wording now states scene-linear OpenEXR vs display-referred LDR
+  honestly (the stale display-referred-16-bit save wording is removed).
+* **WP1-5 (persist and wire the transform)** — `CompositorWindow` loads the transform from QSettings on construction
+  (missing/malformed/unknown → silent sRGB), converts viewer previews (`to_display_rgba8`) and LDR saves through the
+  selected transform, re-converts cached raw composites on change without re-evaluating the graph, and persists on
+  `save_state()` under `compositor/display_transform`. No UI selector yet (that is WP7-1).
+* **WP1-6 (docs)** — `docs/compositor.md` Saving/Persistence/data-edge sections and the README *Compositor window*
+  section document the scene-linear EXR path, the 32-bit default / explicit 16-bit half choice, the display-transform
+  registry (initial *Standard sRGB*), the recipe, the `save_linear_image` entry point, the
+  `compositor/display_transform` key and unchanged renderer output. `tests/test_compositor_docs.py` checks the docs
+  and this log (case-insensitive tokens, with no claim that OpenEXR is display-referred).
+
+Test/fixture updates: `tests/test_compositor_colour.py` (new), `tests/test_compositor_window.py` (WP1-4/WP1-5 pinned
+tests; 5-arg `save_composite` stubs updated deliberately), `tests/test_final_render.py` (`save_linear_image` writer
+tests), `tests/test_compositor.py` (colour import moved to `colour.py`), `tests/conftest.py` (`test_transform`).
+
+### Verification (WP1)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_colour.py \
+    tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_final_render.py
+# 201 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_main_window.py tests/test_fragments_files.py \
+    tests/test_animation.py
+# 47 passed
+.venv/bin/ruff check .    # All checks passed!
+.venv/bin/pytest -q tests/test_compositor_docs.py    # 2 passed
 ```

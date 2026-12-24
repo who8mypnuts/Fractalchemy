@@ -775,22 +775,25 @@ image from disk, never carries a render's array, and never touches the fractal.
 * **Presets** — *Preset ▾ → Save Preset…* names the current node setup; the menu lists every saved setup, and
   choosing one replaces the graph as one undo step. *Delete Preset…* removes one. Setups are stored independently of
   the source image in `QSettings` (`compositor/presets`), so a look can be reused across renders.
-* **Linear light** — the working image is `(H, W, 4)` float32, linear, straight alpha. Display values are sRGB, and
-  EXR data is linear; non-EXR files are linearised on load, and an associated-alpha EXR is unpremultiplied. The facts
-  panel says what the file held: size, channels, colour space, alpha mode and values. Our own render
-  attributes (`fractalchemy:colorspace`, `fractalchemy:alpha`) are the authority; a foreign EXR is treated as linear
-  Rec.709 / sRGB primaries with associated alpha and says so.
+* **Linear light** — the working image is `(H, W, 4)` float32, linear, straight alpha. Display and LDR output go
+  through the scene's display-transform registry (initial *Standard sRGB*), and EXR data is linear; non-EXR files
+  are linearised on load, and an associated-alpha EXR is unpremultiplied. The facts panel says what the file held:
+  size, channels, colour space, alpha mode and values. Our own render attributes (`fractalchemy:colorspace`,
+  `fractalchemy:alpha`) are the authority; a foreign EXR is treated as linear Rec.709 / sRGB primaries with
+  associated alpha and says so.
 * **Refresh** (`Ctrl+R`) re-reads the source file and re-evaluates. Edits re-evaluate on the GUI thread after a short
   debounce (`config.COMPOSITOR_EVAL_MS`); only the viewer is downscaled — the working image stays full resolution.
 * **Save…** (`Ctrl+S`) writes through the renderer's own writer, so every shared format and its options behave the
   same (16-bit PNG / TIFF, linear half / float EXR, …). The first save asks where (*Save As…*, `Ctrl+Shift+S`), beside
-  the source by default; later saves reuse that name and encoding, while *Save As…* writes another version. The
-  composite is quantised to display-referred uint16 first; the grading recipe (the node list and parameters, plain
-  text) is embedded in the file.
+  the source by default; later saves reuse that name and encoding, while *Save As…* writes another version. OpenEXR
+  saves the composite **scene-linear** through `render/output.py::save_linear_image` (float32 by default with an
+  explicit 16-bit half choice in the compositor's EXR dialog; associated alpha, HDR preserved); LDR formats are
+  converted through the display-transform registry as display-referred uint16 first. The grading recipe (the node
+  list and parameters, plain text) is embedded in the file. Renderer output is unchanged.
 * **Persistence** — the graph is stored in `QSettings` (`compositor/graphs`, keyed by the source path) on every edit;
   reopening an image restores its setup, and changing the input keeps the setup (storing it under the new path)
-  instead of resetting it. Undo history is not persisted. Closing the window hides it (the graph stays); the main
-  window hides it on quit.
+  instead of resetting it. The display transform is stored under `compositor/display_transform`. Undo history is not
+  persisted. Closing the window hides it (the graph stays); the main window hides it on quit.
 
 ### Gradient Library window
 Its own *File* (Open, Save, Save As, Close Window), *Edit* (Edit Library…) and *View* (Show/Hide

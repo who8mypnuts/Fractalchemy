@@ -77,8 +77,9 @@ edges:
 |---|---|
 | Load an LDR file | display sRGB → linear (inverse sRGB curve); straight alpha kept |
 | Load an EXR | already linear; `fractalchemy:colorspace` / `fractalchemy:alpha` are the authority; associated alpha is unpremultiplied |
-| Display | linear → sRGB, quantised to 8-bit for the viewer only |
-| Save | linear → display uint16, then the renderer's shared writer |
+| Display | linear → display through the display-transform registry (`colour.py`, initial `"srgb"` / *Standard sRGB*), quantised to 8-bit for the viewer only |
+| Save EXR | scene-linear float via `save_linear_image` (32-bit float by default, explicit 16-bit half), associated alpha when transparent; HDR preserved |
+| Save LDR | linear → display uint16 through the display-transform registry, then the renderer's shared `save_image` writer |
 
 The graph itself (`CompositorGraph`) is plain Python: nodes with positions and parameters, **typed** links carrying a
 source socket and a target socket key, validation (exactly one Input, at least one Output, every required input
@@ -144,11 +145,28 @@ first plane as grey; a missing alpha is opaque.
 asks where (*Save As…*, `Ctrl+Shift+S`), defaulting to `<source stem>-composited.png` beside the render — it never
 overwrites the source render. Later saves reuse that file,
 format and encoding, and *Save As…* writes another version under a new name. Both call the shared
-`render/output.py::save_image` — the same writer, formats and limits as every render. The composite is converted to
-display-referred uint16 first; EXR output follows the writer's path (display → linear, premultiplied when transparent).
-The grading recipe — the node list in order with its parameters, plus the source path — is embedded as plain text (PNG
-text chunk, JPEG comment, TIFF description, EXR attribute / parameters block). Overwriting an existing file asks first,
-as in the render windows.
+`render/output.py` writer, so formats and limits match every render, but the compositor splits the save/display
+boundary by format:
+
+* **OpenEXR** — written scene-linear through the additive `render/output.py::save_linear_image` entry point: the
+  composite's linear float values are stored directly (no display coding and no uint16 quantisation), so HDR values
+  above 1 and full float precision survive. Transparent saves write associated (premultiplied) alpha and record
+  `fractalchemy:colorspace` as scene-linear plus `fractalchemy:alpha` as associated; the compositor's EXR save dialog
+  defaults to **32-bit float** while still offering an explicit **16-bit half** choice (a user's 16-bit pick is
+  preserved across format switches).
+* **Display-referred formats** (PNG, TIFF, JPEG, …) — converted to display-referred uint16 first with
+  `to_display_uint16(composite, display_transform)` and then written by the renderer's `save_image`. Both the canvas
+  preview (`to_display_rgba8`) and LDR saves go through the **display-transform registry** in
+  `compositor/colour.py`, whose initial registered transform is `"srgb"` labelled *Standard sRGB*; changing the
+  transform re-converts cached linear composites for preview without re-evaluating the graph. The selected id is
+  persisted under the settings key `compositor/display_transform` (unknown or malformed values fall back to sRGB
+  silently).
+* **Recipe** — the grading recipe (the node list in order with its parameters, plus the source path) is embedded as
+  plain text on both paths (PNG text chunk, JPEG comment, TIFF description, EXR attribute / parameters block).
+* **Renderer output unchanged** — render windows keep their own `OutputPanel` defaults (16-bit, display-referred)
+  and shared `save_image` colour pipeline; the compositor's linear EXR path is additive and does not alter what the
+  renderer writes.
+* Overwriting an existing file asks first, as in the render windows.
 
 ## Persistence
 
@@ -163,7 +181,8 @@ path too. Graphs serialise as version 2: each link records its `source_socket` /
 a `title_override`. A version-1 graph (socket-less links) is migrated on load by attaching each link to its nodes'
 primary images sockets, so old sessions and presets keep opening. Opening a path in a fresh compositor restores its stored graph (or a fresh one), while changing the source of
 an open compositor never resets it. Named node setups live separately under `compositor/presets` as
-`{"<name>": {…graph…}}`, independent of any source path. The window geometry is stored under `compositor/geometry`. The
+`{"<name>": {…graph…}}`, independent of any source path. The window geometry is stored under `compositor/geometry`, and
+the selected display transform is stored under `compositor/display_transform`. The
 graph is not a file, not a sidecar, and does not count as "saving" in the File sense; undo history is not stored.
 
 ## Integration
@@ -188,11 +207,12 @@ graph is not a file, not a sidecar, and does not count as "saving" in the File s
 fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 ├── __init__.py                  exports
 ├── images.py                    LoadedImage, load_image — always from the hard drive
+├── colour.py                    sRGB transfer, colour-parameter decoding, display-transform registry + display edges
 ├── nodes.py                     NODE_KINDS, SocketSpec / SocketType, ParamSpec, the numpy processors
 ├── graph.py                     GraphNode, typed Link, CompositorGraph, socket compatibility
 ├── evaluate.py                  GraphEvaluator, evaluate, evaluate_all, to_display_uint16, recipe
 ├── document.py                  CompositorDocument — edits, gesture undo, listeners
-└── io.py                        to/from dict, per-source graphs and named presets
+└── io.py                        to/from dict, per-source graphs, presets and the display-transform setting
 
 fractalchemy/ui/compositor/      the Qt window
 ├── __init__.py
@@ -204,9 +224,14 @@ fractalchemy/ui/compositor/      the Qt window
 └── save_dialog.py               CompositorSaveDialog and the writer wrapper
 
 tests/test_compositor.py         the legacy single-image core
+tests/test_compositor_colour.py  sRGB transfer, colour decoding, display-transform registry, save/display boundary
 tests/test_compositor_typed.py   typed sockets, multi-port nodes, several viewers, migration
 tests/test_compositor_window.py  the window, the canvas, the panels and the render-window buttons
+tests/test_compositor_docs.py    the WP1 documentation checks (linear EXR / display registry wording)
 ```
+
+The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the
+`render` package's existing display-referred `save_image` is unchanged for the render windows.
 
 ## Phases
 
@@ -218,5 +243,6 @@ tests/test_compositor_window.py  the window, the canvas, the panels and the rend
 
 Recorded non-goals: video input, a graph sidecar file, and undo history across images. Multiple inputs and viewers,
 typed sockets and a broad node library (grading, filters, transforms, channels, keys, compositing, generators) are now
-in. A dedicated `linear=True` save option is a candidate improvement; the compositor deliberately reuses the
-renderer's display-referred writer.
+in. The save/display boundary is split: OpenEXR saves scene-linear float through `save_linear_image` (HDR preserved),
+LDR preview and saves go through the display-transform registry (initial *Standard sRGB*), and the renderer's own
+output remains display-referred and unchanged.
