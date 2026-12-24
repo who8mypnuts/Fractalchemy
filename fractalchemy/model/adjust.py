@@ -72,8 +72,8 @@ def shift_hsl(color: RGB, hue_degrees: float, saturation_pct: float, luminance_p
     Returns:
         The adjusted 8-bit RGB colour.
     """
-    h, s, l = rgb_to_hsl(color)
-    return hsl_to_rgb(h + hue_degrees / 360.0, _push(s, saturation_pct / 100.0), _push(l, luminance_pct / 100.0))
+    h, s, lightness = rgb_to_hsl(color)
+    return hsl_to_rgb(h + hue_degrees / 360.0, _push(s, saturation_pct / 100.0), _push(lightness, luminance_pct / 100.0))
 
 
 def _push(value: float, amount: float) -> float:

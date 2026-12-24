@@ -56,7 +56,7 @@ class MeshReport:
     @property
     def size(self) -> tuple[float, float, float]:
         lo, hi = self.bounds
-        return tuple(h - l for l, h in zip(lo, hi))
+        return tuple(high - low for low, high in zip(lo, hi))
 
     @property
     def printable(self) -> bool:

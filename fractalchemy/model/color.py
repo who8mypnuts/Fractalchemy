@@ -64,8 +64,8 @@ HSL = tuple[float, float, float]  # hue, saturation, lightness, each 0..1
 
 def rgb_to_hsl(rgb: RGB) -> HSL:
     """Convert 8-bit RGB to (hue, saturation, lightness) with every component in 0..1."""
-    h, l, s = colorsys.rgb_to_hls(*(c / 255.0 for c in rgb))
-    return h, s, l
+    h, lightness, s = colorsys.rgb_to_hls(*(c / 255.0 for c in rgb))
+    return h, s, lightness
 
 
 def hsl_to_rgb(hue: float, saturation: float, lightness: float) -> RGB:

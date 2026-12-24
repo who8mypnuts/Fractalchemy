@@ -113,8 +113,8 @@ class ColorPickerDialog(QDialog):
         self.hex.editingFinished.connect(self._from_hex)
 
     # --- state --------------------------------------------------------------
-    def _set_hsl(self, h: float, s: float, l: float) -> None:
-        self._h, self._s, self._l = h % 1.0, max(0.0, min(1.0, s)), max(0.0, min(1.0, l))
+    def _set_hsl(self, h: float, s: float, lightness: float) -> None:
+        self._h, self._s, self._l = h % 1.0, max(0.0, min(1.0, s)), max(0.0, min(1.0, lightness))
         self._refresh_controls()
         self.color_changed.emit(self.color())
 

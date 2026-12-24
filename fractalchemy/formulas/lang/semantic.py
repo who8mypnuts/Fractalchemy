@@ -1195,7 +1195,7 @@ class _Uniformity:
             self.stmt(s, ctx)
             if ctx and _escaping_jump(s, self, in_inline):
                 ctx = False   # lanes that returned / broke out are masked from here on
-        block.uniform_exit = ctx   # noqa: attribute used by the backend
+        block.uniform_exit = ctx   # attribute used by the backend
 
     def stmt(self, s: Stmt, ctx: bool) -> None:
         if isinstance(s, Block):
@@ -1240,7 +1240,7 @@ class _Uniformity:
         elif isinstance(s, Return):
             if s.value is not None:
                 self.expr(s.value, ctx)
-        s.uniform_ctx = ctx   # noqa: attribute used by the backend
+        s.uniform_ctx = ctx   # attribute used by the backend
 
     def init(self, init) -> bool:
         if isinstance(init, list):

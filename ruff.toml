@@ -1,0 +1,19 @@
+# Ruff configuration for Fractalchemy.
+#
+# Ruff 0.17 enables a much wider set of rules by default than earlier releases.
+# Pin an explicit rule selection so `ruff check .` is stable across upgrades and
+# matches the classic E/F error baseline used by this project.
+target-version = "py314"
+
+# The built-in scripting templates are Python source run inside Fractalchemy's
+# scripting DSL, where names such as `new_flame` and `add_transform` are injected
+# at runtime. They are not standalone Python modules, so undefined-name checks do
+# not apply.
+extend-exclude = ["fractalchemy/scripting/builtin_templates"]
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# In-progress Compositor test work keeps a set of imports staged for upcoming tests.
+"tests/test_compositor_window.py" = ["F401", "F811"]
