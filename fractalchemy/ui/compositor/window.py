@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QInputDialog, QMainWindow, 
                                QStatusBar, QToolBar, QToolButton, QWidget)
 
 from ... import config
+from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
 from ...compositor.document import CompositorDocument
 from ...compositor.evaluate import evaluate_all, recipe, to_display_rgba8
 from ...compositor.graph import CompositorGraph
@@ -56,6 +57,7 @@ class CompositorWindow(QMainWindow):
         self._last_saved: Path | None = None
         self._save_format = None
         self._save_options: SaveOptions | None = None
+        self._display_transform = DEFAULT_DISPLAY_TRANSFORM_ID
         self._add_world = QPointF()
         self._active_viewer_id: str | None = None
         self.image: LoadedImage | None = None
@@ -172,6 +174,16 @@ class CompositorWindow(QMainWindow):
                 self.restoreGeometry(geometry)
         except (TypeError, ValueError):
             pass
+
+    # --- display transform ----------------------------------------------------------------------------------------
+    @property
+    def display_transform(self) -> str:
+        """The display transform id used when saving display-referred formats."""
+        return self._display_transform
+
+    def set_display_transform(self, transform_id: str) -> None:
+        """Use `transform_id` for the display-referred saves; an unknown id falls back to sRGB."""
+        self._display_transform = transform_id if transform_id in display_transform_ids() else DEFAULT_DISPLAY_TRANSFORM_ID
 
     # --- source -----------------------------------------------------------------------------------------------
     def open_with_path(self, path: str | Path, keep_graph: bool | None = None) -> None:
@@ -498,7 +510,8 @@ class CompositorWindow(QMainWindow):
             options = SaveOptions()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            save_composite(self.composite, path, fmt, options, recipe(self.document.graph, self._source_path))
+            save_composite(self.composite, path, fmt, options, recipe(self.document.graph, self._source_path),
+                           self._display_transform)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, WINDOW_TITLE, f"Could not save the composite:\n{exc}")
             return

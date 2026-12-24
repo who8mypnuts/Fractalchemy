@@ -100,7 +100,8 @@ class FactsPanel(QWidget):
             return
         which = f" · {viewers} viewers, showing <b>{active}</b>" if viewers > 1 else ""
         self.composite_facts.setText(f"<b>{size_text}</b> · linear, straight alpha, float32{which}<br>"
-                                     "Displayed through the sRGB curve; saved as display-referred 16-bit.")
+                                      "Displayed through the sRGB display curve. Saved as scene-linear float "
+                                      "OpenEXR; display-referred 16-bit for LDR formats (PNG / TIFF / JPEG …).")
 
     def set_problems(self, problems: list[str]) -> None:
         """Graph validation remarks (hidden when there are none)."""

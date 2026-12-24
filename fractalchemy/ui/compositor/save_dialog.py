@@ -1,8 +1,13 @@
 """The compositor's Save… dialog and the thin wrapper over the shared image writer.
 
-The composite is converted to display-referred uint16 (the same shape and colour space the renderer
-hands to `render/output.py`), so every format behaves exactly as it does for a render, including
-16-bit PNG / TIFF and linear float OpenEXR.  The grading recipe is embedded as plain text.
+The composite stays linear and straight-alpha until the write:
+
+* **OpenEXR** keeps those scene-linear float values (`save_linear_image`) — HDR values and full float
+  precision survive, with the scene-linear colourspace recorded in the attributes;
+* **display-referred formats** (PNG / TIFF / JPEG …) are converted through the selected display
+  transform (`to_display_uint16`) into the uint16 shape the renderer hands to `save_image`.
+
+The grading recipe is embedded as plain text either way.
 """
 
 from __future__ import annotations
@@ -14,7 +19,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ...compositor.evaluate import to_display_uint16
-from ...render.output import (DEPTH_LABELS, FORMATS, SaveOptions, format_for_path, output_format, save_image, with_extension)
+from ...render.output import (DEPTH_LABELS, FORMATS, SaveOptions, format_for_path, output_format, save_image,
+                              save_linear_image, with_extension)
+from ...widgets.silent import blocked
 from ..render_output_panel import fill_depth_combo, fill_format_combo, sync_format_controls
 
 
@@ -24,6 +31,7 @@ class CompositorSaveDialog(QDialog):
     def __init__(self, default_path: str, parent: QWidget | None = None):
         super().__init__(parent)
         self.setWindowTitle("Save composite")
+        self._depth_explicit = False                       # the user picked a depth; stop overriding it for EXR
         self.path_edit = QLineEdit(default_path, self)
         self.browse = QPushButton("Browse…", self)
         self.format_box = QComboBox(self)
@@ -46,7 +54,7 @@ class CompositorSaveDialog(QDialog):
         self.path_edit.setPlaceholderText("Where to save the composite")
         self.browse.clicked.connect(self._browse)
         self.format_box.currentIndexChanged.connect(self._on_format_changed)
-        self.depth.currentIndexChanged.connect(self._refresh)
+        self.depth.currentIndexChanged.connect(self._on_depth_changed)
         self.quality.valueChanged.connect(self._refresh)
         for box in (self.lossless, self.transparent):
             box.toggled.connect(self._refresh)
@@ -105,9 +113,16 @@ class CompositorSaveDialog(QDialog):
             self.path_edit.setText(with_extension(self.path_edit.text().strip(), fmt))
         self._refresh()
 
+    def _on_depth_changed(self, _index: int) -> None:
+        self._depth_explicit = True                          # a deliberate pick: stop overriding it for EXR
+        self._refresh()
+
     def _refresh(self, *_args) -> None:
-        sync_format_controls(output_format(self.format_box.currentData()), self.depth, self.quality, self.lossless,
-                             self.transparent, self.embed)
+        fmt = output_format(self.format_box.currentData())
+        sync_format_controls(fmt, self.depth, self.quality, self.lossless, self.transparent, self.embed)
+        if fmt.float_channels and not self._depth_explicit:
+            with blocked(self.depth):
+                self.depth.setCurrentIndex(self.depth.findData(32))   # a new EXR save defaults to full float
 
     # --- results ----------------------------------------------------------------------------------------------
     def path(self) -> Path:
@@ -124,12 +139,20 @@ class CompositorSaveDialog(QDialog):
                            quality=self.quality.value(), lossless=self.lossless.isChecked())
 
 
-def save_composite(composite, path: str | Path, fmt, options: SaveOptions, recipe_text: str) -> Path:
-    """Write a linear straight-alpha composite through the shared writer; returns the file path."""
+def save_composite(composite, path: str | Path, fmt, options: SaveOptions, recipe_text: str,
+                   display_transform: str = "srgb") -> Path:
+    """Write a linear straight-alpha composite through the shared writer; returns the file path.
+
+    OpenEXR keeps the composite scene-linear (no uint16 quantisation, HDR values preserved); the
+    display-referred formats are converted through `display_transform` first, exactly as before.
+    """
     path = Path(path)
     options = replace(options, parameters=recipe_text, parameters_key="compositor",
                       attributes={**options.attributes, "fractalchemy:recipe": recipe_text})
-    save_image(to_display_uint16(composite), path, fmt, options)
+    if fmt.key == "exr":
+        save_linear_image(composite, path, fmt, options)
+    else:
+        save_image(to_display_uint16(composite, display_transform), path, fmt, options)
     return path
 
 

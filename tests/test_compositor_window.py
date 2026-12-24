@@ -1,5 +1,6 @@
 """The Compositor's Qt side: the painted graph, the window, saving, persistence and the render-window buttons."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -10,24 +11,30 @@ from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLineEdit, QWidget
 
+from fractalchemy.compositor.colour import to_display_uint16
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.io import load_presets
 from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS
 from fractalchemy.fragments.animation import AnimationSettings
 from fractalchemy.fragments.gl.final import FragFinalResult
 from fractalchemy.fragments.gl.final_job import FragOutcome
-from fractalchemy.render.exr import write_exr
+from fractalchemy.render.exr import read_exr_attributes, write_exr
 from fractalchemy.render.final_engine import FinalResult
 from fractalchemy.render.final_service import FinalOutcome
-from fractalchemy.render.output import SaveOptions, format_for_path, read_embedded_parameters
+from fractalchemy.render.final_settings import FinalRenderSettings
+from fractalchemy.render.output import (SaveOptions, format_for_path, output_format, read_embedded_parameters,
+                                        save_image)
+from fractalchemy.solid.hdri import read_exr_planes
 from fractalchemy.ui.animation_document import AnimationDocument
 from fractalchemy.ui.animation_render_window import AnimationRenderWindow
 from fractalchemy.ui.compositor import CompositorWindow
 from fractalchemy.ui.compositor import canvas as canvas_module
 from fractalchemy.ui.compositor import nodes as cells
+from fractalchemy.ui.compositor import save_dialog as save_dialog_module
 from fractalchemy.ui.compositor import window as window_module
 from fractalchemy.ui.fractal_document import FractalDocument
 from fractalchemy.ui.fragments.render_window import FragRenderWindow
+from fractalchemy.ui.render_output_panel import OutputPanel
 from fractalchemy.ui.render_window import RenderWindow
 from fractalchemy.ui.three_d.document import Scene3DDocument
 from fractalchemy.ui.three_d.render_window import SolidOutcome, SolidRenderWindow
@@ -35,12 +42,21 @@ from fractalchemy.scene3d.model import Scene3D
 from fractalchemy.themes import catalog
 from fractalchemy.widgets.theming import theme_color, theme_manager
 from tests.conftest import mouse_drag, mouse_move, mouse_press, mouse_release, spin
+from tests.test_compositor_colour import old_to_display_uint16
+from tests.test_final_render import _read_png16 as read_png16
 from tests.test_render import sierpinski
 
 
 def _png(path: Path, value: int = 128, size: tuple[int, int] = (80, 64)) -> Path:
     width, height = size
     Image.fromarray(np.full((height, width, 4), value, np.uint8), "RGBA").save(path)
+    return path
+
+
+def _png8(path: Path, rgba: tuple[int, int, int, int], size: tuple[int, int] = (16, 16)) -> Path:
+    """A PNG filled with one exact RGBA byte value (unlike `_png`, the channels may differ)."""
+    width, height = size
+    Image.fromarray(np.tile(np.array(rgba, dtype=np.uint8), (height, width, 1)), "RGBA").save(path)
     return path
 
 
@@ -555,8 +571,9 @@ def test_a_graph_is_restored_after_the_window_closes(qapp, tmp_path):
 class _StubSaveDialog:
     """The save dialog's answers, without showing a window."""
 
-    def __init__(self, path):
+    def __init__(self, path, options: SaveOptions | None = None):
         self._path = Path(path)
+        self._options = options
 
     def exec(self):
         return QDialog.DialogCode.Accepted
@@ -568,7 +585,7 @@ class _StubSaveDialog:
         return format_for_path(self._path)
 
     def options(self):
-        return SaveOptions(depth=16)
+        return self._options if self._options is not None else SaveOptions(depth=16)
 
 
 def test_saving_writes_png_and_exr_with_the_recipe(compositor, monkeypatch, tmp_path):
@@ -590,6 +607,17 @@ def test_saving_writes_png_and_exr_with_the_recipe(compositor, monkeypatch, tmp_
         assert embedded is not None and "Exposure" in embedded and "gain=1.5" in embedded
     assert window.statusBar().currentMessage().startswith("Saved")
 
+    # the EXR keeps the scene-linear composite (no uint16 round trip, no display-referred claim)
+    from fractalchemy.render.exr import read_exr_attributes, srgb_to_linear
+    from fractalchemy.solid.hdri import read_exr_planes
+    attrs = read_exr_attributes(tmp_path / "composite.exr")
+    assert attrs["fractalchemy:colorspace"] == "linear Rec.709 / sRGB primaries; scene-linear float values"
+    assert attrs["fractalchemy:recipe"] == read_embedded_parameters(tmp_path / "composite.exr", "compositor")
+    planes = read_exr_planes(tmp_path / "composite.exr")
+    assert "A" not in planes                                   # not transparent: no alpha channel
+    expected = float(srgb_to_linear(np.float32(128 / 255.0))) * 1.5
+    np.testing.assert_allclose(planes["R"], expected, rtol=1e-3, atol=1e-6)
+
 
 def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
@@ -600,7 +628,8 @@ def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monk
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda default, _parent=None: defaults.append(default) or _StubSaveDialog(target))
     monkeypatch.setattr(window_module, "save_composite",
-                        lambda _composite, path, _fmt, _options, _text: written.append(Path(path)) or Path(path))
+                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb":
+                        written.append(Path(path)) or Path(path))
     window.save()
     window.save()
     assert len(defaults) == 1 and written == [target, target]          # the second Save never asks again
@@ -617,7 +646,8 @@ def test_save_as_writes_versions_and_save_keeps_the_last_one(compositor, monkeyp
                         lambda default, _parent=None: defaults.append(default)
                         or _StubSaveDialog(second if len(defaults) == 2 else first))
     monkeypatch.setattr(window_module, "save_composite",
-                        lambda _composite, path, _fmt, _options, _text: written.append(Path(path)) or Path(path))
+                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb":
+                        written.append(Path(path)) or Path(path))
     window.save_as()
     window.save_as()
     assert [Path(value) for value in defaults] == [tmp_path / "source-composited.png", first]
@@ -634,7 +664,7 @@ def test_a_new_source_asks_for_a_destination_again(compositor, monkeypatch, tmp_
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda default, _parent=None: built.append(default) or _StubSaveDialog(next(targets)))
     monkeypatch.setattr(window_module, "save_composite",
-                        lambda _composite, path, _fmt, _options, _text: Path(path))
+                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb": Path(path))
     window.save()
     window.open_with_path(_png(tmp_path / "second.png"))
     _evaluate_now(window)
@@ -649,11 +679,233 @@ def test_the_save_dialog_builds_and_exposes_its_choices(compositor, tmp_path):
     try:
         assert dialog.path() == tmp_path / "out.exr"
         assert dialog.format_box.currentData() == "exr"
+        assert dialog.depth.currentData() == 32                 # a new EXR save defaults to full float
         dialog.quality.setValue(80)
         options = dialog.options()
         assert options.quality == 80 and options.depth == int(dialog.depth.currentData())
     finally:
         dialog.deleteLater()
+
+
+# --- the save writer: scene-linear EXR, display-referred LDR ------------------------------------------------------
+def test_save_composite_exr_writes_scene_linear_hdr_with_recipe(tmp_path):
+    image = np.full((2, 2, 4), (2.5, 0.25, 0.1, 0.5), dtype=np.float32)
+    recipe_text = "Fractalchemy compositor recipe\n- Exposure: gain=1.5\n"
+    fmt = format_for_path("x.exr")
+    options = SaveOptions(depth=32, transparent=True)
+    for name, transform in (("default.exr", None), ("explicit.exr", "srgb")):
+        path = tmp_path / name
+        if transform is None:
+            save_dialog_module.save_composite(image, path, fmt, options, recipe_text)   # 5 positional args still work
+        else:
+            save_dialog_module.save_composite(image, path, fmt, options, recipe_text, transform)
+        planes = read_exr_planes(path)
+        np.testing.assert_allclose(planes["R"], 1.25, rtol=1e-6, atol=1e-6)             # 2.5 premultiplied by 0.5
+        np.testing.assert_allclose(planes["G"], 0.125, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(planes["B"], 0.05, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(planes["A"], 0.5, rtol=1e-6, atol=1e-6)              # values > 1 survive
+        attrs = read_exr_attributes(path)
+        assert attrs["fractalchemy:colorspace"] == "linear Rec.709 / sRGB primaries; scene-linear float values"
+        assert attrs["fractalchemy:recipe"] == recipe_text
+        assert read_embedded_parameters(path, "compositor") == recipe_text
+        loaded = load_image(path)
+        assert loaded.linear and loaded.alpha == "associated"
+        np.testing.assert_allclose(loaded.pixels[0, 0], [2.5, 0.25, 0.1, 0.5], rtol=1e-6, atol=1e-6)
+
+
+def test_save_composite_ldr_uses_display_transform_and_matches_old_srgb_path(tmp_path, test_transform):
+    from fractalchemy.compositor.colour import srgb_to_linear
+
+    image = np.full((2, 2, 4), (0.5, 0.5, 0.5, 1.0), dtype=np.float32)
+    recipe_text = "a recipe"
+    png_fmt = output_format("png")
+    options = SaveOptions(depth=16, transparent=True)
+    path = tmp_path / "out.png"
+    save_dialog_module.save_composite(image, path, png_fmt, options, recipe_text, "srgb")
+    raw = read_png16(path)
+    np.testing.assert_allclose(raw[..., :3], 48192, atol=1)                             # sRGB of linear 0.5
+    assert np.all(raw[..., 3] == 65535)
+    assert read_embedded_parameters(path, "compositor") == recipe_text
+
+    legacy = tmp_path / "legacy.png"                                                    # the old display-referred path …
+    save_image(old_to_display_uint16(image), legacy, png_fmt,
+               replace(options, parameters=recipe_text, parameters_key="compositor",
+                       attributes={"fractalchemy:recipe": recipe_text}))
+    np.testing.assert_array_equal(read_png16(legacy), raw)                             # … bit-for-bit under sRGB
+
+    inverted = tmp_path / "inverted.png"
+    save_dialog_module.save_composite(image, inverted, png_fmt, options, recipe_text, test_transform)
+    inv = read_png16(inverted)
+    np.testing.assert_allclose(inv[..., :3], 32768, atol=1)                            # invert(0.5) = 0.5
+    assert np.all(inv[..., 3] == 65535)
+
+    dark = np.full((2, 2, 4), (0.25, 0.25, 0.25, 1.0), dtype=np.float32)
+    tiff = tmp_path / "inverted.tif"
+    save_dialog_module.save_composite(dark, tiff, output_format("tiff"), options, recipe_text, test_transform)
+    assert read_embedded_parameters(tiff, "compositor") == recipe_text
+    reloaded = load_image(tiff)                                                         # display-inverted through the file
+    np.testing.assert_allclose(reloaded.pixels[0, 0, :3], float(srgb_to_linear(np.float32(0.75))), atol=2e-3)
+
+    unknown = tmp_path / "unknown.png"
+    save_dialog_module.save_composite(image, unknown, png_fmt, options, recipe_text, "missing")
+    np.testing.assert_array_equal(read_png16(unknown), raw)                            # unknown id falls back to sRGB
+
+
+def test_save_composite_ldr_jpeg_rgb_is_display_referred(tmp_path):
+    image = np.full((2, 2, 4), (0.5, 0.5, 0.5, 1.0), dtype=np.float32)
+    recipe_text = "jpeg recipe"
+    path = tmp_path / "out.jpg"
+    save_dialog_module.save_composite(image, path, output_format("jpeg"), SaveOptions(quality=95), recipe_text)
+    with Image.open(path) as im:
+        arr = np.asarray(im.convert("RGB"))
+    np.testing.assert_allclose(arr[..., 0], 188, atol=2)                               # sRGB display of 0.5, not 128
+    assert read_embedded_parameters(path, "compositor") == recipe_text
+
+
+def test_compositor_save_dialog_defaults_exr_to_32_and_preserves_explicit_16(compositor, tmp_path):
+    window, _settings = compositor
+    dialog = window_module.CompositorSaveDialog(str(tmp_path / "out.exr"), window)
+    try:
+        assert dialog.format_box.currentData() == "exr"
+        assert dialog.depth.currentData() == 32
+        assert dialog.options().depth == 32
+        dialog.depth.setCurrentIndex(dialog.depth.findData(16))
+        assert dialog.options().depth == 16
+        dialog.format_box.setCurrentIndex(dialog.format_box.findData("png"))
+        dialog.format_box.setCurrentIndex(dialog.format_box.findData("exr"))
+        assert dialog.depth.currentData() == 16 and dialog.options().depth == 16       # the explicit choice survives
+    finally:
+        dialog.deleteLater()
+    fresh = window_module.CompositorSaveDialog(str(tmp_path / "again.exr"), window)
+    try:
+        assert fresh.options().depth == 32                                              # a new dialog defaults to 32
+    finally:
+        fresh.deleteLater()
+
+
+def test_renderer_output_panel_exr_default_stays_16(qapp, tmp_path):
+    panel = OutputPanel()
+    try:
+        panel.set_path(str(tmp_path / "out.exr"))
+        assert panel.depth.currentData() == 16                                          # the renderer dialog is unchanged
+        panel.depth.setCurrentIndex(panel.depth.findData(32))
+        assert panel.read(FinalRenderSettings()).depth == 32
+        panel.format_box.setCurrentIndex(panel.format_box.findData("png"))
+        panel.format_box.setCurrentIndex(panel.format_box.findData("exr"))
+        assert panel.depth.currentData() == 16                                          # its existing clamping is unchanged
+    finally:
+        panel.deleteLater()
+
+
+def test_window_saves_hdr_exr_with_recipe_and_selected_depth(compositor, monkeypatch, tmp_path):
+    window, _settings = compositor
+    window.open_with_path(_png8(tmp_path / "source.png", (255, 255, 255, 128)))
+    graph = window.document.graph
+    node = window.document.add_node("exposure", 200, 320, {"gain": 2.0})
+    window.document.connect(graph.input_node().id, node.id)
+    window.document.connect(node.id, graph.viewer_node().id)
+    _evaluate_now(window)
+
+    target = tmp_path / "hdr.exr"
+    monkeypatch.setattr(window_module, "CompositorSaveDialog",
+                        lambda _default, _parent=None: _StubSaveDialog(target, SaveOptions(depth=32, transparent=True)))
+    window.save_as()
+    assert target.exists()
+    planes = read_exr_planes(target)
+    alpha = 128 / 255
+    np.testing.assert_allclose(planes["R"], 2.0 * alpha, rtol=1e-3, atol=1e-6)          # > 1 survives the write
+    np.testing.assert_allclose(planes["A"], alpha, rtol=1e-3, atol=1e-6)
+    embedded = read_embedded_parameters(target, "compositor")
+    assert "Exposure" in embedded and "gain=2" in embedded
+    attrs = read_exr_attributes(target)
+    assert attrs["fractalchemy:colorspace"] == "linear Rec.709 / sRGB primaries; scene-linear float values"
+    assert window.statusBar().currentMessage().startswith("Saved")
+
+    half = tmp_path / "half.exr"
+    monkeypatch.setattr(window_module, "CompositorSaveDialog",
+                        lambda _default, _parent=None: _StubSaveDialog(half, SaveOptions(depth=16, transparent=True)))
+    window.save_as()
+    assert half.exists() and read_embedded_parameters(half, "compositor") is not None
+    pytest.importorskip("OpenEXR")
+    import OpenEXR
+    channels = OpenEXR.File(str(half), separate_channels=True).channels()
+    assert channels["R"].pixels.dtype == np.float16                                     # the explicit 16 → half floats
+
+
+def test_window_saves_ldr_png_display_referred_with_recipe(compositor, monkeypatch, tmp_path):
+    window, _settings = compositor
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
+    _evaluate_now(window)
+    target = tmp_path / "out.png"
+    monkeypatch.setattr(window_module, "CompositorSaveDialog",
+                        lambda _default, _parent=None: _StubSaveDialog(target, SaveOptions(depth=16, transparent=True)))
+    window.save_as()
+    raw = read_png16(target)
+    np.testing.assert_allclose(raw[..., :3], 32896, atol=1)                            # sRGB round-trip of the source
+    assert np.all(raw[..., 3] == 65535)
+    embedded = read_embedded_parameters(target, "compositor")
+    assert embedded is not None and "Fractalchemy compositor recipe" in embedded
+
+
+def test_window_write_forwards_sixth_display_transform_argument(compositor, test_transform, monkeypatch, tmp_path):
+    window, _settings = compositor
+    window.open_with_path(_png8(tmp_path / "source.png", (64, 64, 64, 255)))
+    _evaluate_now(window)
+    window.set_display_transform(test_transform)
+    assert window.display_transform == test_transform
+
+    calls = []
+
+    def _capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return args[1]
+
+    monkeypatch.setattr(window_module, "save_composite", _capture)
+    window._write(tmp_path / "captured.png", format_for_path("captured.png"), SaveOptions(depth=16))
+    args, _kwargs = calls[-1]
+    assert len(args) == 6
+    raw, path, _fmt, _options, _recipe_text, transform = args
+    assert Path(path) == tmp_path / "captured.png"
+    assert raw is window.composite and raw.dtype == np.float32                         # the raw linear composite
+    np.testing.assert_allclose(raw[..., 0], window.image.pixels[0, 0, 0], atol=1e-7)
+    assert transform == test_transform
+
+    target = tmp_path / "inverted.png"
+    monkeypatch.setattr(window_module, "save_composite", save_dialog_module.save_composite)
+    window._write(target, format_for_path("inverted.png"), SaveOptions(depth=16))
+    expected = to_display_uint16(window.composite, test_transform)
+    np.testing.assert_array_equal(read_png16(target)[..., :3], expected[..., :3])      # RGB; the PNG is opaque
+
+
+def test_window_save_errors_surface_warning_without_marking_saved(compositor, monkeypatch, tmp_path):
+    window, _settings = compositor
+    window.open_with_path(_png(tmp_path / "source.png"))
+    _evaluate_now(window)
+    target = tmp_path / "out.png"
+    monkeypatch.setattr(window_module, "CompositorSaveDialog",
+                        lambda _default, _parent=None: _StubSaveDialog(target))
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    for exc in (OSError("disk full"), ValueError("cannot encode")):
+        def _boom(*_args, **_kwargs):
+            raise exc
+        monkeypatch.setattr(window_module, "save_composite", _boom)
+        window.save_as()
+    assert len(warnings) == 2
+    assert all("Could not save the composite" in call[2] for call in warnings)
+    assert any("disk full" in call[2] for call in warnings) and any("cannot encode" in call[2] for call in warnings)
+    assert not window.statusBar().currentMessage().startswith("Saved")
+    assert window._last_saved is None
+
+
+def test_facts_panel_save_wording_is_honest(compositor, tmp_path):
+    window, _settings = compositor
+    window.open_with_path(_png(tmp_path / "source.png"))
+    _evaluate_now(window)
+    html = window.panel.composite_facts.text()
+    assert "saved as display-referred 16-bit" not in html
+    assert "scene-linear" in html and ("EXR" in html or "OpenEXR" in html)
+    assert "display" in html and "sRGB" in html
 
 
 # --- presets ---------------------------------------------------------------------------------------------------
