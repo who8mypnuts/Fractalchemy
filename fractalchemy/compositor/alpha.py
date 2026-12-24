@@ -1,0 +1,78 @@
+"""Shared premultiplied-alpha helpers for the compositor's image processors.
+
+Every value in the pipeline is a linear, **straight**-alpha `(H, W, 4)` float32 image.  Filters that mix
+neighbouring pixels — blur, resize, convolution — are only correct in premultiplied space, so the shared
+contract is *premultiply → filter → unpremultiply*, with alpha itself never modified and never clamped.
+
+An alpha that is not a finite number above `ALPHA_EPSILON` is **unsafe**: the pixel is invisible or its
+colour is undefined, so its straight RGB carries no meaningful value and `unpremultiply` zeroes it instead
+of dividing (negative, NaN and infinite alpha are all unsafe).  Clamping alpha to the display range is the
+job of the display / save edges, not of these helpers.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import numpy as np
+
+#: Alphas at or below this are treated as unsafe: the straight RGB is zeroed rather than divided.
+ALPHA_EPSILON = 1e-8
+
+__all__ = ["ALPHA_EPSILON", "premultiply", "unpremultiply", "safe_alpha", "run_premultiplied"]
+
+
+def safe_alpha(alpha: np.ndarray) -> np.ndarray:
+    """A boolean mask of the alphas that may be divided by: finite and strictly greater than `ALPHA_EPSILON`."""
+    values = np.asarray(alpha, dtype=np.float32)
+    return np.isfinite(values) & (values > ALPHA_EPSILON)
+
+
+def premultiply(image: np.ndarray) -> np.ndarray:
+    """A straight-alpha image as float32 with RGB × alpha and the alpha channel copied through untouched.
+
+    Nothing is clamped: an alpha outside 0..1 simply scales the RGB accordingly (and a NaN or negative
+    alpha yields the corresponding NaN / negative RGB), which is the point of the helper being separate
+    from `unpremultiply` — the filter runs on the premultiplied result.
+    """
+    pixels = np.asarray(image, dtype=np.float32)
+    out = np.empty_like(pixels)
+    out[..., :3] = pixels[..., :3] * pixels[..., 3:4]
+    out[..., 3] = pixels[..., 3]
+    return out
+
+
+def unpremultiply(image: np.ndarray) -> np.ndarray:
+    """A premultiplied float32 RGBA array back to straight alpha, dividing RGB only where alpha is safe.
+
+    Where `safe_alpha` is False the RGB is set to exactly 0 (the pixel contributes no visible colour) and
+    the alpha is copied through bit-identically — negative, NaN and infinite alphas are never clamped, and
+    no division warning is raised.
+    """
+    pixels = np.asarray(image, dtype=np.float32)
+    alpha = pixels[..., 3]
+    valid = safe_alpha(alpha)
+    divisor = np.where(valid, alpha, np.float32(1.0))[..., None]
+    out = np.empty_like(pixels)
+    out[..., :3] = np.where(valid[..., None], pixels[..., :3] / divisor, np.float32(0.0))
+    out[..., 3] = alpha
+    return out
+
+
+def run_premultiplied(image: np.ndarray, operation: Callable[[np.ndarray], np.ndarray],
+                      *, include_alpha: bool = True) -> np.ndarray:
+    """Run `operation` on an `(H, W, 4)` premultiplied array and return a straight-alpha float32 result.
+
+    The callback receives the premultiplied RGBA (it may change the height / width — the unpremultiply
+    step follows its actual output shape) and may modify it in place.  With `include_alpha=False` the
+    array is passed through unpremultiplied: alpha is excluded from the filtering, the returned alpha is
+    the input alpha bit for bit, and the RGB is treated as unassociated with it.
+    """
+    pixels = np.asarray(image, dtype=np.float32)
+    if not include_alpha:
+        result = np.asarray(operation(pixels.copy()), dtype=np.float32)
+        if result.ndim == 3 and result.shape == pixels.shape:
+            result = result.copy()
+            result[..., 3] = pixels[..., 3]                       # the alpha always passes through untouched
+        return result
+    return unpremultiply(np.asarray(operation(premultiply(pixels)), dtype=np.float32))
