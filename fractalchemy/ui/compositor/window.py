@@ -22,7 +22,8 @@ from ...compositor.document import CompositorDocument
 from ...compositor.evaluate import evaluate_all, recipe, to_display_rgba8
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
-from ...compositor.io import delete_preset, load_graph, load_presets, save_graph, save_preset
+from ...compositor.io import (delete_preset, load_display_transform, load_graph, load_presets, save_display_transform,
+                              save_graph, save_preset)
 from ...render.output import FORMATS, SaveOptions, format_for_path
 from ...widgets.icons import render_icon
 from ...widgets.images import rgba_to_qimage
@@ -174,16 +175,29 @@ class CompositorWindow(QMainWindow):
                 self.restoreGeometry(geometry)
         except (TypeError, ValueError):
             pass
+        self._display_transform = load_display_transform(self._settings)
 
     # --- display transform ----------------------------------------------------------------------------------------
     @property
     def display_transform(self) -> str:
-        """The display transform id used when saving display-referred formats."""
+        """The display transform id used for the canvas preview and for saving display-referred formats."""
         return self._display_transform
 
     def set_display_transform(self, transform_id: str) -> None:
-        """Use `transform_id` for the display-referred saves; an unknown id falls back to sRGB."""
+        """Use `transform_id` for the preview and display-referred saves; an unknown id falls back to sRGB.
+
+        The raw composites are unchanged, so the viewers are re-converted for the new curve without
+        re-evaluating the graph.
+        """
         self._display_transform = transform_id if transform_id in display_transform_ids() else DEFAULT_DISPLAY_TRANSFORM_ID
+        self._repaint_previews()
+
+    def _repaint_previews(self) -> None:
+        """Re-convert every cached composite through the current display transform and repaint the viewers."""
+        for viewer in self.document.graph.viewer_nodes():
+            image = self._composites.get(viewer.id)
+            self.canvas.set_viewer_image(None if image is None else rgba_to_qimage(to_display_rgba8(image, self._display_transform)),
+                                         viewer.id)
 
     # --- source -----------------------------------------------------------------------------------------------
     def open_with_path(self, path: str | Path, keep_graph: bool | None = None) -> None:
@@ -286,7 +300,7 @@ class CompositorWindow(QMainWindow):
         self.canvas.prune_viewer_images({viewer.id for viewer in viewers})
         for viewer in viewers:
             image = images.get(viewer.id)
-            self.canvas.set_viewer_image(None if image is None else rgba_to_qimage(to_display_rgba8(image)),
+            self.canvas.set_viewer_image(None if image is None else rgba_to_qimage(to_display_rgba8(image, self._display_transform)),
                                          viewer.id)
         self._composites = images
         active = self.active_viewer()
@@ -522,8 +536,9 @@ class CompositorWindow(QMainWindow):
 
     # --- window -----------------------------------------------------------------------------------------------
     def save_state(self) -> None:
-        """Remember the geometry and the current graph."""
+        """Remember the geometry, the display transform and the current graph."""
         self._settings.setValue(GEOMETRY_KEY, self.saveGeometry())
+        save_display_transform(self._settings, self._display_transform)
         if self.document.source_path:
             self._persist()
 

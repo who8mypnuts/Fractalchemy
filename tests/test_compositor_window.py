@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 from PIL import Image
 from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLineEdit, QWidget
 
-from fractalchemy.compositor.colour import to_display_uint16
+from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.images import load_image
-from fractalchemy.compositor.io import load_presets
+from fractalchemy.compositor.io import DISPLAY_TRANSFORM_KEY, load_display_transform, load_presets, save_display_transform
 from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS
 from fractalchemy.fragments.animation import AnimationSettings
 from fractalchemy.fragments.gl.final import FragFinalResult
@@ -58,6 +58,12 @@ def _png8(path: Path, rgba: tuple[int, int, int, int], size: tuple[int, int] = (
     width, height = size
     Image.fromarray(np.tile(np.array(rgba, dtype=np.uint8), (height, width, 1)), "RGBA").save(path)
     return path
+
+
+def _qimage_rgba(image: QImage) -> np.ndarray:
+    """A QImage's pixels as an `(H, W, 4)` uint8 array, for byte-for-byte preview comparisons."""
+    converted = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    return np.frombuffer(converted.constBits(), dtype=np.uint8).copy().reshape(converted.height(), converted.width(), 4)
 
 
 @pytest.fixture
@@ -906,6 +912,126 @@ def test_facts_panel_save_wording_is_honest(compositor, tmp_path):
     assert "saved as display-referred 16-bit" not in html
     assert "scene-linear" in html and ("EXR" in html or "OpenEXR" in html)
     assert "display" in html and "sRGB" in html
+
+
+# --- the persisted display-transform setting --------------------------------------------------------------------------
+def test_window_defaults_to_srgb_with_empty_settings(compositor):
+    window, _settings = compositor
+    assert window.display_transform == "srgb"
+    assert window.panel is not None and window.canvas is not None
+
+
+def test_window_loads_persisted_display_transform_and_reapplies_preview_without_reevaluation(qapp, tmp_path,
+                                                                                              test_transform, monkeypatch):
+    settings = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    save_display_transform(settings, test_transform)
+    window = CompositorWindow(settings=settings)
+    window.show()
+    qapp.processEvents()
+    try:
+        assert window.display_transform == test_transform
+        source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
+        window.open_with_path(source)
+        _evaluate_now(window)
+        raw = window.composite
+        active = window.active_viewer()
+        np.testing.assert_array_equal(_qimage_rgba(window.canvas.viewer_image(active.id)),
+                                      to_display_rgba8(raw, test_transform))
+
+        evaluations = []
+
+        def _no_evaluation(*_args, **_kwargs):
+            evaluations.append(True)
+            raise AssertionError("the graph must not re-evaluate")
+
+        monkeypatch.setattr(window_module, "evaluate_all", _no_evaluation)
+        window.set_display_transform("srgb")
+        qapp.processEvents()
+        assert not evaluations                                                  # previews were re-converted only
+        np.testing.assert_array_equal(_qimage_rgba(window.canvas.viewer_image(active.id)),
+                                      to_display_rgba8(raw, "srgb"))
+        np.testing.assert_array_equal(window.composite, raw)                   # still the raw linear composite
+
+        saved = []
+        monkeypatch.setattr(window_module, "save_composite",
+                            lambda *args, **_kwargs: saved.append(args) or tmp_path / "captured.png")
+        window._write(tmp_path / "out.png", format_for_path("out.png"), SaveOptions(depth=16))
+        assert saved[-1][5] == "srgb"
+        np.testing.assert_array_equal(saved[-1][0], raw)
+
+        window.save_state()
+        settings.sync()
+        fresh = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+        assert load_display_transform(fresh) == "srgb"
+        monkeypatch.undo()                                                   # the reopened window below evaluates for real
+    finally:
+        window.close()
+
+    reopened = CompositorWindow(settings=settings)
+    try:
+        assert reopened.display_transform == "srgb"
+        reopened.open_with_path(source)
+        _evaluate_now(reopened)
+        raw2 = reopened.composite
+        np.testing.assert_array_equal(_qimage_rgba(reopened.canvas.viewer_image(reopened.active_viewer().id)),
+                                      to_display_rgba8(raw2, "srgb"))
+    finally:
+        reopened.close()
+
+
+def test_window_can_set_display_transform_and_persists_on_save_state(compositor, test_transform, tmp_path):
+    window, settings = compositor
+    window.set_display_transform(test_transform)
+    assert window.display_transform == test_transform
+    window.save_state()
+    settings.sync()
+    fresh = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    assert load_display_transform(fresh) == test_transform
+
+    window.set_display_transform("bogus")
+    assert window.display_transform == "srgb"                                  # unknown ids fall back …
+    window.save_state()
+    settings.sync()
+    again = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    assert load_display_transform(again) == "srgb"                             # … and the fallback persists
+
+
+def test_window_malformed_persisted_transform_falls_back_silently(qapp, tmp_path):
+    settings = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    settings.setValue(DISPLAY_TRANSFORM_KEY, "corrupt-id")
+    settings.sync()
+    window = CompositorWindow(settings=settings)
+    window.show()
+    try:
+        assert window.display_transform == "srgb"
+        window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
+        _evaluate_now(window)
+        target = tmp_path / "out.png"
+        save_dialog_module.save_composite(window.composite, target, format_for_path("out.png"),
+                                          SaveOptions(depth=16), "recipe")
+        np.testing.assert_allclose(read_png16(target)[..., :3], 32896, atol=1)  # plain sRGB output
+    finally:
+        window.close()
+
+
+def test_display_setting_does_not_disturb_graph_geometry_persistence(qapp, tmp_path, test_transform):
+    settings = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
+    first = CompositorWindow(settings=settings)
+    first.open_with_path(source)
+    node = first.canvas.add_node("exposure")
+    first.set_display_transform(test_transform)
+    first.save_state()
+    settings.sync()
+    first.close()
+
+    second = CompositorWindow(settings=settings)
+    try:
+        second.open_with_path(source)
+        assert node.id in second.document.graph.nodes                          # the graph survived …
+        assert second.display_transform == test_transform                      # … and the transform came back
+    finally:
+        second.close()
 
 
 # --- presets ---------------------------------------------------------------------------------------------------
