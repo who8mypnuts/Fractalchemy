@@ -207,7 +207,7 @@ graph is not a file, not a sidecar, and does not count as "saving" in the File s
 fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 ├── __init__.py                  exports
 ├── images.py                    LoadedImage, load_image — always from the hard drive
-├── alpha.py                     premultiply / unpremultiply / safe_alpha / run_premultiplied (ALPHA_EPSILON)
+├── alpha.py                     premultiply / unpremultiply / safe_alpha / run_premultiplied / run_gaussian
 ├── colour.py                    sRGB transfer, colour-parameter decoding, display-transform registry + display edges
 ├── nodes.py                     NODE_KINDS, SocketSpec / SocketType, ParamSpec, the numpy processors
 ├── graph.py                     GraphNode, typed Link, CompositorGraph, socket compatibility

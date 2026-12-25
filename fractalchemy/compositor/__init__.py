@@ -7,7 +7,7 @@ Nodes additionally exchange typed values (masks, scalar fields, depth, vectors, 
 `nodes.to_image` / `to_mask` / `to_scalar` widen at the edge of an image processor.
 """
 
-from .alpha import ALPHA_EPSILON, premultiply, run_premultiplied, safe_alpha, unpremultiply
+from .alpha import ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied, safe_alpha, unpremultiply
 from .colour import (apply_display_transform, decode_colour_param, display_transform_ids,
                      display_transform_label, linear_to_srgb, srgb_to_linear, to_display_rgba8,
                      to_display_uint16)
@@ -32,6 +32,7 @@ __all__ = [
     "unpremultiply",
     "safe_alpha",
     "run_premultiplied",
+    "run_gaussian",
     "ADDABLE_KINDS",
     "BLEND_MODES",
     "EvalContext",

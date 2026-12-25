@@ -15,11 +15,12 @@ from __future__ import annotations
 from typing import Callable
 
 import numpy as np
+from scipy import ndimage
 
 #: Alphas at or below this are treated as unsafe: the straight RGB is zeroed rather than divided.
 ALPHA_EPSILON = 1e-8
 
-__all__ = ["ALPHA_EPSILON", "premultiply", "unpremultiply", "safe_alpha", "run_premultiplied"]
+__all__ = ["ALPHA_EPSILON", "premultiply", "unpremultiply", "safe_alpha", "run_premultiplied", "run_gaussian"]
 
 
 def safe_alpha(alpha: np.ndarray) -> np.ndarray:
@@ -76,3 +77,18 @@ def run_premultiplied(image: np.ndarray, operation: Callable[[np.ndarray], np.nd
             result[..., 3] = pixels[..., 3]                       # the alpha always passes through untouched
         return result
     return unpremultiply(np.asarray(operation(premultiply(pixels)), dtype=np.float32))
+
+
+def run_gaussian(image: np.ndarray, sigma: float, *, include_alpha: bool = True) -> np.ndarray:
+    """Gaussian-blur a straight-alpha `(H, W, 4)` image through `run_premultiplied` (sigma in pixels).
+
+    The kernel runs on the premultiplied array over the two image axes only, so alpha is smoothed with the
+    same weights as the RGB and the result is unpremultiplied safely — the alpha-correct Gaussian every
+    compositor filter shares.  Single-plane mattes use `nodes._blur_plane` instead and never reach here.
+    """
+    def _blur(premultiplied: np.ndarray) -> np.ndarray:
+        spatial = (float(sigma), float(sigma))
+        return ndimage.gaussian_filter(premultiplied, sigma=spatial + (0.0,) * (premultiplied.ndim - 2),
+                                       mode="nearest")
+
+    return run_premultiplied(image, _blur, include_alpha=include_alpha)

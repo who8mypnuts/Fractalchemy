@@ -27,6 +27,7 @@ from typing import Any, Callable
 import numpy as np
 from scipy import ndimage
 
+from .alpha import premultiply, run_gaussian, safe_alpha
 from .colour import linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
@@ -924,26 +925,37 @@ def _hsv_to_rgb(hsv: np.ndarray) -> np.ndarray:
 
 
 def _blur_plane(plane: np.ndarray, sigma: float) -> np.ndarray:
-    """Gaussian blur a single plane (returns it unchanged when sigma ≤ 0)."""
+    """Gaussian blur a single plane (returns it unchanged when sigma ≤ 0).
+
+    Mattes are single-plane values, so they never pass through the premultiplied-alpha image helpers.
+    """
     if sigma <= 0.0:
         return plane
     return ndimage.gaussian_filter(plane, sigma=sigma, mode="nearest").astype(np.float32)
 
 
 def _blur_image(image: np.ndarray, sigma: float) -> np.ndarray:
-    """Blur premultiplied RGB and alpha (straight-alpha output, no dark fringe)."""
+    """Blur a straight-alpha image in premultiplied space (alpha filtered with the RGB, no dark fringe).
+
+    The shared `alpha.run_gaussian` contract: premultiply, Gaussian over the image axes, then unpremultiply
+    safely — RGB under an unsafe (zero / negative / NaN / Inf) alpha comes back exactly 0 instead of bleeding
+    or dividing.  Returns the image unchanged when sigma ≤ 0.
+    """
     if sigma <= 0.0:
         return image
-    image = np.asarray(image, dtype=np.float32)
-    alpha = image[..., 3]
-    premultiplied = image[..., :3] * alpha[..., None]
-    blurred_rgb = ndimage.gaussian_filter(premultiplied, sigma=(sigma, sigma, 0.0), mode="nearest")
-    blurred_alpha = ndimage.gaussian_filter(alpha, sigma=sigma, mode="nearest")
-    safe = np.where(blurred_alpha > 1e-8, blurred_alpha, 1.0)
-    out = image.copy()
-    out[..., 3] = blurred_alpha
-    out[..., :3] = np.where(blurred_alpha[..., None] > 1e-8, blurred_rgb / safe[..., None], 0.0)
-    return out.astype(np.float32)
+    return run_gaussian(image, sigma)
+
+
+def _zero_unsafe_rgb(image: np.ndarray) -> np.ndarray:
+    """Zero the RGB of every pixel whose alpha is unsafe (zero, negative, NaN or infinite).
+
+    The straight-alpha hygiene every filter output keeps: a pixel that cannot be seen carries no colour, so
+    hidden bright RGB never survives a filter only to reappear after a later node changes the alpha.  Opaque
+    pixels (alpha 1) are untouched.
+    """
+    out = np.array(image, dtype=np.float32)
+    out[..., :3] = np.where(safe_alpha(out[..., 3])[..., None], out[..., :3], 0.0)
+    return out
 
 
 def _blend_rgb(fg: np.ndarray, bg: np.ndarray, mode: str) -> np.ndarray:
@@ -1982,9 +1994,14 @@ def _radial_blur(inputs, params, context):
 
 
 def _bright_pass(image: np.ndarray, threshold: float) -> np.ndarray:
+    """The **straight-alpha** bright pass: the RGB above the threshold, the alpha untouched.
+
+    Callers put it through the premultiplied helpers (`_blur_image` for glow, `premultiply` for the streak
+    shifts), so the threshold never double-applies alpha and hidden RGB (alpha ≤ 0) contributes nothing to
+    the halo.
+    """
     rgb = np.maximum(image[..., :3] - threshold, 0.0)
-    alpha = image[..., 3:4]
-    return np.concatenate([rgb * alpha, alpha], axis=-1).astype(np.float32)
+    return np.concatenate([rgb, image[..., 3:4]], axis=-1).astype(np.float32)
 
 
 @_processor("glow", "fog_glow")
@@ -1994,7 +2011,9 @@ def _glow(inputs, params, context):
     radius = float(params.get("radius", 20.0))
     intensity = float(params.get("intensity", 1.0))
     halo = _blur_image(_bright_pass(image, threshold), max(1e-4, radius / 3.0))
-    out = image.copy()
+    # The halo may raise a pixel's alpha above zero, so the base is cleaned first: hidden RGB must never
+    # become visible just because the glow spread alpha onto it.
+    out = _zero_unsafe_rgb(image)
     out[..., :3] += halo[..., :3] * intensity
     out[..., 3] = np.maximum(out[..., 3], halo[..., 3] * intensity)
     return {"output": image_value(out)}
@@ -2008,10 +2027,13 @@ def _streaks(inputs, params, context):
         return {"output": image_value(image)}
     bright = _bright_pass(image, float(params.get("threshold", 1.0)))
     angle = np.radians(float(params.get("angle", 0.0)))
-    streaks = _average_shifts(bright, np.cos(angle) * length, np.sin(angle) * length, 24)
+    # The shifts run premultiplied, so an edge fades to transparent instead of dragging a straight colour
+    # (and hidden RGB, whose alpha is zero, contributes nothing).  The smear is added as it stands — exactly
+    # the pre-WP2-2 additive halo for opaque images.
+    streaks = _average_shifts(premultiply(bright), np.cos(angle) * length, np.sin(angle) * length, 24)
     out = image.copy()
     out[..., :3] += streaks[..., :3]
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("high_pass")
@@ -2020,7 +2042,7 @@ def _high_pass(inputs, params, context):
     blurred = _blur_image(image, max(1e-4, float(params.get("radius", 5.0)) / 3.0))
     out = image.copy()
     out[..., :3] = image[..., :3] - blurred[..., :3] + 0.5
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("low_pass")
@@ -2036,7 +2058,7 @@ def _sharpen(inputs, params, context):
     amount = float(params.get("amount", 1.0))
     out = image.copy()
     out[..., :3] = image[..., :3] + (image[..., :3] - blurred[..., :3]) * amount
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("edge_detect")
@@ -2140,7 +2162,9 @@ def _diffusion(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     blurred = _blur_image(image, max(1e-4, float(params.get("radius", 20.0)) / 3.0))
     intensity = float(params.get("intensity", 0.5))
-    out = image * (1.0 - intensity) + blurred * intensity
+    # The clean base matters here: mixing straight RGB would carry a hidden bright pixel's colour into the
+    # diffuse layer even where its alpha is zero.
+    out = _zero_unsafe_rgb(image) * (1.0 - intensity) + blurred * intensity
     return {"output": image_value(out)}
 
 
