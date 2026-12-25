@@ -91,6 +91,14 @@ the working image stays at full resolution (4K float RGBA is ≈ 256 MB — the 
 Generators (Ramp, Checker, Noise, Shape …) use the source / project resolution passed in the evaluation context, so a
 generator feeding an Output is the size of the render.
 
+Every spatial operation — blur, resample, translation, and each coordinate warp (transform, corner pin, shear, polar,
+kaleidoscope, twirl, ripple, displace, STMap, lens distortion) — runs through the shared helpers in
+`compositor/alpha.py`: it premultiplies, interpolates, and unpremultiplies safely, so a transparent neighbour
+contributes no colour, samples that leave the frame come back transparent with RGB exactly 0, and hidden RGB under an
+alpha of zero never bleeds into a visible pixel. Mattes and displacement maps stay plain 2-D planes
+(`sample_plane` / `shift_plane`). Flips, quarter turns, tiles and the wrap mode of Offset / Wrap interpolate nothing,
+so they stay per-channel and carry straight RGBA — hidden RGB included — bit for bit.
+
 ### Node kinds
 
 Every kind declares its category, description, search keywords, typed inputs and outputs, and its parameters with
@@ -207,7 +215,8 @@ graph is not a file, not a sidecar, and does not count as "saving" in the File s
 fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 ├── __init__.py                  exports
 ├── images.py                    LoadedImage, load_image — always from the hard drive
-├── alpha.py                     premultiply / unpremultiply / safe_alpha / run_premultiplied / run_gaussian
+├── alpha.py                     premultiply / unpremultiply / safe_alpha / run_premultiplied / run_gaussian /
+│                                sample_plane / sample_premultiplied / shift_plane / shift_premultiplied
 ├── colour.py                    sRGB transfer, colour-parameter decoding, display-transform registry + display edges
 ├── nodes.py                     NODE_KINDS, SocketSpec / SocketType, ParamSpec, the numpy processors
 ├── graph.py                     GraphNode, typed Link, CompositorGraph, socket compatibility

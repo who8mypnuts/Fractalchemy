@@ -27,7 +27,8 @@ from typing import Any, Callable
 import numpy as np
 from scipy import ndimage
 
-from .alpha import premultiply, run_gaussian, safe_alpha
+from .alpha import (run_gaussian, run_premultiplied, safe_alpha, sample_plane, sample_premultiplied, shift_plane,
+                    shift_premultiplied)
 from .colour import linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
@@ -1027,20 +1028,30 @@ def _mix_images(fg: np.ndarray, bg: np.ndarray, factor: float, mode: str = "Over
 
 
 def _shift(image: np.ndarray, dx: float, dy: float, order: int = 1) -> np.ndarray:
-    """Translate an image (or plane) by (dx, dy) pixels."""
+    """Translate a straight-alpha `(H, W, 4)` image or a single plane by (dx, dy) pixels.
+
+    A thin dispatcher over the shared `alpha` helpers: images move premultiplied (so an edge fades towards
+    transparent instead of dragging a straight colour, and what leaves the frame is transparent RGB 0),
+    planes move as the plain 2-D samples they have always been.
+    """
     array = np.asarray(image, np.float32)
-    shift = (dy, dx) if array.ndim == 2 else (dy, dx) + (0.0,) * (array.ndim - 2)
-    return ndimage.shift(array, shift=shift, order=order, mode="constant", cval=0.0).astype(np.float32)
+    if array.ndim == 2:
+        return shift_plane(array, dx, dy, order=order)
+    return shift_premultiplied(array, dx, dy, order=order)
 
 
 def _sample(image: np.ndarray, source_x: np.ndarray, source_y: np.ndarray, order: int = 1) -> np.ndarray:
-    """Sample an image at floating-point source coordinates (inverse mapping)."""
+    """Sample a straight-alpha `(H, W, 4)` image or a single plane at source coordinates (inverse mapping).
+
+    The image counterpart of `_shift`: coordinates are destination-frame positions and the lookup runs
+    premultiplied, so a warped transparent neighbour contributes no colour and samples that fall outside
+    the frame come back transparent with RGB exactly 0.  Planes (mattes, displacement maps) keep the plain
+    2-D behaviour.
+    """
     image = np.asarray(image, np.float32)
-    out = np.zeros(source_x.shape + (image.shape[2],), dtype=np.float32)
-    for channel in range(image.shape[2]):
-        out[..., channel] = ndimage.map_coordinates(image[..., channel], [source_y, source_x], order=order,
-                                                    mode="constant", cval=0.0)
-    return out
+    if image.ndim == 2:
+        return sample_plane(image, source_x, source_y, order=order)
+    return sample_premultiplied(image, source_x, source_y, order=order)
 
 
 def _grid(height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1703,6 +1714,8 @@ def _corner_pin(inputs, params, context):
 
 @_processor("mirror")
 def _mirror(inputs, params, context):
+    """Flip an image.  A pure permutation of pixels, so it stays per-channel: straight RGBA *and* the hidden
+    RGB under a transparent pixel travel with it, bit for bit — nothing is interpolated."""
     image = to_image(inputs.get("input"), context)
     axis = str(params.get("axis", "Horizontal"))
     out = image
@@ -1715,6 +1728,7 @@ def _mirror(inputs, params, context):
 
 @_processor("rotate90")
 def _rotate90(inputs, params, context):
+    """Quarter turns.  As with `mirror`, a lossless permutation that carries straight RGBA and hidden RGB."""
     image = to_image(inputs.get("input"), context)
     turns = {"0°": 0, "90°": 1, "180°": 2, "270°": 3}.get(str(params.get("turns", "0°")), 0)
     return {"output": image_value(np.ascontiguousarray(np.rot90(image, turns)))}
@@ -1725,14 +1739,15 @@ def _offset_wrap(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     dx, dy = int(round(params.get("x", 0))), int(round(params.get("y", 0)))
     if params.get("wrap", True):
-        out = np.roll(image, (dy, dx), axis=(0, 1))
+        out = np.roll(image, (dy, dx), axis=(0, 1))          # a roll is a permutation: lossless, per channel
     else:
-        out = _shift(image, dx, dy, order=0)
+        out = _shift(image, dx, dy, order=0)                 # nearest neighbour, through the alpha helpers
     return {"output": image_value(np.ascontiguousarray(out.astype(np.float32)))}
 
 
 @_processor("tile")
 def _tile(inputs, params, context):
+    """Replicate (optionally mirror-replicated) the image.  Copies only — straight RGBA and hidden RGB intact."""
     image = to_image(inputs.get("input"), context)
     x, y = max(1, int(params.get("x", 2))), max(1, int(params.get("y", 2)))
     if params.get("mirror", False):
@@ -1755,11 +1770,16 @@ def _border_extend(inputs, params, context):
     else:
         pad_mode, value = "edge", 0.0
     padding = ((top, bottom), (left, right), (0, 0))
-    if pad_mode == "constant":
-        out = np.pad(image, padding, mode="constant", constant_values=value)
-    else:
-        out = np.pad(image, padding, mode=pad_mode)
-    return {"output": image_value(out)}
+
+    def _pad(premultiplied: np.ndarray) -> np.ndarray:
+        if pad_mode == "constant":
+            return np.pad(premultiplied, padding, mode="constant", constant_values=value)
+        return np.pad(premultiplied, padding, mode=pad_mode)
+
+    # The border is padded premultiplied and unpremultiplied by its own alpha, so an extended edge keeps the
+    # colour it actually carries and a hidden (alpha ≤ 0) border pixel extends as transparent RGB 0 instead
+    # of smuggling its hidden RGB into the new border.
+    return {"output": image_value(run_premultiplied(image, _pad))}
 
 
 @_processor("shear")
@@ -1943,12 +1963,21 @@ def _defocus(inputs, params, context):
 
 
 def _average_shifts(image: np.ndarray, dx: float, dy: float, steps: int) -> np.ndarray:
-    """Average shifted copies along a direction (a cheap motion blur)."""
-    total = np.zeros_like(image)
-    for step in range(steps):
-        offset = (step - (steps - 1) / 2.0) / max(1, steps - 1)
-        total += _shift(image, dx * offset, dy * offset, order=1)
-    return (total / steps).astype(np.float32)
+    """Average shifted copies along a direction (a cheap motion blur), premultiplied end to end.
+
+    The copies are translated and summed in premultiplied space and unpremultiplied once at the end, so a
+    semi-transparent source smears as the light it actually carries and what leaves the frame stays
+    transparent instead of dragging a straight colour behind it.
+    """
+    def _average(premultiplied: np.ndarray) -> np.ndarray:
+        total = np.zeros_like(premultiplied)
+        for step in range(steps):
+            offset = (step - (steps - 1) / 2.0) / max(1, steps - 1)
+            shift = (dy * offset, dx * offset) + (0.0,) * (premultiplied.ndim - 2)
+            total += ndimage.shift(premultiplied, shift=shift, order=1, mode="constant", cval=0.0)
+        return total / steps
+
+    return run_premultiplied(image, _average)
 
 
 @_processor("motion_blur", "directional_blur")
@@ -1996,8 +2025,8 @@ def _radial_blur(inputs, params, context):
 def _bright_pass(image: np.ndarray, threshold: float) -> np.ndarray:
     """The **straight-alpha** bright pass: the RGB above the threshold, the alpha untouched.
 
-    Callers put it through the premultiplied helpers (`_blur_image` for glow, `premultiply` for the streak
-    shifts), so the threshold never double-applies alpha and hidden RGB (alpha ≤ 0) contributes nothing to
+    Callers put it through the premultiplied helpers (`_blur_image` for glow, `_average_shifts` for the
+    streaks), so the threshold never double-applies alpha and hidden RGB (alpha ≤ 0) contributes nothing to
     the halo.
     """
     rgb = np.maximum(image[..., :3] - threshold, 0.0)
@@ -2027,10 +2056,9 @@ def _streaks(inputs, params, context):
         return {"output": image_value(image)}
     bright = _bright_pass(image, float(params.get("threshold", 1.0)))
     angle = np.radians(float(params.get("angle", 0.0)))
-    # The shifts run premultiplied, so an edge fades to transparent instead of dragging a straight colour
-    # (and hidden RGB, whose alpha is zero, contributes nothing).  The smear is added as it stands — exactly
-    # the pre-WP2-2 additive halo for opaque images.
-    streaks = _average_shifts(premultiply(bright), np.cos(angle) * length, np.sin(angle) * length, 24)
+    # The smear is averaged premultiplied and comes back straight, exactly like the glow halo: an edge fades
+    # to transparent instead of dragging a straight colour, and hidden RGB (alpha zero) contributes nothing.
+    streaks = _average_shifts(bright, np.cos(angle) * length, np.sin(angle) * length, 24)
     out = image.copy()
     out[..., :3] += streaks[..., :3]
     return {"output": image_value(_zero_unsafe_rgb(out))}
