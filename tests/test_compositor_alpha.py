@@ -788,3 +788,275 @@ def test_average_shifts_is_premultiplied_end_to_end():
     smear = _average_shifts(hidden, length, 0.0, steps)
     np.testing.assert_allclose(smear[..., :3], np.zeros_like(smear[..., :3]), rtol=0, atol=1e-6)
     np.testing.assert_array_equal(smear[..., 3], np.zeros((10, 12), dtype=np.float32))
+
+
+# --- WP2-3: spatial filters and morphology --------------------------------------------------------------------------
+SPATIAL_FILTER_CASES = [
+    ("box-blur", "box_blur", {"radius": 3}),
+    ("median", "median", {"size": 5}),
+    ("bilateral", "bilateral", {"sigma_color": 0.1, "sigma_space": 5}),
+    ("defocus", "defocus", {"radius": 8, "focus": 10, "range": 5}),
+    ("motion-blur", "motion_blur", {"length": 12, "angle": 0}),
+    ("directional-blur", "directional_blur", {"length": 12, "angle": 90}),
+    ("zoom-blur", "zoom_blur", {"amount": 0.3}),
+    ("radial-blur", "radial_blur", {"amount": 20}),
+    ("denoise", "denoise", {"strength": 0.5, "size": 3}),
+    ("pixelate", "pixelate", {"size": 4}),
+]
+
+
+@pytest.mark.parametrize("kind,params", [(kind, params) for _, kind, params in SPATIAL_FILTER_CASES],
+                         ids=[name for name, _, _ in SPATIAL_FILTER_CASES])
+def test_spatial_filters_ignore_hidden_rgb(kind, params):
+    """Every spatial filter premultiplies: hidden RGB under alpha 0 never colours a visible neighbour."""
+    image = np.zeros((15, 17, 4), dtype=np.float32)
+    image[2:13, 0:4] = (1.0, 0.0, 0.0, 1.0)          # opaque red region
+    image[2:13, 4:8] = (50.0, 50.0, 50.0, 0.0)       # adjacent hidden bright RGB
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = eval_image(kind, image, params)
+
+    assert not caught
+    assert out.shape == image.shape and out.dtype == np.float32
+    assert np.isfinite(out).all()
+    alpha = out[..., 3]
+    assert alpha.min() >= 0.0 and alpha.max() <= 1.0
+
+    visible = alpha > 1e-6
+    assert visible.any()
+    rgb = out[..., :3]
+    assert rgb[visible].min() >= 0.0 and rgb[visible].max() <= 2.0
+    np.testing.assert_allclose(rgb[..., 1:3][visible], 0.0, rtol=0, atol=0.01)    # no hidden green/blue
+    unsafe = alpha <= 1e-8
+    np.testing.assert_array_equal(rgb[unsafe], np.zeros((int(unsafe.sum()), 3)))
+
+    # The far right column was transparent-only and stays untouched transparent RGB 0.
+    np.testing.assert_array_equal(alpha[:, -1], np.zeros(alpha.shape[0], dtype=np.float32))
+    np.testing.assert_array_equal(rgb[:, -1], np.zeros((alpha.shape[0], 3), dtype=np.float32))
+
+    # Zeroing the hidden RGB must not change the result at all.
+    cleaned = image.copy()
+    cleaned[..., :3][image[..., 3] <= 0.0] = 0.0
+    np.testing.assert_allclose(out, eval_image(kind, cleaned, params), rtol=0, atol=1e-6)
+
+
+def _morph_reference(premultiplied: np.ndarray, size: int, operation: str) -> np.ndarray:
+    """Independent premultiplied-RGBA morphology reference for one operation."""
+    kernel = (size, size, 1)
+    if operation == "erode":
+        return ndimage.minimum_filter(premultiplied, size=kernel, mode="nearest")
+    if operation == "dilate":
+        return ndimage.maximum_filter(premultiplied, size=kernel, mode="nearest")
+    if operation == "open":
+        eroded = ndimage.minimum_filter(premultiplied, size=kernel, mode="nearest")
+        return ndimage.maximum_filter(eroded, size=kernel, mode="nearest")
+    if operation == "close":
+        dilated = ndimage.maximum_filter(premultiplied, size=kernel, mode="nearest")
+        return ndimage.minimum_filter(dilated, size=kernel, mode="nearest")
+    raise AssertionError(operation)
+
+
+def _morphology_source() -> np.ndarray:
+    image = np.zeros((7, 7, 4), dtype=np.float32)
+    image[1, 1] = (1.0, 1.0, 1.0, 0.0)                       # hidden bright RGB under alpha 0
+    image[2:5, 2:5] = (0.1, 0.8, 0.2, 1.0)                   # opaque block
+    image[3, 2] = (0.8, 0.2, 0.1, 0.5)                       # semi-transparent coloured edge
+    image[3, 1] = (1.0, 0.0, 0.0, 1.0)                       # opaque red next to transparent / semi edge
+    return image
+
+
+@pytest.mark.parametrize("kind", ["erode", "dilate", "open", "close"])
+def test_morphology_operates_on_premultiplied_rgba(kind):
+    """Erode / dilate / open / close filter all four premultiplied channels, then unpremultiply safely."""
+    image = _morphology_source()
+    premultiplied = premultiply(image)
+    expected = unpremultiply(_morph_reference(premultiplied, 3, kind))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = eval_image(kind, image, {"size": 3})
+
+    assert not caught
+    assert out.shape == image.shape and out.dtype == np.float32
+    np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+    assert out[..., :3].min() >= -1e-6 and out[..., :3].max() <= 1.0 + 1e-5
+
+    # Colour and alpha both changed: the old alpha-only implementation is not the contract.
+    legacy = image.copy()
+    legacy_alpha = image[..., 3]
+    if kind in ("erode", "open"):
+        legacy_alpha = ndimage.minimum_filter(legacy_alpha, size=3, mode="nearest")
+    if kind == "open":
+        legacy_alpha = ndimage.maximum_filter(legacy_alpha, size=3, mode="nearest")
+    if kind in ("dilate", "close"):
+        legacy_alpha = ndimage.maximum_filter(legacy_alpha, size=3, mode="nearest")
+    if kind == "close":
+        legacy_alpha = ndimage.minimum_filter(legacy_alpha, size=3, mode="nearest")
+    legacy[..., 3] = legacy_alpha
+    assert not np.allclose(out, legacy, rtol=1e-5, atol=1e-6)
+
+    unsafe = out[..., 3] <= 1e-8
+    np.testing.assert_array_equal(out[..., :3][unsafe], np.zeros((int(unsafe.sum()), 3)))  # hidden RGB gone
+    if kind == "erode":
+        assert out[..., 3].sum() < image[..., 3].sum()
+    elif kind == "dilate":
+        assert out[..., 3].sum() > image[..., 3].sum()
+    elif kind == "open":
+        assert out[..., 3].sum() <= image[..., 3].sum() + 1e-6
+        assert np.all(out[..., 3] <= image[..., 3] + 1e-6)
+    else:
+        assert out[..., 3].sum() >= image[..., 3].sum() - 1e-6
+        assert np.all(out[..., 3] >= image[..., 3] - 1e-6)
+
+    untouched = eval_image(kind, image, {"size": 0})
+    assert np.array_equal(untouched, image)                  # size 0 is an exact no-op
+
+
+def _top_left_fit(array: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Frozen pre-change `_fit_shape`: bilinear zoom, then top-left crop / zero pad."""
+    array = np.asarray(array, dtype=np.float32)
+    if array.shape != (height, width):
+        zoom_y = height / max(1, array.shape[0])
+        zoom_x = width / max(1, array.shape[1])
+        if abs(zoom_y - 1.0) > 1e-6 or abs(zoom_x - 1.0) > 1e-6:
+            array = ndimage.zoom(array, (zoom_y, zoom_x), order=1, mode="nearest")
+        out = np.zeros((height, width), dtype=np.float32)
+        h, w = min(height, array.shape[0]), min(width, array.shape[1])
+        out[:h, :w] = array[:h, :w]
+        array = out
+    return np.asarray(array, dtype=np.float32)
+
+
+def test_opaque_spatial_filter_regression():
+    """Opaque inputs keep their pre-change numeric results for every migrated ordinary filter."""
+    image = opaque_source(seed=23, size=(32, 40))
+    height, width = image.shape[:2]
+
+    box_radius = 3
+    box_size = 2 * round(box_radius) + 1
+    box_ref = np.stack([ndimage.uniform_filter(image[..., c], size=box_size, mode="nearest")
+                        for c in range(4)], axis=-1)
+
+    median_ref = np.stack([ndimage.median_filter(image[..., c], size=5, mode="nearest")
+                           for c in range(4)], axis=-1)
+
+    sigma_color, sigma_space = 0.1, 5
+    bilateral_base = ndimage.gaussian_filter(image, sigma=(sigma_space / 3.0, sigma_space / 3.0, 0.0),
+                                             mode="nearest")
+    difference = np.mean((image[..., :3] - bilateral_base[..., :3]) ** 2, axis=-1)
+    weight = np.exp(-difference / (2.0 * sigma_color * sigma_color))[..., None]
+    bilateral_ref = bilateral_base * (1.0 - weight) + image * weight
+
+    defocus_ref = ndimage.gaussian_filter(image, sigma=(8.0 / 3.0, 8.0 / 3.0, 0.0), mode="nearest")
+
+    smoothed = np.stack([ndimage.median_filter(image[..., c], size=3, mode="nearest")
+                         for c in range(4)], axis=-1)
+    denoise_ref = image * 0.5 + smoothed * 0.5
+
+    size = 4
+    pixel_small = np.stack([ndimage.zoom(image[..., c], (1.0 / size, 1.0 / size), order=0)
+                            for c in range(4)], axis=-1)
+    pixel_small = np.stack([_top_left_fit(pixel_small[..., c], max(1, height // size), max(1, width // size))
+                            for c in range(4)], axis=-1)
+    pixel_ref = np.stack([_top_left_fit(pixel_small[..., c], height, width) for c in range(4)], axis=-1)
+
+    length = 12.0
+    angle = 0.0
+    steps = max(2, min(64, int(abs(length)) + 2))
+    motion_total = np.zeros_like(image)
+    for step in range(steps):
+        offset = (step - (steps - 1) / 2.0) / max(1, steps - 1)
+        motion_total += ndimage.shift(premultiply(image),
+                                      shift=(np.sin(np.radians(angle)) * length * offset,
+                                             np.cos(np.radians(angle)) * length * offset, 0.0),
+                                      order=1, mode="constant", cval=0.0)
+    motion_ref = unpremultiply(motion_total / steps)
+
+    cases = [
+        ("box_blur", {"radius": box_radius}, box_ref, True),
+        ("median", {"size": 5}, median_ref, True),
+        ("bilateral", {"sigma_color": sigma_color, "sigma_space": sigma_space}, bilateral_ref, True),
+        ("defocus", {"radius": 8, "focus": 10, "range": 5}, defocus_ref, True),
+        ("denoise", {"strength": 0.5, "size": 3}, denoise_ref, True),
+        ("pixelate", {"size": size}, pixel_ref, True),
+        ("motion_blur", {"length": length, "angle": angle}, motion_ref, False),
+    ]
+    for kind, params, reference, alpha_is_one in cases:
+        out = eval_image(kind, image, params)
+        assert out.shape == image.shape and out.dtype == np.float32
+        np.testing.assert_allclose(out, reference, rtol=1e-4, atol=1e-5)
+        if alpha_is_one:
+            np.testing.assert_allclose(out[..., 3], 1.0, rtol=0, atol=1e-6)
+
+    for kind, params in [
+        ("box_blur", {"radius": 0.0}), ("median", {"size": 0}), ("median", {"size": 1}),
+        ("defocus", {"radius": 0.0}), ("denoise", {"strength": 0.0}), ("denoise", {"size": 0}),
+        ("pixelate", {"size": 0}), ("pixelate", {"size": 1}), ("motion_blur", {"length": 0.0}),
+        ("zoom_blur", {"amount": 0.0}), ("radial_blur", {"amount": 0.0}),
+    ]:
+        assert np.array_equal(eval_image(kind, image, params), image)
+
+
+@pytest.mark.parametrize("kind,params", [
+    ("motion_blur", {"length": 12, "angle": 0}),
+    ("directional_blur", {"length": 12, "angle": 90}),
+    ("zoom_blur", {"amount": 0.3}),
+    ("radial_blur", {"amount": 20}),
+], ids=["motion", "directional", "zoom", "radial"])
+def test_average_shift_blurs_use_shared_alpha_shift_no_fringe(kind, params):
+    """Average-shift blurs sum premultiplied copies, so edges fade to straight red, never dark or green."""
+    image = np.zeros((24, 32, 4), dtype=np.float32)
+    image[:, :16] = (1.0, 0.0, 0.0, 1.0)               # opaque red half
+    image[:, 16:] = (1.0, 0.0, 0.0, 0.0)               # transparent straight red half
+    image[:8, 24:] = (0.0, 1.0, 0.0, 0.0)              # hidden green under alpha 0
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = eval_image(kind, image, params)
+
+    assert not caught
+    assert out.shape == image.shape and out.dtype == np.float32
+    assert np.isfinite(out).all()
+    alpha = out[..., 3]
+    assert alpha.min() >= 0.0 and alpha.max() <= 1.0
+
+    visible = alpha > 0.01
+    assert visible.any()
+    assert out[..., 0][visible].min() >= 0.98
+    np.testing.assert_allclose(out[..., 1:3][visible], 0.0, rtol=0, atol=1e-4)
+    assert out[..., 1].max() <= 1e-4                   # hidden green never becomes visible anywhere
+    unsafe = alpha <= 1e-8
+    np.testing.assert_array_equal(out[..., :3][unsafe], np.zeros((int(unsafe.sum()), 3)))
+
+
+def test_morphology_open_close_sequences_and_size_boundaries():
+    """Open = erode→dilate and close = dilate→erode in premultiplied RGBA, including even kernel sizes."""
+    rng = np.random.default_rng(17)
+    image = np.empty((9, 11, 4), dtype=np.float32)
+    image[..., :3] = rng.random((9, 11, 3), dtype=np.float32)
+    image[..., 3] = rng.random((9, 11), dtype=np.float32)
+    image[2:6, 3:8, 3] = 1.0
+    image[4, 5] = (0.8, 0.2, 0.1, 0.5)
+    image[0, 0] = (50.0, 50.0, 50.0, 0.0)              # hidden bright RGB
+    premultiplied = premultiply(image)
+
+    for size in (1, 2, 3):
+        for kind in ("open", "close"):
+            reference = unpremultiply(_morph_reference(premultiplied, size, kind))
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                out = eval_image(kind, image, {"size": size})
+            assert not caught
+            assert out.shape == image.shape and out.dtype == np.float32
+            np.testing.assert_allclose(out, reference, rtol=1e-5, atol=1e-6)
+
+        # The two-step node sequence agrees with the single open / close node.
+        opened = eval_image("open", image, {"size": size})
+        closed = eval_image("close", image, {"size": size})
+        np.testing.assert_allclose(
+            opened, eval_image("dilate", eval_image("erode", image, {"size": size}), {"size": size}),
+            rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(
+            closed, eval_image("erode", eval_image("dilate", image, {"size": size}), {"size": size}),
+            rtol=1e-4, atol=1e-5)

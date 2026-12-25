@@ -27,8 +27,8 @@ from typing import Any, Callable
 import numpy as np
 from scipy import ndimage
 
-from .alpha import (run_gaussian, run_premultiplied, safe_alpha, sample_plane, sample_premultiplied, shift_plane,
-                    shift_premultiplied)
+from .alpha import (premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
+                    sample_premultiplied, shift_plane, shift_premultiplied, unpremultiply)
 from .colour import linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
@@ -1919,8 +1919,12 @@ def _box_blur(inputs, params, context):
     if radius <= 0:
         return {"output": image_value(image)}
     size = 2 * radius + 1
-    out = np.stack([ndimage.uniform_filter(image[..., c], size=size, mode="nearest") for c in range(4)], axis=-1)
-    return {"output": image_value(out)}
+
+    # `size` is spatial only: axis 2 would otherwise mix the four channels into one another.
+    def _box(premultiplied: np.ndarray) -> np.ndarray:
+        return ndimage.uniform_filter(premultiplied, size=(size, size, 1), mode="nearest")
+
+    return {"output": image_value(run_premultiplied(image, _box))}
 
 
 @_processor("median")
@@ -1929,8 +1933,11 @@ def _median(inputs, params, context):
     size = max(1, int(params.get("size", 3)))
     if size <= 1:
         return {"output": image_value(image)}
-    out = np.stack([ndimage.median_filter(image[..., c], size=size, mode="nearest") for c in range(4)], axis=-1)
-    return {"output": image_value(out)}
+
+    def _median_filter(premultiplied: np.ndarray) -> np.ndarray:
+        return ndimage.median_filter(premultiplied, size=(size, size, 1), mode="nearest")
+
+    return {"output": image_value(run_premultiplied(image, _median_filter))}
 
 
 @_processor("bilateral")
@@ -1938,28 +1945,40 @@ def _bilateral(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     sigma_color = max(1e-4, float(params.get("sigma_color", 0.1)))
     sigma_space = max(0.1, float(params.get("sigma_space", 5.0)))
-    base = _blur_image(image, sigma_space / 3.0)
-    difference = np.mean((image[..., :3] - base[..., :3]) ** 2, axis=-1)
-    weight = np.exp(-difference / (2.0 * sigma_color * sigma_color))[..., None]
-    out = base * (1.0 - weight) + image * weight
-    return {"output": image_value(out)}
+    spatial = (sigma_space / 3.0, sigma_space / 3.0, 0.0)
+
+    def _bilateral_filter(premultiplied: np.ndarray) -> np.ndarray:
+        # Range distance and colour blend both read the premultiplied image: hidden RGB (alpha 0) is
+        # already 0, so it cannot pull a transparent neighbour towards itself or leak into the output.
+        base = ndimage.gaussian_filter(premultiplied, sigma=spatial, mode="nearest")
+        difference = np.mean((premultiplied[..., :3] - base[..., :3]) ** 2, axis=-1)
+        weight = np.exp(-difference / (2.0 * sigma_color * sigma_color))[..., None]
+        return base * (1.0 - weight) + premultiplied * weight
+
+    return {"output": image_value(run_premultiplied(image, _bilateral_filter))}
 
 
 @_processor("defocus")
 def _defocus(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     radius = float(params.get("radius", 8.0))
+    if radius <= 0.0:
+        return {"output": image_value(image)}
     sigma = max(1e-4, radius / 3.0)
-    blurred = _blur_image(image, sigma)
     depth_input = inputs.get("depth")
     if depth_input is None:
-        return {"output": image_value(blurred)}
+        return {"output": image_value(_blur_image(image, sigma))}
     depth = to_scalar(depth_input, context)
     focus = float(params.get("focus", 10.0))
     depth_range = max(1e-4, float(params.get("range", 5.0)))
     weight = np.clip(1.0 - np.abs(depth - focus) / depth_range, 0.0, 1.0)[..., None]
-    out = image * (1.0 - weight) + blurred * weight
-    return {"output": image_value(out)}
+    spatial = (sigma, sigma, 0.0)
+
+    def _focus(premultiplied: np.ndarray) -> np.ndarray:
+        blurred = ndimage.gaussian_filter(premultiplied, sigma=spatial, mode="nearest")
+        return blurred * weight + premultiplied * (1.0 - weight)
+
+    return {"output": image_value(run_premultiplied(image, _focus))}
 
 
 def _average_shifts(image: np.ndarray, dx: float, dy: float, steps: int) -> np.ndarray:
@@ -2003,8 +2022,10 @@ def _zoom_blur(inputs, params, context):
     steps = 12
     for step in range(steps):
         scale = 1.0 + amount * (step / (steps - 1))
-        total += _inverse_transform(image, 0.0, 0.0, 0.0, scale, cx, cy, 1)
-    return {"output": image_value(total / steps)}
+        # Each copy is resampled premultiplied by `_inverse_transform`, then summed premultiplied and
+        # divided once at the end: averaging straight copies would re-darken partially covered pixels.
+        total += premultiply(_inverse_transform(image, 0.0, 0.0, 0.0, scale, cx, cy, 1))
+    return {"output": image_value(unpremultiply(total / steps))}
 
 
 @_processor("radial_blur")
@@ -2018,8 +2039,8 @@ def _radial_blur(inputs, params, context):
     steps = 12
     for step in range(steps):
         angle = amount * (step / (steps - 1) - 0.5)
-        total += _inverse_transform(image, 0.0, 0.0, angle, 1.0, cx, cy, 1)
-    return {"output": image_value(total / steps)}
+        total += premultiply(_inverse_transform(image, 0.0, 0.0, angle, 1.0, cx, cy, 1))
+    return {"output": image_value(unpremultiply(total / steps))}
 
 
 def _bright_pass(image: np.ndarray, threshold: float) -> np.ndarray:
@@ -2119,21 +2140,29 @@ def _emboss(inputs, params, context):
 
 
 def _morph_alpha(image: np.ndarray, size: int, operation: str) -> np.ndarray:
-    """Morphological change to alpha only (erode / dilate / open / close)."""
+    """Morphological erode / dilate / open / close of the four premultiplied RGBA channels.
+
+    The whole premultiplied pixel is filtered (not just alpha) and the result is safely unpremultiplied.
+    That intentionally lets the structuring element clip colour as well as coverage at transparent and
+    semi-transparent edges, and keeps hidden RGB under alpha 0 at zero so it cannot bleed into the result.
+    """
     if size <= 0:
         return image
-    alpha = image[..., 3]
-    if operation in ("erode", "open"):
-        alpha = ndimage.minimum_filter(alpha, size=size, mode="nearest")
-    if operation in ("open",):
-        alpha = ndimage.maximum_filter(alpha, size=size, mode="nearest")
-    if operation in ("dilate", "close"):
-        alpha = ndimage.maximum_filter(alpha, size=size, mode="nearest")
-    if operation in ("close",):
-        alpha = ndimage.minimum_filter(alpha, size=size, mode="nearest")
-    out = image.copy()
-    out[..., 3] = alpha
-    return out
+    kernel = (int(size), int(size), 1)                    # spatial only: never mix the channel axis
+
+    def _morph(premultiplied: np.ndarray) -> np.ndarray:
+        out = premultiplied
+        if operation in ("erode", "open"):
+            out = ndimage.minimum_filter(out, size=kernel, mode="nearest")
+        if operation == "open":
+            out = ndimage.maximum_filter(out, size=kernel, mode="nearest")
+        if operation in ("dilate", "close"):
+            out = ndimage.maximum_filter(out, size=kernel, mode="nearest")
+        if operation == "close":
+            out = ndimage.minimum_filter(out, size=kernel, mode="nearest")
+        return out
+
+    return run_premultiplied(image, _morph)
 
 
 @_processor("erode")
@@ -2167,9 +2196,13 @@ def _denoise(inputs, params, context):
     strength = float(params.get("strength", 0.5))
     if size <= 1 or strength <= 0.0:
         return {"output": image_value(image)}
-    smoothed = np.stack([ndimage.median_filter(image[..., c], size=size, mode="nearest") for c in range(4)], axis=-1)
-    out = image * (1.0 - strength) + smoothed * strength
-    return {"output": image_value(out)}
+    kernel = (size, size, 1)
+
+    def _clean(premultiplied: np.ndarray) -> np.ndarray:
+        smoothed = ndimage.median_filter(premultiplied, size=kernel, mode="nearest")
+        return premultiplied * (1.0 - strength) + smoothed * strength
+
+    return {"output": image_value(run_premultiplied(image, _clean))}
 
 
 @_processor("pixelate")
@@ -2179,10 +2212,15 @@ def _pixelate(inputs, params, context):
     if size <= 1:
         return {"output": image_value(image)}
     height, width = image.shape[:2]
-    small = np.stack([ndimage.zoom(image[..., c], (1.0 / size, 1.0 / size), order=0) for c in range(4)], axis=-1)
-    small = _fit_channels(small, max(1, height // size), max(1, width // size), 4)
-    out = _fit_channels(small, height, width, 4)
-    return {"output": image_value(out)}
+
+    def _mosaic(premultiplied: np.ndarray) -> np.ndarray:
+        # Many premultiplied cells into one (nearest downsample), fit them, then fit back up to the full
+        # frame; the cells carry colour and coverage together and are unpremultiplied once at the end.
+        small = ndimage.zoom(premultiplied, (1.0 / size, 1.0 / size, 1.0), order=0)
+        small = _fit_channels(small, max(1, height // size), max(1, width // size), 4)
+        return _fit_channels(small, height, width, 4)
+
+    return {"output": image_value(run_premultiplied(image, _mosaic))}
 
 
 @_processor("diffusion")

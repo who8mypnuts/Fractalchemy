@@ -99,6 +99,14 @@ alpha of zero never bleeds into a visible pixel. Mattes and displacement maps st
 (`sample_plane` / `shift_plane`). Flips, quarter turns, tiles and the wrap mode of Offset / Wrap interpolate nothing,
 so they stay per-channel and carry straight RGBA — hidden RGB included — bit for bit.
 
+The neighbourhood filters — `box_blur`, `median`, `bilateral`, `defocus`, `denoise`, `pixelate`, the average-shift
+blurs (`motion_blur` / `directional_blur`), `zoom_blur` and `radial_blur` — follow the same contract: RGB and alpha
+are filtered together in premultiplied space and unpremultiplied once at the end, so hidden RGB under alpha 0 never
+contributes and average-shift copies sum without darkening partially covered pixels. Morphological `erode` / `dilate`
+/ `open` / `close` filter **all four premultiplied RGBA channels** (not alpha alone), then safely unpremultiply: near
+opaque, transparent and semi-transparent edges the structuring element clips colour as well as coverage, an intentional
+appearance correction for semi-transparent pixels. Zero radius / size / strength / amount remain exact no-ops.
+
 ### Node kinds
 
 Every kind declares its category, description, search keywords, typed inputs and outputs, and its parameters with
