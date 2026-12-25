@@ -840,3 +840,48 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_main_window.py tests/te
 .venv/bin/ruff check .    # All checks passed!
 .venv/bin/pytest -q tests/test_compositor_docs.py    # 2 passed
 ```
+
+## Compositor WP2 — premultiplied-alpha contract (in progress)
+
+Branch `compositor`, tasks from `plans/compositor-tasks.md` against the pinned contract in
+`plans/compositor-tests.md`. The pipeline stays linear straight-alpha float32; spatial operations now premultiply
+before filtering/resampling and safely unpremultiply once at the end, so hidden RGB under alpha 0 cannot bleed into
+visible pixels. Completed tasks (WP2-4 shipped before WP2-3 per the dependency line):
+
+* **WP2-1 (`86c3fe9`) — shared alpha helpers** — new `fractalchemy/compositor/alpha.py` with
+  `ALPHA_EPSILON = 1e-8`, `safe_alpha`, `premultiply`, `unpremultiply`, `run_premultiplied` and `run_gaussian`
+  (`include_alpha=False` passes alpha through bit-for-bit); exported from `compositor/__init__.py`, listed in
+  `docs/compositor.md`, and covered by the new `tests/test_compositor_alpha.py`.
+* **WP2-2 (`08c3b50`) — Gaussian blur family on the shared contract** — `_blur_image` delegates to `run_gaussian`;
+  `_blur_plane` keeps 2-D mask blurring; `_bright_pass` returns straight alpha; `_zero_unsafe_rgb` clears RGB where
+  `safe_alpha` is false; `glow`/`fog_glow`, `streaks`, `high_pass`, `low_pass`, `sharpen` and `diffusion` clean or
+  run their base/halo premultiplied, removing dark fringes and hidden-RGB bleed.
+* **WP2-4 (`6313182`) — resampling and geometry alpha-safe** — added `sample_plane`, `sample_premultiplied`,
+  `shift_plane`, `shift_premultiplied` in `alpha.py`; `_sample`/`_shift` dispatch 2-D planes to the plane helpers and
+  RGBA images to premultiplied helpers; `border_extend` extends premultiplied colour safely; lossless flips, quarter
+  turns, tile replication and the wrap mode of `offset_wrap` remain bit-exact per-channel permutations. Documented
+  the data-model resampling contract in `docs/compositor.md`. Known follow-up candidate: default `corner_pin` has
+  SVD homography noise on the order of 1e-16, so it is excluded from exact identity tests (not a WP2-4 regression).
+* **WP2-3 (`dfa69ce`) — spatial filters and premultiplied RGBA morphology** — `box_blur`, `median`, `bilateral`,
+  `defocus`, `denoise`, `pixelate`, `zoom_blur` and `radial_blur` filter/resample and average-shift in premultiplied
+  RGBA and unpremultiply once; `motion_blur`/`directional_blur` consume the existing premultiplied `_average_shifts`.
+  **Intentional appearance correction:** `erode`, `dilate`, `open` and `close` filter **all four premultiplied RGBA
+  channels** (not alpha alone), then unpremultiply safely, so edge colour is clipped with coverage; zero
+  radius/size/strength/amount remain exact no-ops. Documented in `docs/compositor.md`.
+
+Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-4 contract tests (60 after
+WP2-4, 80 after WP2-3). `plans/compositor-{tasks,tests,improvements-plan}.md` carry completion progress; contract
+text is unchanged.
+
+### Verification (WP2 through WP2-3)
+```
+.venv/bin/pytest -q tests/test_compositor_alpha.py
+# 80 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py
+# 280 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+Next task: **WP2-5** — correct blend and compositing equations to premultiplied W3C-style maths.

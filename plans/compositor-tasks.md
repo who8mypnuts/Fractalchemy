@@ -1,8 +1,28 @@
 # Fractalchemy Compositor — WP1–WP8 Task Breakdown
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
-Status: reviewed and complete; aligned with the plan, critique, and concrete test specification. No repository files were modified.
+Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
+Implementation status: WP1-1–WP1-6, WP2-1, WP2-2, WP2-4 and WP2-3 are complete, tested and pushed on branch `compositor`; WP2-5 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
+
+## Implementation progress
+
+Updated as tasks ship. All listed commits are on branch `compositor`, with verification commands/results in `TASK_STATE.md`.
+
+| Task | Status | Commit(s) |
+|---|---|---|
+| WP1-1 — shared compositor colour helpers | Completed | `e92f678` |
+| WP1-2 — display-transform registry and settings helpers | Completed | `e92f678` |
+| WP1-3 — additive scene-linear writer entry point | Completed | `e92f678` |
+| WP1-4 — linear EXR and display LDR save paths | Completed | `999ba06`, `2d60695` |
+| WP1-5 — persist and wire the display-transform setting | Completed | `030b88e` |
+| WP1-6 — document linear save/display boundary and verify WP1 | Completed | `6e11d14` |
+| WP2-1 — shared alpha helper module | Completed | `86c3fe9` |
+| WP2-2 — Gaussian blur and callers on shared alpha contract | Completed | `08c3b50` |
+| WP2-4 — resampling and geometry alpha-safe | Completed | `6313182` |
+| WP2-3 — spatial filters and morphological operations | Completed | `dfa69ce` |
+| WP2-5 — W3C-style blend and compositing equations | Next | — |
+| Remaining tasks (WP2-6 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
