@@ -887,21 +887,30 @@ visible pixels. Completed tasks (WP2-4 shipped before WP2-3 per the dependency l
   `_porter_duff` deliberately untouched (WP2-6). **Intentional appearance correction:** semi-transparent blends and
   composites now follow associated-alpha source-over maths; opaque outputs are numerically unchanged. Documented in
   `docs/compositor.md`.
+* **WP2-6 (`88e3022`) — explicit straight-alpha Porter-Duff modes** — `_porter_duff` implements exactly the six
+  declared modes (`Over`, `In`, `Out`, `Atop`, `Xor`, `Under`) with the pinned straight-alpha reference equations.
+  `Over` delegates to `_over(fg, bg)` and `Under` to `_over(bg, fg)` (shared WP2-5 composite helper); `In`, `Out`,
+  `Atop` and `Xor` compute `co`/`ao` once in float64, return straight float32 RGBA via shared `alpha.unpremultiply`
+  and `safe_alpha` (RGB exactly 0 when output alpha is unsafe), and clip only the final output alpha to 0..1.
+  Unknown modes raise `ValueError` instead of silently falling back; node spec, socket keys (`fg`, `bg`, image
+  type), output key (`output`), mode enum and `Over` default are unchanged. Documented the six-mode contract and
+  intentional semi-transparent appearance correction in `docs/compositor.md`.
 
-Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-5 contract tests (60 after
-WP2-4, 80 after WP2-3, 116 after WP2-5; WP2-5 pinned 8 test functions including parametrised modes).
-`plans/compositor-{tasks,tests,improvements-plan}.md` carry completion progress; contract text is unchanged.
+Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-6 contract tests (60 after
+WP2-4, 80 after WP2-3, 116 after WP2-5, 173 after WP2-6; WP2-6 adds the independent `ref_porter_duff` reference and
+four pinned tests, with the mode × alpha-pair table parametrised). `plans/compositor-{tasks,tests,improvements-plan}.md`
+carry completion progress; contract text is unchanged.
 
-### Verification (WP2 through WP2-5)
+### Verification (WP2 through WP2-6)
 ```
 .venv/bin/pytest -q tests/test_compositor_alpha.py
-# 116 passed
+# 173 passed
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
     tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
     tests/test_final_render.py tests/test_compositor_docs.py
-# 316 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+# 373 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
 .venv/bin/ruff check .    # All checks passed!
 .venv/bin/pytest -q tests/test_compositor_docs.py    # 2 passed
 ```
 
-Next task: **WP2-6** — implement explicit straight-alpha Porter-Duff modes.
+Next task: **WP2-7** — audit/classify every processor and add the alpha coverage guard.
