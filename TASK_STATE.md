@@ -978,4 +978,52 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-Next task: **WP3-2** — make conversions domain-aware and remove implicit stretching.
+* **WP3-2 (`fdf76e1`) — domain-aware conversions and removal of implicit stretching** — the conversion
+  API is pinned to `to_image(value, context, domain=None, *, fit=False)` / `to_mask` / `to_scalar` /
+  `to_vector(value, context, channels=3, domain=None, *, fit=False)`: without `fit` an existing spatial
+  value keeps its own shape (no implicit stretching to the source canvas), `fit=True` resamples it
+  explicitly to `domain` (or the context), and constants (`None`/scalar/colour) broadcast to `domain` or
+  the context. New helpers `_spatial_shape` and `_conversion_target`, plus
+  `resolve_domain(policy, inputs, context, supplied=None)` implementing the pinned precedence (generator /
+  data → context; explicit → `supplied`; combine → the declared `domain_input` socket's spatial shape,
+  else context + a recorded diagnostic; inherit → the first spatial input's shape, then the declared
+  socket, then context) — exported from `nodes.__all__` and `fractalchemy.compositor`. `EvalContext`
+  gains the lightweight `diagnostics: list[str] | None` sink and `record_diagnostic()` (the structured
+  `EvaluationDiagnostic` / `EvaluationError` and the strict evaluator arrive in WP3-7). `process_node`
+  records a diagnostic when a required primary input is missing (naming the kind; the processor still
+  runs and the absent socket converts to transparent zeros at the context domain), never coerces outputs
+  back to context dims, and validates outputs — IMAGE must be non-empty `(H, W, 4)`, MASK non-empty 2-D,
+  else `ValueError` naming kind/socket/shape. A family-level migration checklist comment groups every
+  processor (source/generators, pointwise, spatial, explicit geometry, combine, mask/channel utilities,
+  data-only) and names how each calls the new API; WP3-3–WP3-5 implement the families. Targeted
+  call-site fixes (all marked as transitions): `color_ramp` fits its scalar input to the context
+  explicitly (generator rule); `combine_rgb`/`combine_rgba`/`combine_hsva` fit their channel planes to
+  the context exactly as before WP3; `copy_alpha`/`copy_rgb`/`set_alpha`/`despill`/`edge_extend`/
+  `holdout`/`mask_mix` align their optional aux plane to the primary image's own domain (the kind's
+  declared `domain_input`); `displace`/`stmap` align the vector field to the image's domain.
+  `_fit_shape` accepts size-1 constants (numpy-2 `float()` guard) with its frozen bilinear-zoom +
+  top-left crop/pad contract unchanged. `docs/compositor.md` documents the explicit raster-domain
+  semantics.
+
+Test/fixture updates: `tests/test_compositor_domain.py` gains the eight pinned WP3-2 tests (own-shape
+pass-through + `fit=True` reference resample; colour/mask/scalar/vector broadcast to the supplied domain
+without context fallback; `to_mask` alpha at the resolved domain; the full `resolve_domain` precedence
+matrix incl. the missing-declared-socket diagnostic; missing primary → context-domain zeros + one
+naming diagnostic; no output coercion incl. the crop `(4, 4, 4)` conversion boundary; bad-output
+validation for `(3, 5, 3)` / `(0, 5, 4)` images and a 1-D mask; the legacy `_fit_shape`/`_resized`
+scipy reference).
+
+### Verification (WP3-2)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py    # 13 passed (5 WP3-1 + 8 WP3-2)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 393 passed, 6 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/    # 2994 passed, 6 skipped, 4 failed
+# the 4 failures (test_fragments_engine snapshot/compile, test_variations GLSL waves4/waves42) are
+# pre-existing on the branch — confirmed identical with the WP3-2 changes stashed
+.venv/bin/ruff check .    # All checks passed!
+```
+
+Next task: **WP3-3** — migrate explicit geometry processors and validate their dimensions.
