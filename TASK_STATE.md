@@ -942,3 +942,40 @@ Porter-Duff formula references match; opaque grading/compositing regressions are
 duplicate-premultiply checks pass.
 
 Next task: **WP3-1** — declare domain-policy metadata for every node kind.
+
+## Compositor WP3 — real raster domains for dimension-changing nodes (in progress)
+
+Branch `compositor`, tasks from `plans/compositor-tasks.md` against the pinned contract in
+`plans/compositor-tests.md`. Every value array owns its shape; `EvalContext.width/height` is only the
+source/reference domain. Completed tasks:
+
+* **WP3-1 (`16646ee`) — domain-policy metadata for every node kind** — `nodes.py` adds the frozen
+  `DomainPolicy(policy, domain_input=None, fit_aux_inputs=False)` dataclass, `DOMAIN_POLICY_KINDS`,
+  `DOMAIN_POLICIES` covering all 144 `NODE_KINDS`, `domain_policy(kind)` (raises `KeyError` for an unknown
+  kind) and the `domain_coverage_problems` guard; all are exported from `nodes.__all__` and
+  `fractalchemy.compositor`. Pinned families: generator 17 (sources, procedural generators, mask generators,
+  `value`/`time` at the reference resolution — `read_image` intentionally included), explicit 6 (`crop`,
+  `resize`, `reformat`, `rotate90`, `tile`, `border_extend`), data 1 (`viewer`), combine 38 (each naming an
+  existing `domain_input` socket: `mix`/`alpha_over`/`alpha_under`/`porter_duff`/`key_mix`/`light_wrap`/
+  `premultiplied_merge` → `bg`, `merge`/`dissolve`/`difference` → `b`, etc.; `fit_aux_inputs=True` for the 33
+  pinned spatial combines, `False` for `math`/`scalar_mix`/`compare`/`switch`/`switch_data`), and inherit 82
+  (everything else, pinned explicitly so a newly added kind is reported unclassified rather than silently
+  inheriting). No processor behaviour, node spec, parameter default or serialisation changes.
+
+Test/fixture updates: new `tests/test_compositor_domain.py` with the five pinned WP3-1 tests (dataclass
+defaults + unknown-kind `KeyError`; coverage/validity over every kind incl. the synthetic-unclassified and
+monkeypatched negative cases; exact pinned family / `domain_input` / `fit_aux_inputs` tables; the frozen
+pre-WP3 serialisation of `CompositorGraph.default()` plus unchanged `crop`/`resize`/`mix` specs; and
+representative processors — `exposure`, `crop`, `color`, `mix` — still running unchanged).
+
+### Verification (WP3-1)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py    # 5 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 385 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+Next task: **WP3-2** — make conversions domain-aware and remove implicit stretching.

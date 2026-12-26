@@ -4,7 +4,7 @@ Source plan: `/home/stan/.opencode/plan/compositor-tasks.md` (59 tasks, decision
 Scope: test specification only. No repository files are modified by this document. Every task WP1-1 … WP8-5 has an explicit entry below with test files, pytest names, fixtures/helpers, exact inputs, observable assertions and tolerances, deterministic UI/async seams, negative/regression cases, and pinned-test update notes.
 
 Status: reviewed and complete; every contract is pinned for all 59 tasks with deterministic seams, exact numeric/metadata expectations, and regression coverage; ready for implementation.
-Implementation status: WP1-1–WP1-6 and WP2-1–WP2-8 are implemented and verified against this specification (see the progress ledger in `plans/compositor-tasks.md` and evidence in `TASK_STATE.md`). Remaining contracts apply from WP3-1 onward; the pinned contract text below is unchanged.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8 and WP3-1 are implemented and verified against this specification (see the progress ledger in `plans/compositor-tasks.md` and evidence in `TASK_STATE.md`). Remaining contracts apply from WP3-2 onward; the pinned contract text below is unchanged.
 
 Status key:
 - **New file** — created by the owning task.

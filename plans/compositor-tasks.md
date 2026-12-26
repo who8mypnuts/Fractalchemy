@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6 and WP2-1–WP2-8 are complete, tested and pushed on branch `compositor`; WP3-1 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8 and WP3-1 are complete, tested and pushed on branch `compositor`; WP3-2 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -25,7 +25,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP2-6 — explicit straight-alpha Porter-Duff modes | Completed | `88e3022` |
 | WP2-7 — alpha classification and coverage guard | Completed | `af97b3a` |
 | WP2-8 — alpha contract docs and appearance notes | Completed | `444d485` |
-| Remaining tasks (WP3-1 onward) | Pending | — |
+| WP3-1 — domain-policy metadata for every node kind | Completed | `16646ee` |
+| Remaining tasks (WP3-2 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
