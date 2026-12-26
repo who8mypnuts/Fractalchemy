@@ -774,6 +774,108 @@ def alpha_coverage_problems(kinds) -> list[str]:
     return problems
 
 
+# --- WP3 domain policies ------------------------------------------------------------------------------------------
+# Every node kind declares which raster domain its outputs live on, so WP3-2..WP3-7 can stop coercing values to the
+# source canvas.  The sets are deliberately explicit with no "everything else" fallback at build time: adding a kind
+# to `_DEFINITIONS` without a declaration here leaves `DOMAIN_POLICIES` short of `set(NODE_KINDS)`, which the
+# coverage guard (`domain_coverage_problems`) and its test report instead of silently defaulting it to inherit.
+@dataclass(frozen=True)
+class DomainPolicy:
+    """Which raster domain a node kind owns or produces (the WP3 domain contract).
+
+    Attributes:
+        policy: One of ``inherit`` (keep the primary input's domain), ``generator`` (the reference / context
+            domain), ``explicit`` (the processor chooses its output dimensions), ``combine`` (a declared input
+            socket owns the domain) or ``data`` (boundary-only, no spatial image output).
+        domain_input: For ``combine``, the key of the input socket whose array shape owns the output domain.
+        fit_aux_inputs: Whether the combine resamples its other spatial inputs to the resolved domain.
+    """
+    policy: str
+    domain_input: str | None = None
+    fit_aux_inputs: bool = False
+
+
+DOMAIN_POLICY_KINDS = frozenset({"inherit", "generator", "explicit", "combine", "data"})
+
+# Generators render at the reference (source / project) domain no matter what they are wired to.
+_DOMAIN_GENERATORS = frozenset({
+    "input", "color", "gradient", "checker", "grid", "noise", "voronoi", "wave", "bricks", "shape", "read_image",
+    "constant_mask", "noise_mask", "time", "rectangle_mask", "ellipse_mask", "value",
+})
+# Explicit geometry picks its output dimensions from its own parameters.
+_DOMAIN_EXPLICIT = frozenset({"crop", "resize", "reformat", "rotate90", "tile", "border_extend"})
+# Boundary-only kinds with no spatial image output.
+_DOMAIN_DATA = frozenset({"viewer"})
+# Multi-input kinds: kind -> the input socket whose array shape owns the output domain.
+_DOMAIN_COMBINE_INPUTS: dict[str, str] = {
+    "copy_alpha": "input", "copy_rgb": "input", "set_alpha": "input", "displace": "input", "stmap": "input",
+    "defocus": "input", "channel_boolean": "input", "combine_rgba": "r", "combine_rgb": "r", "combine_hsva": "h",
+    "combine_pass": "r", "mix": "bg", "merge": "b", "alpha_over": "bg", "alpha_under": "bg", "porter_duff": "bg",
+    "key_mix": "bg", "z_combine": "image_a", "depth_merge": "image_a", "dissolve": "b", "difference": "b",
+    "light_wrap": "bg", "drop_shadow": "input", "stroke": "input", "texture_overlay": "input",
+    "premultiplied_merge": "bg", "mask_combine": "a", "chroma_key": "input", "difference_key": "input",
+    "despill": "input", "edge_extend": "input", "holdout": "input", "mask_mix": "input", "switch": "input1",
+    "math": "input", "scalar_mix": "input", "compare": "input", "switch_data": "input1",
+}
+# Combine kinds whose auxiliary spatial inputs are resampled to the resolved domain.  The scalar-only utilities
+# (`math`, `scalar_mix`, `compare`) and the index switches (`switch`, `switch_data`) never fit auxiliary inputs.
+_DOMAIN_FIT_AUX = frozenset({
+    "mix", "merge", "alpha_over", "alpha_under", "porter_duff", "key_mix", "z_combine", "depth_merge", "dissolve",
+    "difference", "light_wrap", "drop_shadow", "stroke", "texture_overlay", "premultiplied_merge", "mask_combine",
+    "chroma_key", "difference_key", "despill", "mask_mix", "holdout", "edge_extend", "displace", "stmap", "defocus",
+    "channel_boolean", "combine_rgba", "combine_rgb", "combine_hsva", "combine_pass", "copy_alpha", "copy_rgb",
+    "set_alpha",
+})
+# Everything else keeps the domain of its primary input.
+_DOMAIN_INHERIT = frozenset({
+    "color_ramp",
+    "exposure", "gamma", "contrast", "saturation", "brightness", "levels", "curves", "hue_saturation", "hue_shift",
+    "color_balance", "white_balance", "cdl", "channel_mixer", "invert", "posterize", "threshold", "solarize", "tint",
+    "vibrance", "split_toning", "desaturate", "gradient_map", "clamp", "tonemap", "color_space", "false_color",
+    "bleach_bypass", "color_suppress",
+    "separate_rgba", "separate_rgb", "separate_hsva", "shuffle", "alpha_from_luma", "invert_alpha", "premultiply",
+    "unpremultiply", "set_channel", "extract_pass", "alpha_threshold",
+    "transform", "corner_pin", "mirror", "offset_wrap", "shear", "polar", "kaleidoscope", "twirl", "ripple",
+    "lens_distortion",
+    "blur", "box_blur", "median", "bilateral", "motion_blur", "directional_blur", "zoom_blur", "radial_blur", "glow",
+    "fog_glow", "streaks", "high_pass", "low_pass", "sharpen", "edge_detect", "emboss", "erode", "dilate", "open",
+    "close", "denoise", "pixelate", "diffusion",
+    "mask_blur", "mask_levels", "luma_key", "spill_suppress", "matte_cleanup", "alpha_matte", "matte_from_depth",
+    "map_range", "scalar_clamp",
+})
+
+DOMAIN_POLICIES: dict[str, DomainPolicy] = {
+    **{kind: DomainPolicy("generator") for kind in _DOMAIN_GENERATORS},
+    **{kind: DomainPolicy("explicit") for kind in _DOMAIN_EXPLICIT},
+    **{kind: DomainPolicy("data") for kind in _DOMAIN_DATA},
+    **{kind: DomainPolicy("combine", socket, kind in _DOMAIN_FIT_AUX)
+       for kind, socket in _DOMAIN_COMBINE_INPUTS.items()},
+    **{kind: DomainPolicy("inherit") for kind in _DOMAIN_INHERIT},
+}
+
+
+def domain_policy(kind: str) -> DomainPolicy:
+    """The domain declaration of `kind`; an unknown kind raises `KeyError` (no silent default)."""
+    return DOMAIN_POLICIES[kind]
+
+
+def domain_coverage_problems(kinds) -> list[str]:
+    """Every kind in `kinds` that lacks a policy, names an unknown policy, or (for combine) a bad domain socket."""
+    problems: list[str] = []
+    for kind in kinds:
+        declaration = DOMAIN_POLICIES.get(kind)
+        if declaration is None:
+            problems.append(f"{kind}: unclassified")
+            continue
+        if declaration.policy not in DOMAIN_POLICY_KINDS:
+            problems.append(f"{kind}: unknown policy {declaration.policy!r}")
+        elif declaration.policy == "combine":
+            spec = NODE_KINDS.get(kind)
+            if spec is not None and declaration.domain_input not in {socket.key for socket in spec.inputs}:
+                problems.append(f"{kind}: unknown domain_input {declaration.domain_input!r}")
+    return problems
+
+
 def default_params(kind: str) -> dict[str, Any]:
     """The parameters of a fresh node of `kind` (an empty dict for input / viewer)."""
     spec = NODE_KINDS.get(kind)
@@ -2981,7 +3083,8 @@ def process(kind: str, pixels: np.ndarray, params: dict[str, Any]) -> np.ndarray
 
 
 __all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "ALPHA_CATEGORIES", "ALPHA_CLASSIFICATIONS",
-           "alpha_category", "alpha_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
+           "alpha_category", "alpha_coverage_problems", "DOMAIN_POLICIES", "DOMAIN_POLICY_KINDS", "DomainPolicy",
+           "domain_policy", "domain_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
            "Value", "EvalContext", "default_params", "process", "process_node", "image_value", "mask_value",
            "scalar_value", "depth_value", "vector_value", "colour_value", "to_image", "to_mask", "to_scalar",
            "to_vector", "parse_colour", "REC709", "BLEND_MODES"]
