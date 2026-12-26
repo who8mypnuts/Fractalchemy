@@ -892,17 +892,30 @@ class Value:
 
 @dataclass
 class EvalContext:
-    """What processors know about the evaluation: the working resolution and the source."""
+    """What processors know about the evaluation: the working resolution and the source.
+
+    ``diagnostics`` is the lightweight non-fatal sink: conversion / domain helpers and ``process_node``
+    record messages here (a missing primary input, a missing combine domain socket, …) without raising.
+    The structured ``EvaluationDiagnostic`` model and the strict evaluator that turn these into
+    ``EvaluationError`` are introduced later (WP3-7); WP3 only appends plain strings.
+    """
     width: int
     height: int
     source_path: str = ""
     frame: int = 0
     images: dict[str, np.ndarray] | None = None
+    diagnostics: list[str] | None = None
 
     def image_cache(self) -> dict[str, np.ndarray]:
         if self.images is None:
             self.images = {}
         return self.images
+
+    def record_diagnostic(self, message: str) -> None:
+        """Append one non-fatal diagnostic message to the context sink."""
+        if self.diagnostics is None:
+            self.diagnostics = []
+        self.diagnostics.append(message)
 
 
 def image_value(array: np.ndarray) -> Value:
@@ -954,7 +967,12 @@ def _fit_shape(plane: np.ndarray, height: int, width: int) -> np.ndarray:
     if plane.shape == (height, width):
         return plane
     if plane.ndim != 2:
-        plane = plane.reshape(plane.shape[0], plane.shape[1]) if plane.ndim > 1 else np.full((height, width), float(plane))
+        if plane.ndim > 1:
+            plane = plane.reshape(plane.shape[0], plane.shape[1])
+        else:
+            # A size-1 constant (0-d or `(1,)`) fills the target; `float()` rejects ndim>0 arrays.
+            constant = float(plane.item()) if plane.size == 1 else float(plane)
+            plane = np.full((height, width), constant)
     zoom_y = height / max(1, plane.shape[0])
     zoom_x = width / max(1, plane.shape[1])
     if abs(zoom_y - 1.0) > 1e-6 or abs(zoom_x - 1.0) > 1e-6:
@@ -980,14 +998,50 @@ def _fit_channels(array: np.ndarray, height: int, width: int, channels: int) -> 
     return out
 
 
-def to_image(value: Value | None, context: EvalContext) -> np.ndarray:
-    """Coerce any value into a (H, W, 4) image at the working resolution."""
-    height, width = context.height, context.width
+def _spatial_shape(value: Value | None) -> tuple[int, int] | None:
+    """The ``(height, width)`` of a value when it carries a non-empty spatial array, else ``None``."""
+    if value is None:
+        return None
+    array = np.asarray(value.array)
+    if array.ndim >= 2 and array.shape[0] > 0 and array.shape[1] > 0:
+        return (int(array.shape[0]), int(array.shape[1]))
+    return None
+
+
+def _conversion_target(value: Value | None, context: EvalContext, domain: tuple[int, int] | None,
+                       fit: bool) -> tuple[int, int]:
+    """Resolve the ``(height, width)`` target of one conversion (the WP3-2 pinned semantics).
+
+    * An existing spatial value (any non-empty 2-D / 3-D array) keeps its own shape unless ``fit=True``
+      asks for an explicit resample; with ``fit=True`` it resamples to ``domain`` (or to the context when
+      no domain is supplied).  This removes the implicit stretching to the source canvas.
+    * Constants — ``None``, scalars and colours without a spatial array — broadcast to ``domain`` when one
+      is supplied, otherwise to the context (source / reference) resolution.
+    """
+    if domain is not None:
+        target = (int(domain[0]), int(domain[1]))
+    else:
+        target = (context.height, context.width)
+    shape = _spatial_shape(value)
+    if shape is not None and not fit:
+        return shape
+    return target
+
+
+def to_image(value: Value | None, context: EvalContext, domain: tuple[int, int] | None = None, *,
+             fit: bool = False) -> np.ndarray:
+    """Coerce any value into a ``(H, W, 4)`` image.
+
+    Without ``fit`` an existing image keeps its own shape (no implicit stretching to the source canvas);
+    ``fit=True`` resamples it to ``domain`` (the context when no domain is supplied).  ``None`` and colour /
+    scalar constants broadcast to ``domain`` or the context resolution.
+    """
+    height, width = _conversion_target(value, context, domain, fit)
     if value is None:
         return np.zeros((height, width, 4), dtype=np.float32)
     if value.type is SocketType.IMAGE:
         array = np.asarray(value.array, dtype=np.float32)
-        if array.shape == (height, width, 4) and array.dtype == np.float32:
+        if array.ndim == 3 and array.shape == (height, width, 4):
             return array
         return _fit_channels(array, height, width, 4)
     if value.type is SocketType.COLOR:
@@ -1001,21 +1055,33 @@ def to_image(value: Value | None, context: EvalContext) -> np.ndarray:
     return np.stack([plane, plane, plane, np.ones_like(plane)], axis=-1)
 
 
-def to_mask(value: Value | None, context: EvalContext) -> np.ndarray:
-    """Coerce a value into a (H, W) matte at the working resolution."""
-    height, width = context.height, context.width
+def to_mask(value: Value | None, context: EvalContext, domain: tuple[int, int] | None = None, *,
+            fit: bool = False) -> np.ndarray:
+    """Coerce a value into a ``(H, W)`` matte.
+
+    From an image the matte is its alpha channel — a single plane, no premultiply — at the resolved domain.
+    Masks and other spatial fields keep their own shape unless ``fit=True`` resamples them to ``domain``;
+    constants broadcast to ``domain`` or the context.
+    """
+    height, width = _conversion_target(value, context, domain, fit)
     if value is None:
         return np.zeros((height, width), dtype=np.float32)
     if value.type is SocketType.IMAGE:
         return _fit_shape(np.asarray(value.array)[..., 3], height, width)
     if value.type is SocketType.COLOR:
         return np.full((height, width), float(np.asarray(value.array)[3]), dtype=np.float32)
-    return to_scalar(value, context)
+    return to_scalar(value, context, domain, fit=fit)
 
 
-def to_scalar(value: Value | None, context: EvalContext) -> np.ndarray:
-    """Coerce a value into a (H, W) scalar field at the working resolution."""
-    height, width = context.height, context.width
+def to_scalar(value: Value | None, context: EvalContext, domain: tuple[int, int] | None = None, *,
+              fit: bool = False) -> np.ndarray:
+    """Coerce a value into a ``(H, W)`` scalar field.
+
+    Images reduce to Rec.709 luma, colours to their luma and vectors to their magnitude.  Spatial fields
+    keep their own shape unless ``fit=True`` resamples them to ``domain``; constants broadcast to ``domain``
+    or the context.
+    """
+    height, width = _conversion_target(value, context, domain, fit)
     if value is None:
         return np.zeros((height, width), dtype=np.float32)
     array = np.asarray(value.array, dtype=np.float32)
@@ -1030,22 +1096,109 @@ def to_scalar(value: Value | None, context: EvalContext) -> np.ndarray:
     return _fit_shape(array, height, width)
 
 
-def to_vector(value: Value | None, context: EvalContext, channels: int = 3) -> np.ndarray:
-    """Coerce a value into a (H, W, channels) vector field."""
-    height, width = context.height, context.width
+def to_vector(value: Value | None, context: EvalContext, channels: int = 3,
+              domain: tuple[int, int] | None = None, *, fit: bool = False) -> np.ndarray:
+    """Coerce a value into a ``(H, W, channels)`` vector field.
+
+    Vector and image values keep their spatial shape unless ``fit=True`` resamples them to ``domain``; the
+    channel count is always normalised to ``channels``.  Scalars broadcast to ``domain`` or the context.
+    """
+    height, width = _conversion_target(value, context, domain, fit)
     if value is None:
         return np.zeros((height, width, channels), dtype=np.float32)
-    if value.type is SocketType.VECTOR:
+    if value.type is SocketType.VECTOR or value.type is SocketType.IMAGE:
         return _fit_channels(value.array, height, width, channels)
-    if value.type is SocketType.IMAGE:
-        return _fit_channels(value.array, height, width, channels)
-    plane = to_scalar(value, context)
+    plane = to_scalar(value, context, domain, fit=fit)
     return np.repeat(plane[..., None], channels, axis=-1)
 
 
 def _resized(plane: np.ndarray, height: int, width: int) -> np.ndarray:
     """Bilinear resize of one plane (exported for tests)."""
     return _fit_shape(plane, height, width)
+
+
+# --- processor migration checklist (WP3-2; the families are migrated in WP3-3..WP3-5) ---------------------------
+# Every processor reaches pixels only through the conversions above.  How each family uses the new API:
+#
+# * source / generators (`input`, `color`, `gradient`, `checker`, `grid`, `noise`, `voronoi`, `wave`,
+#   `bricks`, `shape`, `read_image`, `constant_mask`, `noise_mask`, `time`, `rectangle_mask`,
+#   `ellipse_mask`, `value`): build arrays at the context (reference) resolution from `context.height` /
+#   `context.width`; they never convert an upstream image.  `_read_image` resamples through `_fit_channels`
+#   into the context domain (WP3-4 keeps this rule).
+# * pointwise grades (`exposure`, `gamma`, `brightness`, `contrast`, `saturation`, ...): call
+#   `to_image(inputs["input"], context)` — under the WP3-2 default (`fit=False`) the value keeps its own
+#   shape, so a grade no longer stretches a resized input back to the source canvas.  No further change.
+# * spatial filters (`blur`, `mask_blur`, `sharpen`, `emboss`, ...): same as pointwise for the primary
+#   image; optional matte / mask sockets pass through `to_mask`, and align them with
+#   `to_mask(socket, context, domain=(image.shape[0], image.shape[1]), fit=True)` when they must match a
+#   differently sized primary (WP3-3 audit; masks stay 2-D).
+# * explicit geometry (`crop`, `resize`, `reformat`, `rotate90`, `tile`, `border_extend`): resolve the
+#   input at its own shape, compute the output shape explicitly, and resample only through `_fit_shape` /
+#   `_fit_channels` (WP3-3 adds the `MAX_IMAGE_DIMENSION` guard and alpha-safe resizing).
+# * combine / multi-input (`mix`, `merge`, `alpha_over`, `porter_duff`, `mask_combine`, `combine_*`,
+#   `switch`, `math`, ...): resolve the output domain with `resolve_domain(domain_policy(kind), inputs,
+#   context)`, resample auxiliary image sockets with `to_image(aux, context, domain, fit=True)` when the
+#   policy sets `fit_aux_inputs`, and broadcast masks / scalars / colours to the resolved domain (WP3-5).
+# * mask / channel utilities (`copy_alpha`, `copy_rgb`, `set_alpha`, `separate_*`, `combine_pass`, ...):
+#   convert with `to_mask` / `to_scalar` / `to_vector` at the resolved domain; a mask never gains a
+#   trailing channel axis (WP3-5).
+# * data-only (`viewer`): no processor runs at evaluation; the display edge converts in
+#   `evaluate.viewer_image` (WP3-6 makes viewers / save honour the actual output dimensions).
+
+
+def _ordered_input_keys(kind: str | None, inputs: dict[str, Value]) -> list[str]:
+    """Input socket keys in declaration order, followed by any extra keys in insertion order."""
+    spec = NODE_KINDS.get(kind) if kind is not None else None
+    keys = [socket.key for socket in spec.inputs] if spec is not None else []
+    keys.extend(key for key in inputs if key not in keys)
+    return keys
+
+
+def resolve_domain(policy: DomainPolicy | str, inputs: dict[str, Value], context: EvalContext,
+                   supplied: tuple[int, int] | None = None) -> tuple[int, int]:
+    """Resolve the ``(height, width)`` raster domain a node owns or produces.
+
+    ``policy`` is either a node-kind string or its :class:`DomainPolicy` declaration.  Pinned precedence:
+
+    * ``generator`` / ``data``: the context (source / reference) resolution — generators never read
+      upstream shapes.
+    * ``explicit``: the ``supplied`` domain (the processor chooses its own output shape); the context is
+      the fallback when nothing is supplied.
+    * ``combine``: the spatial shape of the declared ``domain_input`` socket; when that socket is absent
+      or carries no spatial array, the context is used and a diagnostic is recorded on ``context``.
+    * ``inherit``: the primary / declared input's own spatial shape (the first input with a spatial value,
+      in socket-declaration order), then the declared combine socket, then the context.
+    """
+    kind = policy if isinstance(policy, str) else None
+    declaration = domain_policy(kind) if kind is not None else policy
+    name = kind if kind is not None else "node"
+
+    if declaration.policy in ("generator", "data"):
+        return (context.height, context.width)
+
+    if declaration.policy == "explicit":
+        if supplied is not None:
+            return (int(supplied[0]), int(supplied[1]))
+        return (context.height, context.width)
+
+    if declaration.policy == "combine":
+        shape = _spatial_shape(inputs.get(declaration.domain_input)) if declaration.domain_input else None
+        if shape is not None:
+            return shape
+        context.record_diagnostic(f"node '{name}': combine domain input '{declaration.domain_input}' is "
+                                  f"missing; falling back to the context domain "
+                                  f"({context.height}, {context.width})")
+        return (context.height, context.width)
+
+    for key in _ordered_input_keys(kind, inputs):
+        shape = _spatial_shape(inputs.get(key))
+        if shape is not None:
+            return shape
+    if declaration.domain_input is not None:
+        shape = _spatial_shape(inputs.get(declaration.domain_input))
+        if shape is not None:
+            return shape
+    return (context.height, context.width)
 
 
 def _smoothstep(edge0: float, edge1: float, values: np.ndarray) -> np.ndarray:
@@ -1649,15 +1802,18 @@ def _separate_rgb(inputs, params, context):
 
 @_processor("combine_rgba")
 def _combine_rgba(inputs, params, context):
-    channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
-    alpha = to_scalar(inputs.get("a"), context) if inputs.get("a") is not None else np.ones(
+    # Transition (WP3-2): the channel planes keep their own shapes, so they are explicitly fitted to the
+    # context here exactly as before; WP3-5 resolves the declared domain ("r") and fits aux inputs to it.
+    channels = [to_scalar(inputs.get(key), context, fit=True) for key in ("r", "g", "b")]
+    alpha = to_scalar(inputs.get("a"), context, fit=True) if inputs.get("a") is not None else np.ones(
         (context.height, context.width), np.float32)
     return {"output": image_value(_zero_unsafe_rgb(np.stack([*channels, alpha], axis=-1)))}
 
 
 @_processor("combine_rgb")
 def _combine_rgb(inputs, params, context):
-    channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
+    # Transition (WP3-2): as `_combine_rgba`; WP3-5 resolves the declared domain ("r").
+    channels = [to_scalar(inputs.get(key), context, fit=True) for key in ("r", "g", "b")]
     alpha = np.ones((context.height, context.width), np.float32)
     return {"output": image_value(_zero_unsafe_rgb(np.stack([*channels, alpha], axis=-1)))}
 
@@ -1672,9 +1828,10 @@ def _separate_hsva(inputs, params, context):
 
 @_processor("combine_hsva")
 def _combine_hsva(inputs, params, context):
-    hsv = np.stack([to_scalar(inputs.get("h"), context), to_scalar(inputs.get("s"), context),
-                    to_scalar(inputs.get("v"), context)], axis=-1)
-    alpha = to_scalar(inputs.get("a"), context) if inputs.get("a") is not None else np.ones(
+    # Transition (WP3-2): as `_combine_rgba`; WP3-5 resolves the declared domain ("h").
+    hsv = np.stack([to_scalar(inputs.get("h"), context, fit=True), to_scalar(inputs.get("s"), context, fit=True),
+                    to_scalar(inputs.get("v"), context, fit=True)], axis=-1)
+    alpha = to_scalar(inputs.get("a"), context, fit=True) if inputs.get("a") is not None else np.ones(
         (context.height, context.width), np.float32)
     return {"output": image_value(_zero_unsafe_rgb(
         np.concatenate([_hsv_to_rgb(hsv), alpha[..., None]], axis=-1)))}
@@ -1695,8 +1852,10 @@ def _shuffle(inputs, params, context):
 def _set_alpha(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     alpha = to_mask(inputs.get("mask"), context)
+    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain (this kind's
+    # declared `domain_input`), never to the context; WP3-5 routes it through the combine policy.
     out = image.copy()
-    out[..., 3] = alpha
+    out[..., 3] = _fit_shape(alpha, out.shape[0], out.shape[1])
     return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
@@ -1733,19 +1892,22 @@ def _unpremultiply(inputs, params, context):
 
 @_processor("copy_alpha")
 def _copy_alpha(inputs, params, context):
+    # The source plane is aligned to the primary image's own domain (this kind's declared `domain_input`),
+    # never to the context: the node copies alpha, it does not change resolution.
     image = to_image(inputs.get("input"), context)
     source = to_image(inputs.get("source"), context)
     out = image.copy()
-    out[..., 3] = _fit_shape(source[..., 3], context.height, context.width)
+    out[..., 3] = _fit_shape(source[..., 3], out.shape[0], out.shape[1])
     return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("copy_rgb")
 def _copy_rgb(inputs, params, context):
+    # As `_copy_alpha`: the source channels are aligned to the primary image's own domain.
     image = to_image(inputs.get("input"), context)
     source = to_image(inputs.get("source"), context)
     out = image.copy()
-    out[..., :3] = _fit_channels(source[..., :3], context.height, context.width, 3)
+    out[..., :3] = _fit_channels(source[..., :3], out.shape[0], out.shape[1], 3)
     return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
@@ -2067,9 +2229,11 @@ def _ripple(inputs, params, context):
 @_processor("displace")
 def _displace(inputs, params, context):
     image = to_image(inputs.get("input"), context)
-    vectors = to_vector(inputs.get("vector"), context, 2)
-    amount = float(params.get("amount", 20.0))
     height, width = image.shape[:2]
+    # Transition (WP3-2): the vector field is aligned to the primary image's own domain (this kind's
+    # declared `domain_input`), never to the context; WP3-5 routes it through the combine policy.
+    vectors = to_vector(inputs.get("vector"), context, 2, (height, width), fit=True)
+    amount = float(params.get("amount", 20.0))
     y, x = np.mgrid[0:height, 0:width].astype(np.float32)
     sx = x + vectors[..., 0] * amount
     sy = y + vectors[..., 1] * amount
@@ -2079,8 +2243,9 @@ def _displace(inputs, params, context):
 @_processor("stmap")
 def _stmap(inputs, params, context):
     image = to_image(inputs.get("input"), context)
-    uv = to_vector(inputs.get("vector"), context, 2)
     height, width = image.shape[:2]
+    # Transition (WP3-2): as `_displace`; WP3-5 routes the vector field through the combine policy.
+    uv = to_vector(inputs.get("vector"), context, 2, (height, width), fit=True)
     sx = np.clip(uv[..., 0], 0.0, 1.0) * (width - 1.0)
     sy = np.clip(uv[..., 1], 0.0, 1.0) * (height - 1.0)
     return {"output": image_value(_sample(image, sx.astype(np.float32), sy.astype(np.float32), 1))}
@@ -2725,6 +2890,9 @@ def _despill(inputs, params, context):
     strength = float(params.get("strength", 0.5))
     mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else np.ones(
         (context.height, context.width), np.float32)
+    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
+    # context; WP3-5 routes it through the combine policy.
+    mask = _fit_shape(mask, image.shape[0], image.shape[1])
     out = image.copy()
     green_dominance = out[..., 1] - np.maximum(out[..., 0], out[..., 2])
     reduction = np.clip(green_dominance, 0.0, None) * strength * mask
@@ -2748,7 +2916,9 @@ def _matte_cleanup(inputs, params, context):
 @_processor("edge_extend")
 def _edge_extend(inputs, params, context):
     image = to_image(inputs.get("input"), context)
-    matte = to_mask(inputs.get("mask"), context)
+    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
+    # context; WP3-5 routes it through the combine policy.
+    matte = _fit_shape(to_mask(inputs.get("mask"), context), image.shape[0], image.shape[1])
     blurred = _blur_image(image, max(0.1, float(params.get("radius", 4.0)) / 3.0))
     blend = np.clip(matte, 0.0, 1.0)[..., None]
     out = image * blend + blurred * (1.0 - blend)
@@ -2759,7 +2929,9 @@ def _edge_extend(inputs, params, context):
 @_processor("holdout")
 def _holdout(inputs, params, context):
     image = to_image(inputs.get("input"), context)
-    matte = to_mask(inputs.get("mask"), context)
+    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
+    # context; WP3-5 routes it through the combine policy.
+    matte = _fit_shape(to_mask(inputs.get("mask"), context), image.shape[0], image.shape[1])
     out = image.copy()
     out[..., 3] *= (1.0 - matte)
     return {"output": image_value(_zero_unsafe_rgb(out))}
@@ -2773,7 +2945,9 @@ def _alpha_matte(inputs, params, context):
 @_processor("mask_mix")
 def _mask_mix(inputs, params, context):
     image = to_image(inputs.get("input"), context)
-    matte = to_mask(inputs.get("mask"), context)
+    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
+    # context; WP3-5 routes it through the combine policy.
+    matte = _fit_shape(to_mask(inputs.get("mask"), context), image.shape[0], image.shape[1])
     out = image.copy()
     out[..., 3] *= matte
     return {"output": image_value(_zero_unsafe_rgb(out))}
@@ -2962,7 +3136,9 @@ def _time(inputs, params, context):
 
 @_processor("color_ramp")
 def _color_ramp(inputs, params, context):
-    value = np.clip(to_scalar(inputs.get("input"), context), 0.0, 1.0)[..., None]
+    # A generator builds at the context resolution, so its scalar input is explicitly fitted there (WP3-4
+    # owns the full generator-family audit); other processors keep the conversion's preserve-shape default.
+    value = np.clip(to_scalar(inputs.get("input"), context, fit=True), 0.0, 1.0)[..., None]
     low, high = _colour(params.get("color1", "#000000"))[:3], _colour(params.get("color2", "#ffffff"))[:3]
     image = np.ones((context.height, context.width, 4), dtype=np.float32)
     image[..., :3] = low + (high - low) * value
@@ -3064,11 +3240,50 @@ def _switch_data(inputs, params, context):
 # --- public entry points --------------------------------------------------------------------------------------
 def process_node(kind: str, inputs: dict[str, Value], params: dict[str, Any],
                  context: EvalContext) -> dict[str, Value]:
-    """Run one node's processor on typed inputs and return its typed outputs."""
+    """Run one node's processor on typed inputs and return its typed outputs.
+
+    WP3-2 domain contract:
+
+    * A missing *required* primary input is recorded as a diagnostic on ``context`` (naming the kind); the
+      processor still runs and the absent socket converts to transparent zeros at the context domain.
+    * Outputs are never coerced back to the context resolution: a processor that changes resolution
+      (``crop``, ``resize``, ...) keeps its own output shape.
+    * Every IMAGE output must be a non-empty ``(H, W, 4)`` array and every MASK output a non-empty 2-D
+      array; anything else raises ``ValueError`` naming the kind, the socket and the bad shape.  The
+      structured ``EvaluationError`` wrapper arrives with the strict evaluator in WP3-7.
+    """
     function = _PROCESSORS.get(kind)
     if function is None:
         return {}
-    return function(inputs, params, context)
+    _record_missing_primary(kind, inputs, context)
+    outputs = function(inputs, params, context)
+    _validate_outputs(kind, outputs)
+    return outputs
+
+
+def _record_missing_primary(kind: str, inputs: dict[str, Value], context: EvalContext) -> None:
+    """Record a non-fatal diagnostic when a kind's required first input socket was not supplied."""
+    spec = NODE_KINDS.get(kind)
+    if spec is None or not spec.inputs:
+        return
+    primary = spec.inputs[0]
+    if primary.required and primary.key not in inputs:
+        context.record_diagnostic(f"node '{kind}': primary input '{primary.key}' is missing; "
+                                  "converting it to transparent zeros at the context domain")
+
+
+def _validate_outputs(kind: str, outputs: dict[str, Value]) -> None:
+    """Reject IMAGE / MASK outputs with an empty or wrong-channel shape; never coerce."""
+    for key, value in outputs.items():
+        array = np.asarray(value.array)
+        if value.type is SocketType.IMAGE:
+            if array.ndim != 3 or array.shape[2] != 4 or not array.shape[0] or not array.shape[1]:
+                raise ValueError(f"node '{kind}' socket '{key}': image outputs must be non-empty (H, W, 4) "
+                                 f"arrays, got shape {tuple(array.shape)}")
+        elif value.type is SocketType.MASK:
+            if array.ndim != 2 or not array.shape[0] or not array.shape[1]:
+                raise ValueError(f"node '{kind}' socket '{key}': mask outputs must be non-empty 2-D arrays, "
+                                 f"got shape {tuple(array.shape)}")
 
 
 def process(kind: str, pixels: np.ndarray, params: dict[str, Any]) -> np.ndarray:
@@ -3085,6 +3300,7 @@ def process(kind: str, pixels: np.ndarray, params: dict[str, Any]) -> np.ndarray
 __all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "ALPHA_CATEGORIES", "ALPHA_CLASSIFICATIONS",
            "alpha_category", "alpha_coverage_problems", "DOMAIN_POLICIES", "DOMAIN_POLICY_KINDS", "DomainPolicy",
            "domain_policy", "domain_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
-           "Value", "EvalContext", "default_params", "process", "process_node", "image_value", "mask_value",
+           "Value", "EvalContext", "default_params", "process", "process_node", "resolve_domain", "image_value",
+           "mask_value",
            "scalar_value", "depth_value", "vector_value", "colour_value", "to_image", "to_mask", "to_scalar",
            "to_vector", "parse_colour", "REC709", "BLEND_MODES"]

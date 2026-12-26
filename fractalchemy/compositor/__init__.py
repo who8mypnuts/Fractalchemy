@@ -4,7 +4,8 @@ The Qt window lives in `fractalchemy.ui.compositor`; nothing here imports Qt.  T
 travels through the pipeline is a linear, straight-alpha `(H, W, 4)` float32 image (`images.py`), and
 conversions happen only at the edges: loading (`images.load_image`), display and saving (`evaluate`).
 Nodes additionally exchange typed values (masks, scalar fields, depth, vectors, colours) which
-`nodes.to_image` / `to_mask` / `to_scalar` widen at the edge of an image processor.
+`nodes.to_image` / `to_mask` / `to_scalar` convert at the edge of an image processor; since WP3-2 a
+spatial value keeps its own shape unless the caller asks for an explicit `fit=True` resample.
 """
 
 from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
@@ -19,7 +20,7 @@ from .images import ImageLoadError, LoadedImage, load_image
 from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEND_MODES, DOMAIN_POLICIES,
                     DOMAIN_POLICY_KINDS, DomainPolicy, EvalContext, NODE_KINDS, NodeKind, ParamSpec, SocketSpec,
                     SocketType, Value, alpha_category, alpha_coverage_problems, default_params,
-                    domain_coverage_problems, domain_policy, process, process_node)
+                    domain_coverage_problems, domain_policy, process, process_node, resolve_domain)
 
 __all__ = [
     "CompositorDocument",
@@ -61,6 +62,7 @@ __all__ = [
     "default_params",
     "process",
     "process_node",
+    "resolve_domain",
     "evaluate",
     "evaluate_all",
     "GraphEvaluator",

@@ -91,6 +91,15 @@ the working image stays at full resolution (4K float RGBA is ≈ 256 MB — the 
 Generators (Ramp, Checker, Noise, Shape …) use the source / project resolution passed in the evaluation context, so a
 generator feeding an Output is the size of the render.
 
+Raster domains are explicit (WP3-2): every value keeps its own `(H, W)` through the node conversions — a crop or
+resize output stays at its own dimensions downstream instead of being stretched back to the source canvas. The
+conversion helpers (`nodes.to_image` / `to_mask` / `to_scalar` / `to_vector`) take an optional `domain=(height,
+width)` and resample only on an explicit `fit=True`; `resolve_domain` implements the per-kind precedence (generators
+and the Output node use the context resolution, explicit geometry supplies its own output shape, combine nodes follow
+their declared domain socket, recording a diagnostic when it is missing); `process_node` never coerces outputs back to
+the context, validates image / mask output shapes and channels, and records a diagnostic on the context when a
+required primary input is absent.
+
 ## Image contract and alpha
 
 Every `Value` travelling between processors is a **linear, straight-alpha `(H, W, 4)` float32 image** (or a typed

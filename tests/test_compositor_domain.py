@@ -1,19 +1,25 @@
-"""WP3: real raster domains — the domain-policy metadata seam (WP3-1).
+"""WP3: real raster domains — the domain-policy metadata seam (WP3-1) and domain-aware conversions (WP3-2).
 
-WP3-1 only declares which raster domain every node kind owns or produces; no processor behaviour changes here.
-WP3-2..WP3-7 build on these declarations to remove implicit stretching to the source canvas.
+WP3-1 only declares which raster domain every node kind owns or produces; no processor behaviour changes
+there.  WP3-2 pins the conversion contract: spatial values keep their own shape unless an explicit
+``fit=True`` resamples them, ``resolve_domain`` implements the precedence matrix, and ``process_node``
+records missing-primary diagnostics, validates output shapes and never coerces outputs back to the
+context.  WP3-3..WP3-7 build on these seams to remove implicit stretching to the source canvas.
 """
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy import ndimage
 
 import fractalchemy.compositor as compositor
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.graph import CompositorGraph
-from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, NODE_KINDS, DomainPolicy, EvalContext, default_params,
-                                           domain_policy, image_value, process_node)
+from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, NODE_KINDS, DomainPolicy, EvalContext, _fit_shape,
+                                           _resized, colour_value, default_params, domain_policy, image_value,
+                                           mask_value, process_node, resolve_domain, scalar_value, to_image,
+                                           to_mask, to_scalar, to_vector, vector_value)
 
 # The pinned family sets (plans/compositor-tests.md, WP3-1).
 GENERATOR_KINDS = frozenset({
@@ -188,3 +194,167 @@ def test_processors_still_run_without_metadata():
     background[..., 3] = 1.0
     mixed = eval_processor("mix", {"fg": image_value(image), "bg": image_value(background)}, {}, context)
     np.testing.assert_array_equal(mixed["output"], image)               # source-over with an opaque foreground
+
+
+# --- WP3-2: domain-aware conversions ------------------------------------------------------------------------------
+def test_to_image_keeps_its_own_shape_without_fit():
+    """An existing image is passed through unchanged; only `fit=True` resamples to an explicit domain."""
+    image = np.zeros((5, 9, 4), dtype=np.float32)
+    image[..., :3] = np.linspace(0.0, 1.0, 9, dtype=np.float32)[None, :, None]
+    image[..., 3] = np.linspace(0.25, 0.75, 5, dtype=np.float32)[:, None]
+    context = EvalContext(20, 12)                                       # W=20, H=12 — deliberately unrelated
+
+    kept = to_image(image_value(image), context)
+    assert kept.shape == (5, 9, 4) and kept.dtype == np.float32
+    np.testing.assert_array_equal(kept, image)                          # no resize, no crop
+    np.testing.assert_array_equal(to_image(image_value(image), context, domain=(5, 9)), image)
+
+    fitted = to_image(image_value(image), context, domain=(10, 18), fit=True)
+    assert fitted.shape == (10, 18, 4) and fitted.dtype == np.float32
+    reference = np.stack([_fit_shape(image[..., channel], 10, 18) for channel in range(4)], axis=-1)
+    np.testing.assert_allclose(fitted, reference, rtol=1e-4, atol=1e-5)
+
+
+def test_colour_mask_scalar_vector_broadcast_to_domain():
+    """Constants broadcast to the requested domain (never falling back to the context); fields stay exact."""
+    context = EvalContext(20, 12)
+
+    colour = to_image(colour_value(np.array([0.25, 0.5, 0.75, 0.5], dtype=np.float32)), context, domain=(4, 6))
+    assert colour.shape == (4, 6, 4)
+    expected = np.tile(np.array([0.25, 0.5, 0.75, 0.5], dtype=np.float32), (4, 6, 1))
+    np.testing.assert_allclose(colour, expected, rtol=0, atol=1e-6)     # every pixel is the constant
+
+    matte = np.arange(21, dtype=np.float32).reshape(3, 7)
+    exact = to_mask(mask_value(matte), context, domain=(3, 7))
+    assert exact.ndim == 2 and exact.shape == (3, 7)                    # a mask never gains a channel axis
+    np.testing.assert_array_equal(exact, matte)
+
+    scalar = to_scalar(scalar_value(np.float32(0.25)), context, domain=(4, 6))
+    assert scalar.shape == (4, 6)
+    np.testing.assert_allclose(scalar, 0.25, rtol=0, atol=1e-6)
+
+    fitted = to_scalar(mask_value(matte), context, domain=(2, 5), fit=True)
+    assert fitted.shape == (2, 5)
+    np.testing.assert_allclose(fitted, _fit_shape(matte, 2, 5), rtol=1e-4, atol=1e-5)
+
+    vector = to_vector(vector_value(np.ones((4, 6, 2), dtype=np.float32)), context, 2, domain=(4, 6))
+    assert vector.shape == (4, 6, 2)
+    np.testing.assert_allclose(vector, 1.0, rtol=0, atol=1e-6)
+
+    repeated = to_vector(scalar_value(np.float32(0.5)), context, 2, domain=(4, 6))
+    assert repeated.shape == (4, 6, 2)
+    np.testing.assert_allclose(repeated, 0.5, rtol=0, atol=1e-6)
+
+
+def test_to_mask_from_image_uses_alpha_at_resolved_domain():
+    """`to_mask` of an image is its alpha plane at the value's own shape — not stretched to the context."""
+    image = np.zeros((5, 9, 4), dtype=np.float32)
+    image[..., 3] = np.linspace(0.0, 1.0, 45, dtype=np.float32).reshape(5, 9)
+    alpha = image[..., 3].copy()
+    context = EvalContext(20, 12)
+
+    own = to_mask(image_value(image), context)
+    assert own.ndim == 2 and own.shape == (5, 9)
+    np.testing.assert_array_equal(own, alpha)
+
+    fitted = to_mask(image_value(image), context, domain=(8, 10), fit=True)
+    assert fitted.shape == (8, 10)
+    np.testing.assert_allclose(fitted, _fit_shape(alpha, 8, 10), rtol=0, atol=1e-5)
+
+
+def test_resolve_domain_precedence_matrix():
+    """The pinned precedence: inherit → primary shape; generator → context; explicit → supplied; combine → socket."""
+    context = EvalContext(12, 10)                                       # W=12, H=10 → context domain (10, 12)
+    assert (context.height, context.width) == (10, 12)
+    plane = np.zeros((5, 7), dtype=np.float32)
+
+    # inherit: the primary input's own shape wins ...
+    inherit = DomainPolicy("inherit")
+    assert resolve_domain(inherit, {"input": mask_value(plane)}, context) == (5, 7)
+    # ... and with no primary input the context is used.
+    assert resolve_domain(inherit, {}, context) == (10, 12)
+    assert resolve_domain(inherit, {"input": None}, context) == (10, 12)
+
+    # generator / data: always the context, even with an unrelated input present.
+    assert resolve_domain("color", {"input": mask_value(np.zeros((2, 2)))}, context) == (10, 12)
+    assert resolve_domain(DomainPolicy("generator"), {"x": mask_value(np.zeros((2, 2)))}, context) == (10, 12)
+    assert resolve_domain(DomainPolicy("data"), {}, context) == (10, 12)
+
+    # explicit: the supplied domain wins (the context is the documented fallback without one).
+    assert resolve_domain("crop", {}, context, supplied=(3, 4)) == (3, 4)
+    assert resolve_domain(DomainPolicy("explicit"), {}, context, supplied=(3, 4)) == (3, 4)
+    assert resolve_domain(DomainPolicy("explicit"), {}, context) == (10, 12)
+
+    # combine: the declared domain socket's shape wins over any other socket ...
+    mix = domain_policy("mix")                                          # domain_input == "bg"
+    assert resolve_domain(mix, {"fg": mask_value(np.zeros((2, 2))), "bg": mask_value(plane)}, context) == (5, 7)
+    quiet = EvalContext(12, 10)
+    resolve_domain(mix, {"bg": mask_value(plane)}, quiet)
+    assert not quiet.diagnostics
+
+    # ... and a missing declared socket falls back to the context with a diagnostic on the context.
+    sink = EvalContext(12, 10)
+    assert resolve_domain(mix, {"fg": mask_value(plane)}, sink) == (10, 12)
+    assert len(sink.diagnostics or []) == 1
+    assert "bg" in sink.diagnostics[0]
+    assert resolve_domain("mix", {"fg": mask_value(plane), "bg": None}, sink) == (10, 12)
+    assert len(sink.diagnostics or []) == 2
+
+
+def test_missing_primary_returns_default_at_context_domain():
+    """A node with no primary input still runs: transparent zeros at the context + one naming diagnostic."""
+    context = EvalContext(8, 6)                                         # W=8, H=6 → the context image is (6, 8, 4)
+    outputs = process_node("exposure", {}, {}, context)
+    image = outputs["output"].array
+    assert image.shape == (6, 8, 4) and image.dtype == np.float32
+    np.testing.assert_array_equal(image, np.zeros((6, 8, 4), dtype=np.float32))
+    assert context.diagnostics is not None and len(context.diagnostics) == 1
+    assert "exposure" in context.diagnostics[0]
+
+
+def test_process_node_does_not_coerce_output_to_context(monkeypatch):
+    """process_node keeps whatever shape a processor returns; it never stretches back to the context."""
+    monkeypatch.setitem(node_module._PROCESSORS, "test_shape",
+                        lambda inputs, params, context: {"output": image_value(np.ones((3, 5, 4), np.float32))})
+    outputs = process_node("test_shape", {"input": image_value(np.ones((8, 8, 4), np.float32))}, {},
+                           EvalContext(8, 8))
+    assert outputs["output"].array.shape == (3, 5, 4)
+
+    # The conversion boundary: crop resolves at the input's own shape and crops a (4, 4) window.
+    source = np.zeros((8, 8, 4), dtype=np.float32)
+    source[..., 3] = 1.0
+    cropped = eval_processor("crop", {"input": image_value(source)},
+                             {"x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5})
+    assert cropped["output"].shape == (4, 4, 4)
+
+
+def test_process_node_validates_bad_output_shape_and_channels(monkeypatch):
+    """IMAGE outputs must be non-empty (H, W, 4) and MASK outputs 2-D; bad results raise, never coerce."""
+    for bad in (np.ones((3, 5, 3), np.float32), np.zeros((0, 5, 4), np.float32)):
+        monkeypatch.setitem(node_module._PROCESSORS, "exposure",
+                            lambda inputs, params, context, bad=bad: {"output": image_value(bad)})
+        with pytest.raises(ValueError) as error:
+            process_node("exposure", {"input": image_value(np.ones((8, 8, 4), np.float32))}, {}, EvalContext(8, 8))
+        assert "exposure" in str(error.value)
+        assert "4" in str(error.value) and "shape" in str(error.value)
+
+    monkeypatch.setitem(node_module._PROCESSORS, "test_mask",
+                        lambda inputs, params, context: {"output": mask_value(np.ones((5,), np.float32))})
+    with pytest.raises(ValueError, match="mask"):
+        process_node("test_mask", {}, {}, EvalContext(8, 8))
+
+
+def test_legacy_fit_shape_helper_still_bilinear_zoom_crop_pad():
+    """`_fit_shape` / `_resized` keep the frozen bilinear-zoom + top-left-crop/pad contract."""
+    plane = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    reference = ndimage.zoom(plane, (1.5, 1.5), order=1, mode="nearest")
+    fitted = _fit_shape(plane, 3, 3)
+    np.testing.assert_allclose(fitted, reference, rtol=0, atol=1e-5)
+    assert fitted.ndim == 2 and fitted.shape == (3, 3) and fitted.dtype == np.float32
+    np.testing.assert_array_equal(_resized(plane, 3, 3), fitted)        # the exported alias
+    np.testing.assert_array_equal(_fit_shape(plane, 2, 2), plane)       # already the right shape
+
+    ramp = np.arange(16, dtype=np.float32).reshape(4, 4)
+    smaller = _fit_shape(ramp, 2, 2)
+    np.testing.assert_array_equal(smaller, ndimage.zoom(ramp, (0.5, 0.5), order=1, mode="nearest"))
+    assert smaller.shape == (2, 2)
