@@ -107,6 +107,34 @@ contributes and average-shift copies sum without darkening partially covered pix
 opaque, transparent and semi-transparent edges the structuring element clips colour as well as coverage, an intentional
 appearance correction for semi-transparent pixels. Zero radius / size / strength / amount remain exact no-ops.
 
+Blend and composite nodes use **W3C-style premultiplied source-over maths** and return straight-alpha RGB. The
+straight blend function `B(Cb, Cs)` is evaluated on un-premultiplied colours with no pre-clamp for all 15 modes
+(`Over`, `Add`, `Subtract`, `Multiply`, `Screen`, `Overlay`, `Soft Light`, `Hard Light`, `Difference`, `Exclusion`,
+`Min`, `Max`, `Divide`, `Colour Dodge`, `Colour Burn`); the three risky modes use pinned guarded denominators
+(`abs(Cb) > 1e-8`, `1 - Cs > 1e-8`, `Cs > 1e-8`) so zero/negative/HDR inputs stay finite. With `Cs` / `Cb` the
+straight colours, `as = fg.a * factor * clip(mask, 0, 1)` the effective source alpha (mask only when supplied) and
+`ab = bg.a`, the composite computes
+
+    co     = as * (1 - ab) * Cs + as * ab * B(Cb, Cs) + (1 - as) * ab * Cb
+    ao_raw = as + ab * (1 - as)
+
+then returns straight RGB through the shared `alpha.unpremultiply` helper (`co / ao_raw` where `ao_raw` is finite
+and above the `1e-8` alpha epsilon, otherwise RGB exactly `0`), with output alpha clipped to `0..1`. Factor and mask
+scale source alpha only; colours, backdrop alpha and factor are not pre-clamped, and hidden RGB under transparent
+pixels never contributes. `mix` / `merge`, `alpha_over` / `alpha_under` (whose existing background-as-source call
+order is preserved), `key_mix`, `texture_overlay`, `light_wrap`, `drop_shadow`, `stroke`, `dissolve`,
+`difference` and `premultiplied_merge` are covered: `stroke` decodes its colour parameter to linear and composites
+the ring as source over the image; `dissolve` interpolates premultiplied RGBA and safely unpremultiplies;
+`difference` keeps its absolute straight channel difference × gain with the first input's alpha and zeroes unsafe
+RGB; `light_wrap` adds the shared premultiplied blurred background weighted by inverse foreground alpha;
+`drop_shadow` composites the image over a black shadow whose alpha is the shifted/blurred matte × opacity;
+`premultiplied_merge` remains the explicit pointwise premultiply operation (`RGB × alpha`, alpha unchanged — no
+double premultiply; its declared background socket and `factor` stay for graph compatibility), and the pointwise
+`premultiply` / `unpremultiply` nodes call the shared helpers directly.
+**Intentional appearance change:** semi-transparent blends and composites differ from the old ad-hoc channel
+formula (correct associated-alpha maths); fully opaque outputs are numerically unchanged. Existing graphs keep
+their parameters and mode names unchanged.
+
 ### Node kinds
 
 Every kind declares its category, description, search keywords, typed inputs and outputs, and its parameters with

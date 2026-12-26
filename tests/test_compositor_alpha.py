@@ -12,13 +12,15 @@ import pytest
 from scipy import ndimage
 
 import fractalchemy.compositor as compositor
+from fractalchemy.compositor import BLEND_MODES
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied, safe_alpha,
                                             sample_plane, sample_premultiplied, shift_plane, shift_premultiplied,
                                             unpremultiply)
-from fractalchemy.compositor.nodes import (EvalContext, _average_shifts, _bright_pass, _blur_image, _fit_shape,
-                                            _resized, _sample, _shift, image_value, mask_value, process, process_node,
-                                            vector_value)
+from fractalchemy.compositor.colour import decode_colour_param
+from fractalchemy.compositor.nodes import (EvalContext, _average_shifts, _blend_rgb, _bright_pass, _blur_image,
+                                            _fit_shape, _over, _resized, _sample, _shift, image_value, mask_value,
+                                            process, process_node, vector_value)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1060,3 +1062,483 @@ def test_morphology_open_close_sequences_and_size_boundaries():
         np.testing.assert_allclose(
             closed, eval_image("erode", eval_image("dilate", image, {"size": size}), {"size": size}),
             rtol=1e-4, atol=1e-5)
+
+
+# --- WP2-5: W3C-style blend and compositing equations -----------------------------------------------------
+def eval_processor(kind: str, inputs: dict, params: dict | None = None) -> dict[str, np.ndarray]:
+    """Run one processor with arbitrary typed sockets and return its outputs as plain arrays."""
+    reference = next(value.array for value in inputs.values() if value is not None)
+    height, width = reference.shape[:2]
+    outputs = process_node(kind, inputs, params or {}, EvalContext(width, height))
+    return {key: value.array for key, value in outputs.items()}
+
+
+def ref_blend(mode: str, Cb, Cs):
+    """Independent float64 straight-colour reference for the pinned W3C blend table."""
+    Cb = np.asarray(Cb, dtype=np.float64)
+    Cs = np.asarray(Cs, dtype=np.float64)
+    mode = mode.lower()
+    if mode == "over":
+        return Cs.copy()
+    if mode == "add":
+        return Cs + Cb
+    if mode == "subtract":
+        return Cb - Cs
+    if mode == "multiply":
+        return Cs * Cb
+    if mode == "screen":
+        return 1.0 - (1.0 - Cs) * (1.0 - Cb)
+    if mode == "overlay":
+        return np.where(Cb <= 0.5, 2.0 * Cb * Cs, 1.0 - 2.0 * (1.0 - Cb) * (1.0 - Cs))
+    if mode == "soft light":
+        return np.where(Cs <= 0.5, Cb - (1.0 - 2.0 * Cs) * Cb * (1.0 - Cb),
+                        Cb + (2.0 * Cs - 1.0) * (np.sqrt(np.maximum(Cb, 0.0)) - Cb))
+    if mode == "hard light":
+        return np.where(Cs <= 0.5, 2.0 * Cs * Cb, 1.0 - 2.0 * (1.0 - Cs) * (1.0 - Cb))
+    if mode == "difference":
+        return np.abs(Cs - Cb)
+    if mode == "exclusion":
+        return Cs + Cb - 2.0 * Cs * Cb
+    if mode == "min":
+        return np.minimum(Cs, Cb)
+    if mode == "max":
+        return np.maximum(Cs, Cb)
+    if mode == "divide":
+        divisor = np.where(np.abs(Cb) > 1e-8, Cb, 1e-8)
+        return Cs / divisor
+    if mode == "colour dodge":
+        divisor = np.where(1.0 - Cs > 1e-8, 1.0 - Cs, 1e-8)
+        return np.where(Cs >= 1.0, 1.0, np.minimum(1.0, Cb / divisor))
+    if mode == "colour burn":
+        divisor = np.where(Cs > 1e-8, Cs, 1e-8)
+        return np.where(Cs <= 0.0, 0.0, 1.0 - np.minimum(1.0, (1.0 - Cb) / divisor))
+    return Cs.copy()
+
+
+def ref_composite(Cb, ab, Cs, as0, mode, factor=1.0, mask=None):
+    """Independent float64 reference for the pinned premultiplied source-over equation."""
+    Cb = np.asarray(Cb, dtype=np.float64)
+    Cs = np.asarray(Cs, dtype=np.float64)
+    ab = np.asarray(ab, dtype=np.float64)
+    as0 = np.asarray(as0, dtype=np.float64)
+    source_alpha = as0 * float(factor)
+    if mask is not None:
+        source_alpha = source_alpha * np.clip(np.asarray(mask, dtype=np.float64), 0.0, 1.0)
+    blend = ref_blend(mode, Cb, Cs)
+    ab_c = ab[..., None] if ab.ndim < Cb.ndim else ab
+    as_c = source_alpha[..., None] if source_alpha.ndim < Cb.ndim else source_alpha
+    co = (as_c * (1.0 - ab_c) * Cs + as_c * ab_c * blend + (1.0 - as_c) * ab_c * Cb)
+    ao_raw = source_alpha + ab * (1.0 - source_alpha)
+    safe = np.isfinite(ao_raw) & (ao_raw > ALPHA_EPSILON)
+    divisor = np.where(safe, ao_raw, 1.0)[..., None]
+    rgb = np.where(safe[..., None], co / divisor, 0.0)
+    alpha = np.clip(ao_raw, 0.0, 1.0)
+    return np.concatenate([rgb, alpha[..., None]], axis=-1)
+
+
+@pytest.mark.parametrize("mode", BLEND_MODES)
+def test_every_blend_mode_matches_straight_alpha_reference(mode):
+    alpha_pairs = ((1.0, 1.0), (0.5, 1.0), (1.0, 0.5), (0.5, 0.5), (0.0, 1.0), (1.0, 0.0), (0.25, 0.75))
+    color_pairs = (((0.2, 0.4, 0.6), (0.7, 0.3, 0.1)), ((0.0, 0.5, 1.0), (1.0, 0.5, 0.0)))
+    backgrounds, foregrounds = [], []
+    for ab, as0 in alpha_pairs:
+        for Cb, Cs in color_pairs:
+            backgrounds.append((*Cb, ab))
+            foregrounds.append((*Cs, as0))
+    if mode in ("Divide", "Colour Dodge", "Colour Burn"):
+        for Cb in (0.0, 1.0):
+            for Cs in (0.0, 1.0):
+                for ab, as0 in ((1.0, 1.0), (0.5, 0.75)):
+                    backgrounds.append((Cb, Cb, Cb, ab))
+                    foregrounds.append((Cs, Cs, Cs, as0))
+    bg = np.array(backgrounds, dtype=np.float32).reshape(1, -1, 4)
+    fg = np.array(foregrounds, dtype=np.float32).reshape(1, -1, 4)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = eval_processor("mix", {"fg": image_value(fg), "bg": image_value(bg)},
+                             {"blend": mode, "factor": 1.0})["output"]
+    assert not caught
+    expected = ref_composite(bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64),
+                             fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64), mode)
+    assert out.dtype == np.float32 and out.shape == expected.shape
+    assert np.isfinite(out).all()
+    np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+    zero_alpha = out[..., 3] == 0.0
+    if zero_alpha.any():
+        np.testing.assert_array_equal(out[..., :3][zero_alpha], 0.0)
+
+    # A 2×2 tile of identical pixels is evaluated pointwise to the same value everywhere.
+    tile_fg = np.broadcast_to(fg[:, :1], (2, 2, 4)).copy()
+    tile_bg = np.broadcast_to(bg[:, :1], (2, 2, 4)).copy()
+    tiled = eval_processor("mix", {"fg": image_value(tile_fg), "bg": image_value(tile_bg)},
+                           {"blend": mode, "factor": 1.0})["output"]
+    tile_expected = ref_composite(tile_bg[..., :3].astype(np.float64), tile_bg[..., 3].astype(np.float64),
+                                  tile_fg[..., :3].astype(np.float64), tile_fg[..., 3].astype(np.float64), mode)
+    np.testing.assert_allclose(tiled, tile_expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(tiled, np.broadcast_to(tile_expected[0, 0], tiled.shape), rtol=1e-5, atol=1e-6)
+
+
+def test_blend_edge_values_use_pinned_guards():
+    cases = {
+        "Divide": [(0.0, 0.5), (1e-9, 0.5), (-1e-9, 0.5), (1e-8, 0.5), (-2e-8, 0.5), (1.0, 1.0), (-1.0, 1.0)],
+        "Colour Dodge": [(0.5, 1.0), (0.0, 1.0), (0.5, 1.0 - 1e-9), (0.0, 1.0 - 1e-9), (-0.25, 1.0 - 1e-9),
+                         (0.5, 0.0), (1.0, 0.0), (0.75, 1.0)],
+        "Colour Burn": [(0.25, 0.0), (0.75, -1.0), (1.0, 1e-9), (0.0, 1e-9), (0.5, 1e-9), (0.0, 0.5), (1.0, 0.5)],
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for mode, pairs in cases.items():
+            Cb = np.array([row[0] for row in pairs], dtype=np.float32).reshape(1, -1)
+            Cs = np.array([row[1] for row in pairs], dtype=np.float32).reshape(1, -1)
+            fg = np.concatenate([np.repeat(Cs[..., None], 3, axis=-1),
+                                 np.ones((1, len(pairs), 1), dtype=np.float32)], axis=-1)
+            bg = np.concatenate([np.repeat(Cb[..., None], 3, axis=-1),
+                                 np.ones((1, len(pairs), 1), dtype=np.float32)], axis=-1)
+            out = eval_processor("mix", {"fg": image_value(fg), "bg": image_value(bg)},
+                                 {"blend": mode, "factor": 1.0})["output"]
+            expected = ref_composite(bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64),
+                                     fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64), mode)
+            assert np.isfinite(out).all() and out.dtype == np.float32
+            np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+
+            # The raw helper keeps float64 guard precision when called with float64 inputs.
+            wanted = ref_blend(mode, Cb.astype(np.float64), Cs.astype(np.float64))
+            got = _blend_rgb(Cs.astype(np.float64), Cb.astype(np.float64), mode)
+            np.testing.assert_allclose(got, wanted, rtol=1e-12, atol=1e-15)
+            assert np.isfinite(got).all()
+    assert not caught
+
+
+@pytest.mark.parametrize("mode", BLEND_MODES)
+def test_transparent_background_hidden_rgb_does_not_bleed(mode):
+    bg = solid((0.0, 50.0, 0.0, 0.0))
+    for fg_alpha in (0.5, 1.0):
+        fg = solid((0.7, 0.3, 0.1, fg_alpha))
+        out = eval_processor("mix", {"fg": image_value(fg), "bg": image_value(bg)},
+                             {"blend": mode, "factor": 1.0})["output"]
+        expected = ref_composite(bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64),
+                                 fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64), mode)
+        assert out.dtype == np.float32 and np.isfinite(out).all()
+        np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+        assert out[0, 0, 1] < 1.0                                 # the hidden 50.0 green never appears
+        assert out[0, 0, 3] == pytest.approx(fg_alpha, abs=1e-6)
+
+    both_clear = eval_processor(
+        "mix", {"fg": image_value(solid((0.7, 0.3, 0.1, 0.0))), "bg": image_value(bg)},
+        {"blend": mode, "factor": 1.0})["output"]
+    np.testing.assert_array_equal(both_clear[..., :3], 0.0)
+    assert both_clear[0, 0, 3] == 0.0
+
+
+def test_mix_factor_and_mask_scale_source_alpha():
+    fg = np.array([[[50.0, 50.0, 50.0, 0.8],
+                    [0.7, 0.3, 0.1, 0.8],
+                    [0.7, 0.3, 0.1, 0.8]]], dtype=np.float32)
+    bg = np.broadcast_to(np.array([0.2, 0.4, 0.6, 0.4], dtype=np.float32), (1, 3, 4)).copy()
+    mask = np.array([[0.0, 0.25, 1.0]], dtype=np.float32)
+
+    out = eval_processor("mix", {"fg": image_value(fg), "bg": image_value(bg), "mask": mask_value(mask)},
+                         {"blend": "Multiply", "factor": 0.5})["output"]
+    expected = ref_composite(bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64),
+                             fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64),
+                             "Multiply", factor=0.5, mask=mask.astype(np.float64))
+    assert out.dtype == np.float32 and np.isfinite(out).all()
+    np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(out[0, 0], bg[0, 0], rtol=0, atol=1e-6)     # masked-out ignores hidden fg RGB
+
+    factor_only = eval_processor("mix", {"fg": image_value(fg), "bg": image_value(bg)},
+                                 {"blend": "Multiply", "factor": 0.5})["output"]
+    expected_factor = ref_composite(bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64),
+                                    fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64),
+                                    "Multiply", factor=0.5)
+    np.testing.assert_allclose(factor_only, expected_factor, rtol=1e-5, atol=1e-6)
+
+    over = eval_processor("alpha_over", {"fg": image_value(fg), "bg": image_value(bg)},
+                          {"factor": 0.5})["output"]
+    expected_over = ref_composite(bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64),
+                                  fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64),
+                                  "Over", factor=0.5)
+    np.testing.assert_allclose(over, expected_over, rtol=1e-5, atol=1e-6)
+
+    # alpha_under deliberately feeds the background in as the source over the foreground backdrop.
+    fg_colour = np.broadcast_to(np.array([0.9, 0.1, 0.2, 0.7], dtype=np.float32), (1, 3, 4)).copy()
+    bg_colour = np.broadcast_to(np.array([0.1, 0.2, 0.8, 0.5], dtype=np.float32), (1, 3, 4)).copy()
+    under = eval_processor("alpha_under",
+                           {"fg": image_value(fg_colour), "bg": image_value(bg_colour), "mask": mask_value(mask)},
+                           {"factor": 0.5})["output"]
+    expected_under = ref_composite(fg_colour[..., :3].astype(np.float64), fg_colour[..., 3].astype(np.float64),
+                                   bg_colour[..., :3].astype(np.float64), bg_colour[..., 3].astype(np.float64),
+                                   "Over", factor=0.5, mask=mask.astype(np.float64))
+    np.testing.assert_allclose(under, expected_under, rtol=1e-5, atol=1e-6)
+    swapped = ref_composite(bg_colour[..., :3].astype(np.float64), bg_colour[..., 3].astype(np.float64),
+                            fg_colour[..., :3].astype(np.float64), fg_colour[..., 3].astype(np.float64),
+                            "Over", factor=0.5, mask=mask.astype(np.float64))
+    assert np.abs(under - swapped).max() > 1e-3
+
+
+def test_opaque_mix_and_over_unchanged():
+    fg = opaque_source(seed=21)
+    bg = opaque_source(seed=22)
+    for mode in BLEND_MODES:
+        out = eval_processor("mix", {"fg": image_value(fg), "bg": image_value(bg)},
+                             {"blend": mode, "factor": 1.0})["output"]
+        expected = ref_blend(mode, bg[..., :3].astype(np.float64), fg[..., :3].astype(np.float64))
+        assert out.dtype == np.float32 and np.isfinite(out).all()
+        np.testing.assert_allclose(out[..., :3], expected, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(out[..., 3], 1.0, rtol=0, atol=1e-6)
+
+    over = _over(fg, bg)
+    np.testing.assert_allclose(over[..., :3], fg[..., :3], rtol=0, atol=1e-6)
+    np.testing.assert_allclose(over[..., 3], 1.0, rtol=0, atol=1e-6)
+    alpha_over = eval_processor("alpha_over", {"fg": image_value(fg), "bg": image_value(bg)}, {})["output"]
+    np.testing.assert_allclose(alpha_over, over, rtol=1e-5, atol=1e-6)
+
+    # Semi-transparent alpha_over / alpha_under follow the pinned equations.
+    fg_s = solid((0.8, 0.2, 0.1, 0.6), size=(4, 5))
+    bg_s = solid((0.1, 0.3, 0.9, 0.4), size=(4, 5))
+    expected_over = ref_composite(bg_s[..., :3].astype(np.float64), bg_s[..., 3].astype(np.float64),
+                                  fg_s[..., :3].astype(np.float64), fg_s[..., 3].astype(np.float64), "Over")
+    semi_over = eval_processor("alpha_over", {"fg": image_value(fg_s), "bg": image_value(bg_s)}, {})["output"]
+    np.testing.assert_allclose(semi_over, expected_over, rtol=1e-5, atol=1e-6)
+    expected_under = ref_composite(fg_s[..., :3].astype(np.float64), fg_s[..., 3].astype(np.float64),
+                                   bg_s[..., :3].astype(np.float64), bg_s[..., 3].astype(np.float64), "Over")
+    semi_under = eval_processor("alpha_under", {"fg": image_value(fg_s), "bg": image_value(bg_s)}, {})["output"]
+    np.testing.assert_allclose(semi_under, expected_under, rtol=1e-5, atol=1e-6)
+
+    unknown = eval_processor("mix", {"fg": image_value(fg_s), "bg": image_value(bg_s)},
+                             {"blend": "not a real blend", "factor": 1.0})["output"]
+    legacy_over = eval_processor("mix", {"fg": image_value(fg_s), "bg": image_value(bg_s)},
+                                 {"blend": "Over", "factor": 1.0})["output"]
+    np.testing.assert_allclose(unknown, legacy_over, rtol=1e-5, atol=1e-6)
+
+
+def test_premultiply_unpremultiply_nodes_use_shared_semantics():
+    image = pixels((0.8, 0.4, 0.2, 0.5))
+    prem = eval_image("premultiply", image)
+    assert prem.dtype == np.float32 and prem.shape == image.shape
+    np.testing.assert_allclose(prem[..., :3], [[[0.4, 0.2, 0.1]]], rtol=0, atol=1e-6)
+    assert bits(prem[..., 3])[0, 0] == bits(image[..., 3])[0, 0]
+
+    restored = eval_image("unpremultiply", prem)
+    assert restored.dtype == np.float32
+    np.testing.assert_allclose(restored, image, rtol=1e-6, atol=1e-6)
+    assert bits(restored[..., 3])[0, 0] == bits(image[..., 3])[0, 0]
+
+    cleared = eval_image("unpremultiply", pixels((0.8, 0.4, 0.2, 0.0)))
+    np.testing.assert_array_equal(cleared[..., :3], 0.0)
+    assert cleared[0, 0, 3] == 0.0
+
+    unsafe = pixels((0.8, 0.4, 0.2, -0.5), (0.8, 0.4, 0.2, np.nan), (0.8, 0.4, 0.2, np.inf),
+                    (0.8, 0.4, 0.2, 5e-9))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = eval_image("unpremultiply", unsafe)
+    assert not caught
+    assert out.dtype == np.float32 and np.isfinite(out[..., :3]).all()
+    np.testing.assert_array_equal(out[..., :3], 0.0)
+    np.testing.assert_array_equal(bits(out[..., 3]), bits(unsafe[..., 3]))
+
+
+def test_key_mix_drop_shadow_stroke_texture_overlay_and_premultiplied_merge():
+    # key_mix == mix with factor 1 and a mask; mask 0 gives the background, 1 gives fg over bg.
+    fg = np.array([[[0.8, 0.3, 0.1, 1.0], [0.8, 0.3, 0.1, 1.0], [0.8, 0.3, 0.1, 1.0]]], dtype=np.float32)
+    bg = solid((0.2, 0.4, 0.6, 1.0), size=(1, 3))
+    mask = np.array([[0.0, 0.5, 1.0]], dtype=np.float32)
+    keyed = eval_processor("key_mix", {"fg": image_value(fg), "bg": image_value(bg), "mask": mask_value(mask)}, {})["output"]
+    mixed = eval_processor("mix", {"fg": image_value(fg), "bg": image_value(bg), "mask": mask_value(mask)},
+                           {"blend": "Over", "factor": 1.0})["output"]
+    np.testing.assert_allclose(keyed, mixed, rtol=1e-6, atol=1e-6)
+    expected_key = ref_composite(bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64),
+                                 fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64),
+                                 "Over", factor=1.0, mask=mask.astype(np.float64))
+    np.testing.assert_allclose(keyed, expected_key, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(keyed[0, 0], bg[0, 0], rtol=0, atol=1e-6)
+    np.testing.assert_allclose(keyed[0, 2], fg[0, 2], rtol=0, atol=1e-6)
+
+    # drop_shadow: shifted/blurred matte alpha × opacity, black shadow, original image over it.
+    image = np.zeros((9, 11, 4), dtype=np.float32)
+    image[3:6, 4:7] = (1.0, 0.2, 0.1, 1.0)
+    image[7, 9] = (0.0, 50.0, 0.0, 0.0)
+    shadow_params = {"offset_x": 2.0, "offset_y": 1.0, "blur": 6.0, "opacity": 0.7}
+    shadow_out = eval_processor("drop_shadow", {"input": image_value(image)}, shadow_params)["output"]
+    shifted = ndimage.shift(image[..., 3], shift=(1.0, 2.0), order=1, mode="constant", cval=0.0).astype(np.float32)
+    blurred = ndimage.gaussian_filter(shifted, sigma=max(1e-4, 6.0 / 3.0), mode="nearest").astype(np.float32)
+    shadow_alpha = (np.clip(blurred, 0.0, 1.0) * np.float32(0.7)).astype(np.float32)
+    shadow_expected = ref_composite(np.zeros_like(image[..., :3], dtype=np.float64),
+                                    shadow_alpha.astype(np.float64),
+                                    image[..., :3].astype(np.float64), image[..., 3].astype(np.float64), "Over")
+    assert shadow_out.dtype == np.float32 and np.isfinite(shadow_out).all()
+    np.testing.assert_allclose(shadow_out, shadow_expected, rtol=1e-5, atol=1e-6)
+    clean_image = image.copy()
+    clean_image[7, 9, :3] = 0.0
+    clean_out = eval_processor("drop_shadow", {"input": image_value(clean_image)}, shadow_params)["output"]
+    np.testing.assert_allclose(shadow_out, clean_out, rtol=0, atol=1e-6)
+    unsafe_shadow = shadow_out[..., 3] <= 1e-8
+    if unsafe_shadow.any():
+        np.testing.assert_array_equal(shadow_out[..., :3][unsafe_shadow], 0.0)
+
+    # stroke: linearised colour, ring composited with the shared straight-alpha over helper.
+    stroke_image = np.zeros((5, 5, 4), dtype=np.float32)
+    stroke_mask = np.zeros((5, 5), dtype=np.float32)
+    stroke_mask[2, 2] = 1.0
+    linear_colour = decode_colour_param("#808080")[:3]
+    grey_stroke = eval_processor("stroke", {"input": image_value(stroke_image), "mask": mask_value(stroke_mask)},
+                                 {"width": 1, "color": "#808080"})["output"]
+    assert grey_stroke.dtype == np.float32
+    np.testing.assert_allclose(grey_stroke[2, 1, :3], linear_colour, rtol=0, atol=1e-4)
+    assert grey_stroke[2, 1, 3] == pytest.approx(1.0, abs=1e-5)
+    np.testing.assert_array_equal(grey_stroke[..., :3][grey_stroke[..., 3] <= 1e-8], 0.0)
+
+    fringe = np.zeros((9, 11, 4), dtype=np.float32)
+    fringe[3:7, 3:7] = (1.0, 0.0, 0.0, 1.0)
+    fringe[7, 7] = (0.0, 50.0, 0.0, 0.0)
+    stroke_colour = decode_colour_param("#ff0000")[:3]
+    stroke_params = {"width": 2, "color": "#ff0000"}
+    fringe_out = eval_processor("stroke", {"input": image_value(fringe)}, stroke_params)["output"]
+    matte = fringe[..., 3]
+    ring = np.clip(ndimage.maximum_filter(matte, size=2 * 2 + 1, mode="nearest") - matte, 0.0, 1.0)
+    fringe_expected = ref_composite(fringe[..., :3].astype(np.float64), fringe[..., 3].astype(np.float64),
+                                    stroke_colour.astype(np.float64).reshape(1, 1, 3),
+                                    ring.astype(np.float64), "Over")
+    np.testing.assert_allclose(fringe_out, fringe_expected, rtol=1e-5, atol=1e-6)
+    visible = fringe_out[..., 3] > 1e-6
+    assert fringe_out[..., 1][visible].max() <= 1e-3
+    np.testing.assert_array_equal(fringe_out[..., :3][fringe_out[..., 3] <= 1e-8], 0.0)
+
+    # texture_overlay is exactly mix with the texture as foreground over the image.
+    texture = opaque_source(seed=31, size=(6, 7))
+    base = opaque_source(seed=32, size=(6, 7))
+    texture_mask = np.linspace(0.0, 1.0, 42, dtype=np.float32).reshape(6, 7)
+    for mode in ("Overlay", "Multiply", "Screen", "Soft Light"):
+        overlay = eval_processor("texture_overlay",
+                                 {"input": image_value(base), "texture": image_value(texture),
+                                  "mask": mask_value(texture_mask)},
+                                 {"mode": mode, "factor": 0.6})["output"]
+        direct = eval_processor("mix",
+                                {"fg": image_value(texture), "bg": image_value(base),
+                                 "mask": mask_value(texture_mask)},
+                                {"blend": mode, "factor": 0.6})["output"]
+        np.testing.assert_allclose(overlay, direct, rtol=1e-5, atol=1e-6)
+
+    # premultiplied_merge is the explicit pointwise premultiply node (no composite double premultiply).
+    prem_image = pixels((0.8, 0.4, 0.2, 0.5), (0.2, 0.6, 0.9, 0.25))
+    prem_bg = solid((0.1, 0.9, 0.3, 1.0), size=(1, 2))
+    prem_out = eval_processor("premultiplied_merge",
+                              {"fg": image_value(prem_image), "bg": image_value(prem_bg)},
+                              {"factor": 1.0})["output"]
+    expected_prem = premultiply(prem_image)
+    assert prem_out.dtype == np.float32 and prem_out.shape == prem_image.shape
+    np.testing.assert_allclose(prem_out[..., :3], expected_prem[..., :3], rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(bits(prem_out[..., 3]), bits(prem_image[..., 3]))
+
+    # difference: absolute RGB channel difference × gain; first input alpha; unsafe RGB zeroed.
+    diff_a = pixels((0.8, 0.4, 0.2, 1.0), (0.6, 0.3, 0.1, 0.5), (50.0, 5.0, 90.0, 0.0))
+    diff_b = pixels((0.2, 0.4, 0.6, 1.0), (0.1, 0.2, 0.4, 0.25), (0.1, 0.2, 0.3, 1.0))
+    diff_out = eval_processor("difference", {"a": image_value(diff_a), "b": image_value(diff_b)},
+                              {"gain": 1.5})["output"]
+    diff_expected = diff_a.copy()
+    diff_expected[..., :3] = np.abs(diff_a[..., :3] - diff_b[..., :3]) * np.float32(1.5)
+    diff_expected[..., :3] = np.where(safe_alpha(diff_expected[..., 3])[..., None],
+                                      diff_expected[..., :3], 0.0)
+    assert diff_out.dtype == np.float32 and np.isfinite(diff_out).all()
+    np.testing.assert_allclose(diff_out, diff_expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(diff_out[0, 2, :3], 0.0)
+
+    # dissolve: premultiplied linear interpolation, then safe unpremultiply (hidden RGB cannot bleed).
+    dis_a = pixels((0.8, 0.2, 0.1, 1.0), (0.0, 50.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0))
+    dis_b = pixels((0.1, 0.2, 0.8, 1.0), (0.1, 0.2, 0.8, 1.0), (0.4, 0.5, 0.6, 0.0))
+    dis_factor = 0.35
+    dis_out = eval_processor("dissolve", {"a": image_value(dis_a), "b": image_value(dis_b)},
+                             {"factor": dis_factor})["output"]
+    co = (dis_a[..., :3].astype(np.float64) * dis_a[..., 3:4].astype(np.float64) * (1.0 - dis_factor)
+          + dis_b[..., :3].astype(np.float64) * dis_b[..., 3:4].astype(np.float64) * dis_factor)
+    ao = dis_a[..., 3].astype(np.float64) * (1.0 - dis_factor) + dis_b[..., 3].astype(np.float64) * dis_factor
+    dis_safe = np.isfinite(ao) & (ao > ALPHA_EPSILON)
+    dis_rgb = np.where(dis_safe[..., None], co / np.where(dis_safe, ao, 1.0)[..., None], 0.0)
+    dis_expected = np.concatenate([dis_rgb, ao[..., None]], axis=-1).astype(np.float32)
+    assert dis_out.dtype == np.float32 and np.isfinite(dis_out).all()
+    np.testing.assert_allclose(dis_out, dis_expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(dis_out[0, 1, :3], dis_b[0, 1, :3], rtol=1e-5, atol=1e-6)  # no green from hidden a
+    np.testing.assert_array_equal(dis_out[0, 2, :3], 0.0)
+
+    # light_wrap: shared blurred background weighted by inverse foreground alpha, hidden RGB excluded.
+    lw_fg = np.zeros((8, 9, 4), dtype=np.float32)
+    lw_fg[2:5, 2:5] = (1.0, 0.0, 0.0, 1.0)
+    lw_fg[1, 1] = (0.0, 50.0, 0.0, 0.0)
+    lw_bg = np.zeros((8, 9, 4), dtype=np.float32)
+    lw_bg[4:8, 5:9] = (0.0, 0.0, 1.0, 1.0)
+    lw_bg[0, 0] = (0.0, 50.0, 0.0, 0.0)
+    lw_mask = np.linspace(0.0, 1.0, 72, dtype=np.float32).reshape(8, 9)
+    lw_params = {"radius": 9.0, "intensity": 0.6}
+    lw_out = eval_processor("light_wrap",
+                            {"fg": image_value(lw_fg), "bg": image_value(lw_bg), "mask": mask_value(lw_mask)},
+                            lw_params)["output"]
+    wrap = frozen_blur(lw_bg, max(0.1, 9.0 / 3.0))
+    edge = (1.0 - np.clip(lw_fg[..., 3], 0.0, 1.0)) * (1.0 - lw_mask)
+    lw_expected = lw_fg.copy()
+    lw_expected[..., :3] += wrap[..., :3] * edge[..., None] * np.float32(0.6)
+    lw_expected[..., :3] = np.where(safe_alpha(lw_fg[..., 3])[..., None], lw_expected[..., :3], 0.0)
+    assert lw_out.dtype == np.float32 and np.isfinite(lw_out).all()
+    np.testing.assert_allclose(lw_out, lw_expected, rtol=1e-4, atol=1e-5)
+    lw_visible = lw_out[..., 3] > 1e-6
+    assert lw_visible.any()
+    assert lw_out[..., 1][lw_visible].max() <= 1e-3
+    np.testing.assert_array_equal(lw_out[..., :3][lw_out[..., 3] <= 1e-8], 0.0)
+
+
+def test_alpha_matte_mask_key_paths_keep_hidden_rgb_out():
+    image = np.zeros((9, 11, 4), dtype=np.float32)
+    image[3:6, 3:6] = (1.0, 0.0, 0.0, 1.0)
+    image[6, 6] = (0.0, 50.0, 0.0, 0.0)
+    mask = np.ones((9, 11), dtype=np.float32) * 0.7
+
+    def check_image(out: np.ndarray) -> None:
+        assert out.dtype == np.float32 and out.shape == image.shape and np.isfinite(out).all()
+        visible = out[..., 3] > 1e-6
+        assert visible.any()
+        assert out[..., 1][visible].max() <= 1e-3
+        hidden = out[..., 3] <= 1e-8
+        if hidden.any():
+            np.testing.assert_array_equal(out[..., :3][hidden], 0.0)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        luma = eval_processor("luma_key", {"input": image_value(image)}, {})
+        check_image(luma["output"])
+        assert luma["matte"].shape == image.shape[:2] and luma["matte"].dtype == np.float32
+        assert np.isfinite(luma["matte"]).all()
+
+        chroma = eval_processor("chroma_key", {"input": image_value(image)}, {})
+        check_image(chroma["output"])
+        assert chroma["matte"].shape == image.shape[:2] and chroma["matte"].dtype == np.float32
+        assert np.isfinite(chroma["matte"]).all()
+
+        hold = eval_processor("holdout", {"input": image_value(image), "mask": mask_value(mask)}, {})["output"]
+        check_image(hold)
+
+        alpha_matte = eval_processor("alpha_matte", {"input": image_value(image)}, {})["output"]
+        assert alpha_matte.shape == image.shape[:2] and alpha_matte.dtype == np.float32
+        np.testing.assert_array_equal(alpha_matte, image[..., 3])
+        assert np.isfinite(alpha_matte).all()
+
+        cleaned = eval_processor("matte_cleanup", {"mask": mask_value(image[..., 3])},
+                                 {"erode": 1, "dilate": 1, "blur": 4.0})["output"]
+        assert cleaned.shape == image.shape[:2] and cleaned.dtype == np.float32
+        assert np.isfinite(cleaned).all()
+
+        extended = eval_processor("edge_extend", {"input": image_value(image), "mask": mask_value(mask)},
+                                  {"radius": 4.0})["output"]
+        check_image(extended)
+
+        masked = eval_processor("mask_mix", {"input": image_value(image), "mask": mask_value(mask)}, {})["output"]
+        check_image(masked)
+
+        despill = eval_processor("despill", {"input": image_value(image), "mask": mask_value(mask)},
+                                 {"strength": 0.5})["output"]
+        check_image(despill)
+
+        suppress = eval_processor("spill_suppress", {"input": image_value(image)},
+                                  {"strength": 0.5})["output"]
+        check_image(suppress)
+    assert not caught

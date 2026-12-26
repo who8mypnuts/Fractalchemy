@@ -29,7 +29,7 @@ from scipy import ndimage
 
 from .alpha import (premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
                     sample_premultiplied, shift_plane, shift_premultiplied, unpremultiply)
-from .colour import linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
+from .colour import decode_colour_param, linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
@@ -960,9 +960,17 @@ def _zero_unsafe_rgb(image: np.ndarray) -> np.ndarray:
 
 
 def _blend_rgb(fg: np.ndarray, bg: np.ndarray, mode: str) -> np.ndarray:
-    """The raw blend of two RGB arrays (alpha handled by `_mix_images`)."""
-    fg = np.asarray(fg, np.float32)
-    bg = np.asarray(bg, np.float32)
+    """The straight-colour blend `B(Cb, Cs)` with `Cs = fg`, `Cb = bg` (no alpha, no pre-clamp).
+
+    The W3C-style separable formulas are applied to the un-premultiplied colours only; `_composite_images`
+    supplies the coverage and background terms of the source-over equation.  Divide / Colour Dodge /
+    Colour Burn use pinned guarded denominators so zero or negative HDR values can never divide by zero,
+    and an unknown mode falls back to `Over` (`Cs`).
+    """
+    fg_array, bg_array = np.asarray(fg), np.asarray(bg)
+    dtype = np.float64 if (fg_array.dtype == np.float64 or bg_array.dtype == np.float64) else np.float32
+    fg = fg_array.astype(dtype, copy=False)
+    bg = bg_array.astype(dtype, copy=False)
     mode = mode.lower()
     if mode == "over":
         return fg
@@ -998,33 +1006,58 @@ def _blend_rgb(fg: np.ndarray, bg: np.ndarray, mode: str) -> np.ndarray:
     return fg
 
 
+def _composite_images(fg: np.ndarray, bg: np.ndarray, factor: float, mode: str,
+                      mask: np.ndarray | None) -> np.ndarray:
+    """Premultiplied source-over compositing of straight-alpha `(H, W, 4)` images.
+
+    With `Cs` / `Cb` the straight colours, `as = fg.a * factor * clip(mask, 0, 1)` the effective source
+    alpha (mask only when supplied) and `ab = bg.a`::
+
+        co     = as * (1 - ab) * Cs + as * ab * B(Cb, Cs) + (1 - as) * ab * Cb
+        ao_raw = as + ab * (1 - as)
+
+    No input colour or alpha is pre-clamped.  `co` and `ao_raw` are computed in float64 and passed through
+    the shared `unpremultiply` helper, so RGB is straight where `ao_raw` is finite and above the alpha
+    epsilon and exactly 0 otherwise (including hidden RGB under transparent output).  Output alpha alone
+    is clipped to 0..1.
+    """
+    fg = np.asarray(fg, np.float32)
+    bg = np.asarray(bg, np.float32)
+    source_rgb = fg[..., :3].astype(np.float64)
+    backdrop_rgb = bg[..., :3].astype(np.float64)
+    source_alpha = fg[..., 3].astype(np.float64) * float(factor)
+    if mask is not None:
+        source_alpha = source_alpha * np.clip(np.asarray(mask, dtype=np.float64), 0.0, 1.0)
+    backdrop_alpha = bg[..., 3].astype(np.float64)
+    blend = _blend_rgb(fg[..., :3], bg[..., :3], mode).astype(np.float64)
+    co = (source_alpha[..., None] * (1.0 - backdrop_alpha)[..., None] * source_rgb
+          + (source_alpha * backdrop_alpha)[..., None] * blend
+          + ((1.0 - source_alpha) * backdrop_alpha)[..., None] * backdrop_rgb)
+    ao_raw = source_alpha + backdrop_alpha * (1.0 - source_alpha)
+    premultiplied = np.empty(fg.shape, dtype=np.float32)
+    premultiplied[..., :3] = co
+    premultiplied[..., 3] = ao_raw
+    out = unpremultiply(premultiplied)
+    safe = safe_alpha(ao_raw)
+    out[..., :3] = np.where(safe[..., None], out[..., :3], np.float32(0.0))
+    out[..., 3] = np.clip(ao_raw, 0.0, 1.0).astype(np.float32)
+    return out.astype(np.float32, copy=False)
+
+
 def _over(fg: np.ndarray, bg: np.ndarray) -> np.ndarray:
-    """Premultiplied alpha-over of two straight-alpha images."""
-    fa, ba = fg[..., 3:4], bg[..., 3:4]
-    out_a = fa + ba * (1.0 - fa)
-    safe = np.where(out_a > 1e-8, out_a, 1.0)
-    rgb = (fg[..., :3] * fa + bg[..., :3] * ba * (1.0 - fa)) / safe
-    return np.concatenate([rgb, np.clip(out_a, 0.0, 1.0)], axis=-1).astype(np.float32)
+    """Premultiplied source-over of two straight-alpha images (`fg` over `bg`, no factor or mask)."""
+    return _composite_images(fg, bg, 1.0, "Over", None)
 
 
 def _mix_images(fg: np.ndarray, bg: np.ndarray, factor: float, mode: str = "Over",
                 mask: np.ndarray | None = None) -> np.ndarray:
-    """Blend `fg` over `bg` with an operation, factor and optional matte."""
-    fg = np.asarray(fg, np.float32)
-    bg = np.asarray(bg, np.float32)
-    weight = float(factor)
-    if mask is not None:
-        weight = weight * np.clip(mask, 0.0, 1.0)
-    weight = np.asarray(weight, np.float32)
-    if weight.ndim == 2:
-        weight = weight[..., None]
-    blended = _blend_rgb(fg[..., :3], bg[..., :3], mode)
-    fa = fg[..., 3:4] * weight
-    ba = bg[..., 3:4]
-    out_a = fa + ba * (1.0 - fa)
-    safe = np.where(out_a > 1e-8, out_a, 1.0)
-    rgb = (blended * fa + bg[..., :3] * ba * (1.0 - fa)) / safe
-    return np.concatenate([rgb, np.clip(out_a, 0.0, 1.0)], axis=-1).astype(np.float32)
+    """Composite `fg` over `bg` with the W3C-style blend `mode`, factor and optional 2-D matte.
+
+    `factor` and the clipped matte scale the foreground's source alpha only — the colours, backdrop alpha
+    and factor are never pre-clamped — then `_composite_images` runs the premultiplied source-over
+    equation and safely unpremultiplies once.
+    """
+    return _composite_images(fg, bg, factor, mode, mask)
 
 
 def _shift(image: np.ndarray, dx: float, dy: float, order: int = 1) -> np.ndarray:
@@ -1518,19 +1551,16 @@ def _invert_alpha(inputs, params, context):
 
 @_processor("premultiply")
 def _premultiply(inputs, params, context):
+    """Explicit pointwise premultiply node: straight RGB × alpha, alpha copied through untouched."""
     image = to_image(inputs.get("input"), context)
-    out = image.copy()
-    out[..., :3] *= out[..., 3:4]
-    return {"output": image_value(out)}
+    return {"output": image_value(premultiply(image))}
 
 
 @_processor("unpremultiply")
 def _unpremultiply(inputs, params, context):
+    """Explicit pointwise unpremultiply node: safe-alpha division or RGB 0, alpha bit-identical."""
     image = to_image(inputs.get("input"), context)
-    alpha = image[..., 3:4]
-    out = image.copy()
-    out[..., :3] = np.where(alpha > 1e-8, out[..., :3] / np.where(alpha > 1e-8, alpha, 1.0), 0.0)
-    return {"output": image_value(out)}
+    return {"output": image_value(unpremultiply(image))}
 
 
 @_processor("copy_alpha")
@@ -2303,28 +2333,37 @@ def _z_combine(inputs, params, context):
     depth_b = to_scalar(inputs.get("depth_b"), context)
     choose_a = depth_a <= depth_b
     weight = np.where(choose_a, 1.0, 0.0)[..., None]
-    image = image_a * weight + image_b * (1.0 - weight)
+    image = _zero_unsafe_rgb(image_a * weight + image_b * (1.0 - weight))
     return {"output": image_value(image), "depth": depth_value(np.minimum(depth_a, depth_b))}
 
 
 @_processor("dissolve")
 def _dissolve(inputs, params, context):
+    """Interpolate two straight-alpha images in premultiplied space, then safely unpremultiply once."""
     a, b = to_image(inputs.get("a"), context), to_image(inputs.get("b"), context)
     factor = float(params.get("factor", 0.5))
-    return {"output": image_value(a * (1.0 - factor) + b * factor)}
+    premultiplied = premultiply(a) * (1.0 - factor) + premultiply(b) * factor
+    return {"output": image_value(unpremultiply(premultiplied))}
 
 
 @_processor("difference")
 def _difference(inputs, params, context):
+    """Absolute RGB channel difference × gain using the first input's alpha (hidden RGB zeroed)."""
     a, b = to_image(inputs.get("a"), context), to_image(inputs.get("b"), context)
     gain = float(params.get("gain", 1.0))
     out = a.copy()
     out[..., :3] = np.abs(a[..., :3] - b[..., :3]) * gain
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("light_wrap")
 def _light_wrap(inputs, params, context):
+    """Add safely blurred background light to foreground edges in proportion to inverse foreground alpha.
+
+    `wrap` is the shared premultiplied Gaussian of `bg` (hidden RGB cannot bleed), weighted by
+    `(1 - fg.a) * (1 - mask) * intensity`; the result keeps the foreground alpha and zeroes RGB wherever
+    that alpha is unsafe.
+    """
     fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
     radius = max(0.1, float(params.get("radius", 30.0)) / 3.0)
     intensity = float(params.get("intensity", 0.6))
@@ -2335,7 +2374,7 @@ def _light_wrap(inputs, params, context):
         edge = edge * (1.0 - mask[..., None])
     out = fg.copy()
     out[..., :3] += wrap[..., :3] * edge * intensity
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("drop_shadow")
@@ -2352,15 +2391,21 @@ def _drop_shadow(inputs, params, context):
 
 @_processor("stroke")
 def _stroke(inputs, params, context):
+    """Composite a solid ring of the display-coded colour over the image with shared straight-alpha maths.
+
+    The colour parameter is decoded once to linear (sRGB EOTF via `colour.decode_colour_param`); the ring
+    matte is the growth of the input alpha/mask beyond its edge, and it is composited as the source of a
+    source-over operation so hidden RGB under transparent pixels cannot fringe through the ring.
+    """
     image = to_image(inputs.get("input"), context)
     matte = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else image[..., 3]
     width = max(1, int(params.get("width", 4)))
     ring = np.clip(ndimage.maximum_filter(matte, size=2 * width + 1, mode="nearest") - matte, 0.0, 1.0)
-    colour = _colour(params.get("color", "#ffffff"))[:3]
-    out = image.copy()
-    out[..., :3] = out[..., :3] * (1.0 - ring[..., None]) + colour * ring[..., None]
-    out[..., 3] = np.maximum(out[..., 3], ring)
-    return {"output": image_value(out)}
+    colour = decode_colour_param(params.get("color", "#ffffff"))[:3]
+    ring_image = np.empty_like(image)
+    ring_image[..., :3] = colour
+    ring_image[..., 3] = ring
+    return {"output": image_value(_over(ring_image, image))}
 
 
 @_processor("texture_overlay")
@@ -2374,11 +2419,18 @@ def _texture_overlay(inputs, params, context):
 
 @_processor("premultiplied_merge")
 def _premultiplied_merge(inputs, params, context):
-    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
-    factor = float(params.get("factor", 1.0))
-    fg = fg.copy()
-    fg[..., 3] *= factor
-    return {"output": image_value(_over(fg, bg))}
+    """Explicit pointwise premultiply node: RGB × alpha with alpha unchanged (no composite double step).
+
+    The foreground (or legacy `input`, falling back to `bg` when only the backdrop socket is wired) is
+    passed through the shared `premultiply` helper; the declared background socket and `factor` parameter
+    remain for graph compatibility and do not pre-composite or rescale again.
+    """
+    value = inputs.get("fg")
+    if value is None:
+        value = inputs.get("input")
+    if value is None:
+        value = inputs.get("bg")
+    return {"output": image_value(premultiply(to_image(value, context)))}
 
 
 # --- mask / keying processors ---------------------------------------------------------------------------------
@@ -2439,7 +2491,7 @@ def _luma_key(inputs, params, context):
     matte = _smoothstep(low - softness, high + softness, _luma(image))
     out = image.copy()
     out[..., 3] *= matte
-    return {"output": image_value(out), "matte": mask_value(matte)}
+    return {"output": image_value(_zero_unsafe_rgb(out)), "matte": mask_value(matte)}
 
 
 @_processor("chroma_key")
@@ -2459,7 +2511,7 @@ def _chroma_key(inputs, params, context):
             out[..., spill] = np.where(out[..., spill] > other,
                                        out[..., spill] * (1.0 - strength) + other * strength, out[..., spill])
     out[..., 3] *= matte
-    return {"output": image_value(out), "matte": mask_value(matte)}
+    return {"output": image_value(_zero_unsafe_rgb(out)), "matte": mask_value(matte)}
 
 
 @_processor("difference_key")
@@ -2482,7 +2534,7 @@ def _despill(inputs, params, context):
     green_dominance = out[..., 1] - np.maximum(out[..., 0], out[..., 2])
     reduction = np.clip(green_dominance, 0.0, None) * strength * mask
     out[..., 1] -= reduction
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("matte_cleanup")
@@ -2506,7 +2558,7 @@ def _edge_extend(inputs, params, context):
     blend = np.clip(matte, 0.0, 1.0)[..., None]
     out = image * blend + blurred * (1.0 - blend)
     out[..., 3] = image[..., 3]
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("holdout")
@@ -2515,7 +2567,7 @@ def _holdout(inputs, params, context):
     matte = to_mask(inputs.get("mask"), context)
     out = image.copy()
     out[..., 3] *= (1.0 - matte)
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("alpha_matte")
@@ -2529,7 +2581,7 @@ def _mask_mix(inputs, params, context):
     matte = to_mask(inputs.get("mask"), context)
     out = image.copy()
     out[..., 3] *= matte
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("matte_from_depth")
