@@ -895,22 +895,33 @@ visible pixels. Completed tasks (WP2-4 shipped before WP2-3 per the dependency l
   Unknown modes raise `ValueError` instead of silently falling back; node spec, socket keys (`fg`, `bg`, image
   type), output key (`output`), mode enum and `Over` default are unchanged. Documented the six-mode contract and
   intentional semi-transparent appearance correction in `docs/compositor.md`.
+* **WP2-7 (`af97b3a`) — alpha classification and coverage guard** — `nodes.ALPHA_CLASSIFICATIONS` classifies every
+  one of the 144 `NODE_KINDS` into the five pinned families (`raw` exactly the 10 data kinds, `spatial` 27,
+  `composite` 15, `explicit` 18 geometry/resampling kinds, `pointwise` 74); `alpha_category(kind)` returns the
+  family or raises `KeyError`, and `alpha_coverage_problems(kinds)` lists unclassified/unknown-category kinds
+  (`[]` for all `NODE_KINDS`). All three (plus `ALPHA_CATEGORIES`) are exported from `nodes.__all__` and
+  `fractalchemy.compositor`. Local `1e-8` literals in `nodes.py` now reference `ALPHA_EPSILON` (same value).
+  Audit fixes zero unsafe RGB in `shape`, `set_alpha`, `alpha_from_luma`, `invert_alpha`, `copy_alpha`, `copy_rgb`,
+  `alpha_threshold`, `channel_boolean`, `set_channel`, `shuffle`, `combine_rgba`, `combine_hsva`, feathered
+  `crop` and alpha-selected `invert`; masks/keying/edge paths keep 2-D float32 mattes. `docs/compositor.md`
+  documents the families, coverage guard and audit fixes.
 
-Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-6 contract tests (60 after
-WP2-4, 80 after WP2-3, 116 after WP2-5, 173 after WP2-6; WP2-6 adds the independent `ref_porter_duff` reference and
-four pinned tests, with the mode × alpha-pair table parametrised). `plans/compositor-{tasks,tests,improvements-plan}.md`
-carry completion progress; contract text is unchanged.
+Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-7 contract tests (60 after
+WP2-4, 80 after WP2-3, 116 after WP2-5, 173 after WP2-6, 178 after WP2-7; WP2-6 adds the independent
+`ref_porter_duff` reference and mode × alpha-pair table, and WP2-7 adds the classification/coverage, AST
+duplicate-premultiply, fringe key/matte/stroke, 2-D mask and existing-broadness tests).
+`plans/compositor-{tasks,tests,improvements-plan}.md` carry completion progress; contract text is unchanged.
 
-### Verification (WP2 through WP2-6)
+### Verification (WP2 through WP2-7)
 ```
 .venv/bin/pytest -q tests/test_compositor_alpha.py
-# 173 passed
+# 178 passed
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
     tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
     tests/test_final_render.py tests/test_compositor_docs.py
-# 373 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+# 378 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
 .venv/bin/ruff check .    # All checks passed!
 .venv/bin/pytest -q tests/test_compositor_docs.py    # 2 passed
 ```
 
-Next task: **WP2-7** — audit/classify every processor and add the alpha coverage guard.
+Next task: **WP2-8** — document the WP2 alpha contract and appearance changes.
