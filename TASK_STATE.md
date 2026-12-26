@@ -868,20 +868,40 @@ visible pixels. Completed tasks (WP2-4 shipped before WP2-3 per the dependency l
   **Intentional appearance correction:** `erode`, `dilate`, `open` and `close` filter **all four premultiplied RGBA
   channels** (not alpha alone), then unpremultiply safely, so edge colour is clipped with coverage; zero
   radius/size/strength/amount remain exact no-ops. Documented in `docs/compositor.md`.
+* **WP2-5 (`8131f54`) — W3C-style premultiplied blend and compositing** — `_blend_rgb` keeps the pinned 15-mode
+  straight-colour `B(Cb, Cs)` table and guarded Divide / Colour Dodge / Colour Burn denominators (float32 inputs,
+  or float64 when given float64 for guard precision); new `_composite_images` implements
+  `co = as*(1-ab)*Cs + as*ab*B(Cb, Cs) + (1-as)*ab*Cb` and `ao_raw = as + ab*(1-as)` with
+  `as = fg.a * factor * clip(mask, 0, 1)` (mask only when supplied), no input colour/alpha/factor pre-clamp,
+  straight output via shared `alpha.unpremultiply` and `alpha.safe_alpha` on raw float64 `ao_raw` (RGB exactly 0
+  when unsafe, output alpha clipped only here). `_over`, `_mix_images`, `_mix`/merge, `_alpha_over`, `_alpha_under`
+  (existing background-as-source call order preserved), `_key_mix`, `_texture_overlay` and `_drop_shadow` route
+  through it; `_premultiply` / `_unpremultiply` nodes call the shared WP2-1 helpers directly. `dissolve` interpolates
+  premultiplied RGBA then safely unpremultiplies; `difference`, `light_wrap`, `stroke` and `z_combine` zero RGB
+  where alpha is unsafe; `stroke` decodes its colour with `colour.decode_colour_param` (linear) and composites the
+  ring over the image via `_over`; `light_wrap` adds the shared premultiplied blurred background weighted by inverse
+  foreground alpha (`(1 - fg.a) * (1 - mask) * intensity`). `premultiplied_merge` is the pinned explicit pointwise
+  premultiply operation (`fg` RGB × alpha, alpha shared-bit-identical; legacy `input`/`bg` fallback, declared
+  `bg`/`factor` kept for graph compatibility, no double premultiply). Mask/key paths (`luma_key`, `chroma_key`,
+  `despill`/`spill_suppress`, `edge_extend`, `holdout`, `mask_mix`) zero unsafe RGB while masks remain 2-D float32;
+  `_porter_duff` deliberately untouched (WP2-6). **Intentional appearance correction:** semi-transparent blends and
+  composites now follow associated-alpha source-over maths; opaque outputs are numerically unchanged. Documented in
+  `docs/compositor.md`.
 
-Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-4 contract tests (60 after
-WP2-4, 80 after WP2-3). `plans/compositor-{tasks,tests,improvements-plan}.md` carry completion progress; contract
-text is unchanged.
+Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-5 contract tests (60 after
+WP2-4, 80 after WP2-3, 116 after WP2-5; WP2-5 pinned 8 test functions including parametrised modes).
+`plans/compositor-{tasks,tests,improvements-plan}.md` carry completion progress; contract text is unchanged.
 
-### Verification (WP2 through WP2-3)
+### Verification (WP2 through WP2-5)
 ```
 .venv/bin/pytest -q tests/test_compositor_alpha.py
-# 80 passed
+# 116 passed
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
     tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
     tests/test_final_render.py tests/test_compositor_docs.py
-# 280 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+# 316 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
 .venv/bin/ruff check .    # All checks passed!
+.venv/bin/pytest -q tests/test_compositor_docs.py    # 2 passed
 ```
 
-Next task: **WP2-5** — correct blend and compositing equations to premultiplied W3C-style maths.
+Next task: **WP2-6** — implement explicit straight-alpha Porter-Duff modes.
