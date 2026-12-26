@@ -841,7 +841,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_main_window.py tests/te
 .venv/bin/pytest -q tests/test_compositor_docs.py    # 2 passed
 ```
 
-## Compositor WP2 — premultiplied-alpha contract (in progress)
+## Compositor WP2 — premultiplied-alpha contract (complete)
 
 Branch `compositor`, tasks from `plans/compositor-tasks.md` against the pinned contract in
 `plans/compositor-tests.md`. The pipeline stays linear straight-alpha float32; spatial operations now premultiply
@@ -905,23 +905,40 @@ visible pixels. Completed tasks (WP2-4 shipped before WP2-3 per the dependency l
   `alpha_threshold`, `channel_boolean`, `set_channel`, `shuffle`, `combine_rgba`, `combine_hsva`, feathered
   `crop` and alpha-selected `invert`; masks/keying/edge paths keep 2-D float32 mattes. `docs/compositor.md`
   documents the families, coverage guard and audit fixes.
+* **WP2-8 (`444d485`) — alpha contract documentation and appearance notes** — `docs/compositor.md` now has a clear
+  “Image contract and alpha” section describing linear straight-alpha float32 `Value` images, the
+  `compositor/alpha.py` helpers and `1e-8` epsilon, premultiplied filtering/resampling/compositing, the explicit
+  Porter-Duff modes, the classification/coverage guard, and the affected node families (filters/morphology,
+  resampling/geometry, compositing/blending, keying/mattes/masks). It states the intentional appearance change for
+  hidden RGB and semi-transparent blends, that morphology filters RGBA colour (not alpha alone), and cross-references
+  the WP4 colour-and-appearance notes. `tests/test_compositor_docs.py` adds the WP2 docs-contract test and the
+  TASK_STATE/WP2 suite check.
 
 Test/fixture updates: `tests/test_compositor_alpha.py` extended with the WP2-1..WP2-7 contract tests (60 after
 WP2-4, 80 after WP2-3, 116 after WP2-5, 173 after WP2-6, 178 after WP2-7; WP2-6 adds the independent
 `ref_porter_duff` reference and mode × alpha-pair table, and WP2-7 adds the classification/coverage, AST
 duplicate-premultiply, fringe key/matte/stroke, 2-D mask and existing-broadness tests).
+`tests/test_compositor_docs.py` adds the WP2 docs contract and TASK_STATE/suite tests (4 docs tests after WP2-8).
 `plans/compositor-{tasks,tests,improvements-plan}.md` carry completion progress; contract text is unchanged.
 
-### Verification (WP2 through WP2-7)
+### Verification (WP2 exit)
 ```
 .venv/bin/pytest -q tests/test_compositor_alpha.py
 # 178 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_alpha.py tests/test_compositor.py \
+    tests/test_compositor_typed.py
+# 236 passed
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
     tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
     tests/test_final_render.py tests/test_compositor_docs.py
-# 378 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+# 380 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
 .venv/bin/ruff check .    # All checks passed!
-.venv/bin/pytest -q tests/test_compositor_docs.py    # 2 passed
+.venv/bin/pytest -q tests/test_compositor_docs.py    # 4 passed
 ```
 
-Next task: **WP2-8** — document the WP2 alpha contract and appearance changes.
+WP2 exit criteria verified: fringe/key/matte/stroke and hidden-RGB tests pass; the independent blend and
+Porter-Duff formula references match; opaque grading/compositing regressions are unchanged
+(`tests/test_compositor.py` and the opaque alpha tests); the classification/coverage guard and the AST
+duplicate-premultiply checks pass.
+
+Next task: **WP3-1** — declare domain-policy metadata for every node kind.
