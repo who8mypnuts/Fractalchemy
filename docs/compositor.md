@@ -91,6 +91,18 @@ the working image stays at full resolution (4K float RGBA is ≈ 256 MB — the 
 Generators (Ramp, Checker, Noise, Shape …) use the source / project resolution passed in the evaluation context, so a
 generator feeding an Output is the size of the render.
 
+## Image contract and alpha
+
+Every `Value` travelling between processors is a **linear, straight-alpha `(H, W, 4)` float32 image** (or a typed
+2-D float32 mask / scalar / depth plane, or a `(H, W, C)` float32 vector). Premultiplied data exists only
+transiently inside the shared helpers in `compositor/alpha.py` — `premultiply`, `unpremultiply`, `safe_alpha`,
+`run_premultiplied`, `run_gaussian`, `sample_plane`, `sample_premultiplied`, `shift_plane` and
+`shift_premultiplied` — and every filter, resampling pass and composite returns straight-alpha float32 RGB. An
+alpha is **unsafe** when it is non-finite or not strictly above the `1e-8` alpha epsilon (`ALPHA_EPSILON`);
+`unpremultiply` then sets RGB to exactly `0` and copies alpha through unchanged instead of dividing (no warning,
+no alpha clamp). Clamping to `0..1` happens only at the display / save edges, except for the explicitly documented
+final output alpha of blend / composite nodes.
+
 Every spatial operation — blur, resample, translation, and each coordinate warp (transform, corner pin, shear, polar,
 kaleidoscope, twirl, ripple, displace, STMap, lens distortion) — runs through the shared helpers in
 `compositor/alpha.py`: it premultiplies, interpolates, and unpremultiplies safely, so a transparent neighbour
@@ -102,10 +114,11 @@ so they stay per-channel and carry straight RGBA — hidden RGB included — bit
 The neighbourhood filters — `box_blur`, `median`, `bilateral`, `defocus`, `denoise`, `pixelate`, the average-shift
 blurs (`motion_blur` / `directional_blur`), `zoom_blur` and `radial_blur` — follow the same contract: RGB and alpha
 are filtered together in premultiplied space and unpremultiplied once at the end, so hidden RGB under alpha 0 never
-contributes and average-shift copies sum without darkening partially covered pixels. Morphological `erode` / `dilate`
-/ `open` / `close` filter **all four premultiplied RGBA channels** (not alpha alone), then safely unpremultiply: near
-opaque, transparent and semi-transparent edges the structuring element clips colour as well as coverage, an intentional
-appearance correction for semi-transparent pixels. Zero radius / size / strength / amount remain exact no-ops.
+contributes and average-shift copies sum without darkening partially covered pixels. **Morphology** (`erode` /
+`dilate` / `open` / `close`) filters **all four premultiplied RGBA channels** (not alpha alone), then safely
+unpremultiplies: near opaque, transparent and semi-transparent edges the structuring element clips colour as well as
+coverage. That RGBA/colour change for semi-transparent pixels is an intentional appearance correction, not an
+alpha-only operation; zero radius / size / strength / amount remain exact no-ops.
 
 Blend and composite nodes use **W3C-style premultiplied source-over maths** and return straight-alpha RGB. The
 straight blend function `B(Cb, Cs)` is evaluated on un-premultiplied colours with no pre-clamp for all 15 modes
@@ -142,20 +155,43 @@ rejected rather than silently falling back.
 
 Every node kind declares its alpha family in `ALPHA_CLASSIFICATIONS` (`compositor/nodes.py`) — one of
 `pointwise`, `spatial`, `composite`, `explicit` or `raw` — returning it through `alpha_category`; the
-`alpha_coverage_problems` helper and the coverage guard in `tests/test_compositor_alpha.py` fail when a kind is
-missing or mis-categorised (the `raw` set is exactly `input`, `viewer`, `time`, `value`, `math`, `map_range`,
-`scalar_clamp`, `scalar_mix`, `compare` and `switch_data`). The same audit zeroes hidden RGB on the alpha/matte
-and channel nodes (`shape`, `set_alpha`, `alpha_from_luma`, `invert_alpha`, `copy_alpha`, `copy_rgb`,
-`alpha_threshold`, `channel_boolean`, `set_channel`, `shuffle`, `combine_rgba`, `combine_hsva`, feathered
-`crop`, and `invert` with alpha selected) whenever alpha is unsafe, while mask/matte sockets stay 2-D float32
-planes. An AST guard in that test module rejects ad-hoc RGB×alpha multiplication or local `1e-8` thresholds
-outside the shared alpha helpers and the explicit `premultiply` / `unpremultiply` wrappers.
+`alpha_coverage_problems` helper and the coverage test / classification guard
+(`tests/test_compositor_alpha.py::test_every_node_kind_has_alpha_classification`) fail when a kind is missing or
+mis-categorised (the `raw` set is exactly `input`, `viewer`, `time`, `value`, `math`, `map_range`, `scalar_clamp`,
+`scalar_mix`, `compare` and `switch_data`). The same audit zeroes hidden RGB on the alpha/matte and channel nodes
+(`shape`, `set_alpha`, `alpha_from_luma`, `invert_alpha`, `copy_alpha`, `copy_rgb`, `alpha_threshold`,
+`channel_boolean`, `set_channel`, `shuffle`, `combine_rgba`, `combine_hsva`, feathered `crop`, and `invert` with
+alpha selected) whenever alpha is unsafe, while mask/matte sockets stay 2-D float32 planes. An AST guard in that
+test module rejects ad-hoc RGB×alpha multiplication or local `1e-8` thresholds outside the shared alpha helpers
+and the explicit `premultiply` / `unpremultiply` wrappers.
 
-**Intentional appearance change:** semi-transparent blends and composites differ from the old ad-hoc channel
-formula (correct associated-alpha maths and Porter-Duff reference equations); fully opaque outputs are
-numerically unchanged. Existing graphs keep their parameters and mode names unchanged.
+**Affected node families and intentional appearance change.** Graphs that carried transparent bright hidden RGB
+or relied on the old ad-hoc semi-transparent blending intentionally look different now: filters and morphology,
+resampling / geometry, compositing / blending, and keying / matte / mask paths all follow the corrected alpha
+contract, while fully opaque grading and compositing outputs are numerically unchanged.
 
-### Node kinds
+* **Filters and morphology** — `blur`, `box_blur`, `median`, `bilateral`, `defocus`, `motion_blur`,
+  `directional_blur`, `zoom_blur`, `radial_blur`, `glow`, `fog_glow`, `streaks`, `high_pass`, `low_pass`,
+  `sharpen`, `diffusion`, `denoise`, `pixelate`, `edge_detect`, `emboss`, `erode`, `dilate`, `open`, `close`.
+  Filtering runs on premultiplied RGBA; morphology filters RGBA colour as well as coverage.
+* **Resampling and geometry** — `transform`, `crop`, `resize`, `reformat`, `corner_pin`, `mirror`, `rotate90`,
+  `offset_wrap`, `tile`, `border_extend`, `shear`, `polar`, `kaleidoscope`, `twirl`, `ripple`, `displace`,
+  `stmap`, `lens_distortion`. Interpolating nodes resample premultiplied; lossless flips, turns, tiles and the
+  wrap mode of Offset / Wrap remain per-channel and preserve hidden RGB bit for bit.
+* **Compositing and blending** — `mix`, `merge`, `alpha_over`, `alpha_under`, `porter_duff`, `key_mix`,
+  `drop_shadow`, `stroke`, `texture_overlay`, `difference`, `dissolve`, `light_wrap`, `z_combine`, `depth_merge`,
+  `premultiplied_merge`. Semi-transparent blends and composites use the W3C-style source-over equation and the
+  explicit six-mode Porter-Duff reference formulas; hidden RGB under transparent output is exactly 0.
+* **Keying, mattes and masks** — `luma_key`, `chroma_key`, `difference_key`, `despill` / `spill_suppress`,
+  `edge_extend`, `holdout`, `mask_mix`, `alpha_matte`, `matte_cleanup`, `mask_blur`, `shape`, and the alpha/matte
+  channel nodes listed above. Mask and matte outputs remain 2-D float32 planes and never pick up an RGB channel.
+
+The coverage test, the AST duplicate-premultiply guard and the pinned references in `tests/test_compositor_alpha.py`
+verify per-kind classification, fringe paths, blend/Porter-Duff formulas and unchanged opaque results. See the WP4
+colour-and-appearance notes for colour-parameter linearisation and frame/source changes; those notes intentionally
+leave this alpha contract unchanged.
+
+## Node kinds
 
 Every kind declares its category, description, search keywords, typed inputs and outputs, and its parameters with
 kind, range and default (`NODE_KINDS` in `compositor/nodes.py`; 142 are addable). Processor functions are registered by
