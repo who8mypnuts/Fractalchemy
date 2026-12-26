@@ -27,7 +27,7 @@ from typing import Any, Callable
 import numpy as np
 from scipy import ndimage
 
-from .alpha import (premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
+from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
                     sample_premultiplied, shift_plane, shift_premultiplied, unpremultiply)
 from .colour import decode_colour_param, linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
 
@@ -708,6 +708,71 @@ NODE_KINDS: dict[str, NodeKind] = {kind.key: kind for kind in _DEFINITIONS}
 ADDABLE_KINDS: tuple[NodeKind, ...] = tuple(kind for kind in _DEFINITIONS if kind.key not in ("input", "viewer"))
 GRADING_KINDS = ADDABLE_KINDS                     # backwards-compatible name
 
+# --- WP2 alpha classifications ----------------------------------------------------------------------------------
+# Every node kind is audited into one of five alpha families.  The lists are deliberately explicit: adding a new
+# kind to `_DEFINITIONS` without adding it here leaves `ALPHA_CLASSIFICATIONS` short of `set(NODE_KINDS)`, which the
+# coverage guard (`alpha_coverage_problems`) and its test report instead of silently defaulting it to pointwise.
+_ALPHA_FAMILIES: dict[str, frozenset[str]] = {
+    # Values that carry no image alpha semantics: pure data/control inputs and scalar utilities.
+    "raw": frozenset({
+        "input", "viewer", "time", "value", "math", "map_range", "scalar_clamp", "scalar_mix", "compare",
+        "switch_data",
+    }),
+    # Neighbourhood / morphological filters; they must run premultiplied or keep plain 2-D matte planes.
+    "spatial": frozenset({
+        "blur", "box_blur", "median", "bilateral", "defocus", "motion_blur", "directional_blur", "zoom_blur",
+        "radial_blur", "glow", "fog_glow", "streaks", "high_pass", "low_pass", "sharpen", "diffusion", "denoise",
+        "pixelate", "erode", "dilate", "open", "close", "edge_detect", "emboss", "mask_blur", "matte_cleanup",
+        "edge_extend",
+    }),
+    # Multi-input blend / compositing nodes using the shared straight-alpha source-over maths.
+    "composite": frozenset({
+        "mix", "merge", "alpha_over", "alpha_under", "porter_duff", "key_mix", "drop_shadow", "stroke",
+        "texture_overlay", "difference", "dissolve", "light_wrap", "premultiplied_merge", "z_combine",
+        "depth_merge",
+    }),
+    # Geometry / resampling nodes that explicitly sample or reformat an image (lossless flips still stay per-channel).
+    "explicit": frozenset({
+        "transform", "crop", "resize", "reformat", "corner_pin", "mirror", "rotate90", "offset_wrap", "tile",
+        "border_extend", "shear", "polar", "kaleidoscope", "twirl", "ripple", "displace", "stmap",
+        "lens_distortion",
+    }),
+    # Pointwise generators, grades, channel/mask/key/utility operations and the explicit premultiply wrappers.
+    "pointwise": frozenset({
+        "color", "gradient", "checker", "grid", "noise", "voronoi", "wave", "bricks", "shape", "read_image",
+        "constant_mask", "noise_mask", "color_ramp", "exposure", "gamma", "contrast", "saturation", "brightness",
+        "levels", "curves", "hue_saturation", "hue_shift", "color_balance", "white_balance", "cdl", "channel_mixer",
+        "invert", "posterize", "threshold", "solarize", "tint", "vibrance", "split_toning", "desaturate",
+        "gradient_map", "clamp", "tonemap", "color_space", "false_color", "bleach_bypass", "color_suppress",
+        "separate_rgba", "combine_rgba", "separate_rgb", "combine_rgb", "separate_hsva", "combine_hsva", "shuffle",
+        "set_alpha", "alpha_from_luma", "invert_alpha", "premultiply", "unpremultiply", "copy_alpha", "copy_rgb",
+        "channel_boolean", "set_channel", "extract_pass", "combine_pass", "alpha_threshold", "switch",
+        "rectangle_mask", "ellipse_mask", "mask_combine", "mask_levels", "luma_key", "chroma_key", "difference_key",
+        "despill", "spill_suppress", "holdout", "alpha_matte", "mask_mix", "matte_from_depth",
+    }),
+}
+ALPHA_CATEGORIES = frozenset({"pointwise", "spatial", "composite", "explicit", "raw"})
+ALPHA_CLASSIFICATIONS: dict[str, str] = {
+    kind: category for category, kinds in _ALPHA_FAMILIES.items() for kind in kinds
+}
+
+
+def alpha_category(kind: str) -> str:
+    """The audited alpha family of `kind`; an unknown kind raises `KeyError` (no silent default)."""
+    return ALPHA_CLASSIFICATIONS[kind]
+
+
+def alpha_coverage_problems(kinds) -> list[str]:
+    """Every kind in `kinds` that lacks a classification or maps to an unknown category."""
+    problems: list[str] = []
+    for kind in kinds:
+        category = ALPHA_CLASSIFICATIONS.get(kind)
+        if category is None:
+            problems.append(f"{kind}: unclassified")
+        elif category not in ALPHA_CATEGORIES:
+            problems.append(f"{kind}: unknown category {category!r}")
+    return problems
+
 
 def default_params(kind: str) -> dict[str, Any]:
     """The parameters of a fresh node of `kind` (an empty dict for input / viewer)."""
@@ -883,7 +948,7 @@ def _resized(plane: np.ndarray, height: int, width: int) -> np.ndarray:
 
 def _smoothstep(edge0: float, edge1: float, values: np.ndarray) -> np.ndarray:
     """Hermite interpolation from 0 at `edge0` to 1 at `edge1` (safe for equal edges)."""
-    if abs(edge1 - edge0) < 1e-8:
+    if abs(edge1 - edge0) < ALPHA_EPSILON:
         return (values >= edge1).astype(np.float32)
     x = np.clip((values - edge0) / (edge1 - edge0), 0.0, 1.0)
     return (x * x * (3.0 - 2.0 * x)).astype(np.float32)
@@ -901,11 +966,11 @@ def _rgb_to_hsv(rgb: np.ndarray) -> np.ndarray:
     maxc = np.max(rgb[..., :3], axis=-1)
     minc = np.min(rgb[..., :3], axis=-1)
     delta = maxc - minc
-    safe = np.where(delta > 1e-8, delta, 1.0)
+    safe = np.where(delta > ALPHA_EPSILON, delta, 1.0)
     rc, gc, bc = (maxc - r) / safe, (maxc - g) / safe, (maxc - b) / safe
     hue = np.where(maxc == r, bc - gc, np.where(maxc == g, 2.0 + rc - bc, 4.0 + gc - rc))
     hue = (hue / 6.0) % 1.0
-    sat = np.where(maxc > 1e-8, delta / np.where(maxc > 1e-8, maxc, 1.0), 0.0)
+    sat = np.where(maxc > ALPHA_EPSILON, delta / np.where(maxc > ALPHA_EPSILON, maxc, 1.0), 0.0)
     return np.stack([hue, sat, maxc], axis=-1).astype(np.float32)
 
 
@@ -998,11 +1063,11 @@ def _blend_rgb(fg: np.ndarray, bg: np.ndarray, mode: str) -> np.ndarray:
     if mode == "max":
         return np.maximum(fg, bg)
     if mode == "divide":
-        return fg / np.where(np.abs(bg) > 1e-8, bg, 1e-8)
+        return fg / np.where(np.abs(bg) > ALPHA_EPSILON, bg, ALPHA_EPSILON)
     if mode == "colour dodge":
-        return np.where(fg >= 1.0, 1.0, np.minimum(1.0, bg / np.where(1.0 - fg > 1e-8, 1.0 - fg, 1e-8)))
+        return np.where(fg >= 1.0, 1.0, np.minimum(1.0, bg / np.where(1.0 - fg > ALPHA_EPSILON, 1.0 - fg, ALPHA_EPSILON)))
     if mode == "colour burn":
-        return np.where(fg <= 0.0, 0.0, 1.0 - np.minimum(1.0, (1.0 - bg) / np.where(fg > 1e-8, fg, 1e-8)))
+        return np.where(fg <= 0.0, 0.0, 1.0 - np.minimum(1.0, (1.0 - bg) / np.where(fg > ALPHA_EPSILON, fg, ALPHA_EPSILON)))
     return fg
 
 
@@ -1284,7 +1349,7 @@ def _invert(inputs, params, context):
         out[..., :3] = 1.0 - out[..., :3]
     if "Alpha" in channels:
         out[..., 3] = 1.0 - out[..., 3]
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out) if "Alpha" in channels else out)}
 
 
 @_processor("posterize")
@@ -1485,14 +1550,14 @@ def _combine_rgba(inputs, params, context):
     channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
     alpha = to_scalar(inputs.get("a"), context) if inputs.get("a") is not None else np.ones(
         (context.height, context.width), np.float32)
-    return {"output": image_value(np.stack([*channels, alpha], axis=-1))}
+    return {"output": image_value(_zero_unsafe_rgb(np.stack([*channels, alpha], axis=-1)))}
 
 
 @_processor("combine_rgb")
 def _combine_rgb(inputs, params, context):
     channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
     alpha = np.ones((context.height, context.width), np.float32)
-    return {"output": image_value(np.stack([*channels, alpha], axis=-1))}
+    return {"output": image_value(_zero_unsafe_rgb(np.stack([*channels, alpha], axis=-1)))}
 
 
 @_processor("separate_hsva")
@@ -1509,7 +1574,8 @@ def _combine_hsva(inputs, params, context):
                     to_scalar(inputs.get("v"), context)], axis=-1)
     alpha = to_scalar(inputs.get("a"), context) if inputs.get("a") is not None else np.ones(
         (context.height, context.width), np.float32)
-    return {"output": image_value(np.concatenate([_hsv_to_rgb(hsv), alpha[..., None]], axis=-1))}
+    return {"output": image_value(_zero_unsafe_rgb(
+        np.concatenate([_hsv_to_rgb(hsv), alpha[..., None]], axis=-1)))}
 
 
 @_processor("shuffle")
@@ -1520,7 +1586,7 @@ def _shuffle(inputs, params, context):
                "Luma": lum, "0": np.zeros_like(lum), "1": np.ones_like(lum)}
     channels = [sources.get(str(params.get(key, key.upper())), image[..., index])
                 for index, key in enumerate(("r", "g", "b", "a"))]
-    return {"output": image_value(np.stack(channels, axis=-1))}
+    return {"output": image_value(_zero_unsafe_rgb(np.stack(channels, axis=-1)))}
 
 
 @_processor("set_alpha")
@@ -1529,7 +1595,7 @@ def _set_alpha(inputs, params, context):
     alpha = to_mask(inputs.get("mask"), context)
     out = image.copy()
     out[..., 3] = alpha
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("alpha_from_luma")
@@ -1538,7 +1604,7 @@ def _alpha_from_luma(inputs, params, context):
     matte = np.clip(_luma(image), 0.0, 1.0)
     out = image.copy()
     out[..., 3] = matte
-    return {"output": image_value(out), "matte": mask_value(matte)}
+    return {"output": image_value(_zero_unsafe_rgb(out)), "matte": mask_value(matte)}
 
 
 @_processor("invert_alpha")
@@ -1546,7 +1612,7 @@ def _invert_alpha(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     out = image.copy()
     out[..., 3] = 1.0 - out[..., 3]
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("premultiply")
@@ -1569,7 +1635,7 @@ def _copy_alpha(inputs, params, context):
     source = to_image(inputs.get("source"), context)
     out = image.copy()
     out[..., 3] = _fit_shape(source[..., 3], context.height, context.width)
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("copy_rgb")
@@ -1578,7 +1644,7 @@ def _copy_rgb(inputs, params, context):
     source = to_image(inputs.get("source"), context)
     out = image.copy()
     out[..., :3] = _fit_channels(source[..., :3], context.height, context.width, 3)
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("channel_boolean")
@@ -1594,7 +1660,7 @@ def _channel_boolean(inputs, params, context):
     elif operation == "Multiply":
         out = a * b
     elif operation == "Divide":
-        out = a / np.where(np.abs(b) > 1e-8, b, 1e-8)
+        out = a / np.where(np.abs(b) > ALPHA_EPSILON, b, ALPHA_EPSILON)
     elif operation == "Min":
         out = np.minimum(a, b)
     elif operation == "Max":
@@ -1605,7 +1671,7 @@ def _channel_boolean(inputs, params, context):
         out = a + b
     result = image.copy()
     result[..., :3] = out
-    return {"output": image_value(result)}
+    return {"output": image_value(_zero_unsafe_rgb(result))}
 
 
 @_processor("set_channel")
@@ -1614,7 +1680,7 @@ def _set_channel(inputs, params, context):
     index = {"R": 0, "G": 1, "B": 2, "A": 3}.get(str(params.get("channel", "R")), 0)
     out = image.copy()
     out[..., index] = float(params.get("value", 1.0))
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("extract_pass")
@@ -1640,7 +1706,7 @@ def _alpha_threshold(inputs, params, context):
     softness = float(params.get("softness", 0.0))
     out = image.copy()
     out[..., 3] = _smoothstep(threshold - softness, threshold + softness, out[..., 3])
-    return {"output": image_value(out)}
+    return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 # --- transform processors -------------------------------------------------------------------------------------
@@ -1682,6 +1748,7 @@ def _crop(inputs, params, context):
     if feather > 0.0 and out.size:
         matte = _shape_mask(EvalContext(out.shape[1], out.shape[0]), 1.0, 1.0, 0.5, 0.5, feather, False)
         out[..., 3] *= matte
+        out = _zero_unsafe_rgb(out)
     return {"output": image_value(out)}
 
 
@@ -2754,7 +2821,7 @@ def _shape(inputs, params, context):
     colour = _colour(params.get("color", "#ffffff"))
     image = _solid(context, colour)
     image[..., 3] = matte
-    return {"output": image_value(image), "matte": mask_value(matte)}
+    return {"output": image_value(_zero_unsafe_rgb(image)), "matte": mask_value(matte)}
 
 
 @_processor("read_image")
@@ -2824,7 +2891,7 @@ def _math(inputs, params, context):
     elif operation == "Multiply":
         out = a * b
     elif operation == "Divide":
-        out = a / np.where(np.abs(b) > 1e-8, b, 1e-8)
+        out = a / np.where(np.abs(b) > ALPHA_EPSILON, b, ALPHA_EPSILON)
     elif operation == "Power":
         out = np.power(np.clip(a, 0.0, None), b)
     elif operation == "Min":
@@ -2913,7 +2980,8 @@ def process(kind: str, pixels: np.ndarray, params: dict[str, Any]) -> np.ndarray
     return value.array if value is not None else pixels
 
 
-__all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
+__all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "ALPHA_CATEGORIES", "ALPHA_CLASSIFICATIONS",
+           "alpha_category", "alpha_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
            "Value", "EvalContext", "default_params", "process", "process_node", "image_value", "mask_value",
            "scalar_value", "depth_value", "vector_value", "colour_value", "to_image", "to_mask", "to_scalar",
            "to_vector", "parse_colour", "REC709", "BLEND_MODES"]

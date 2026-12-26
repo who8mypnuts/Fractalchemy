@@ -140,6 +140,17 @@ source-over helper (`Under` composites the background as source over the foregro
 output alpha is unsafe. Mode names, `fg`/`bg` sockets and the `Over` default are unchanged; unknown modes are
 rejected rather than silently falling back.
 
+Every node kind declares its alpha family in `ALPHA_CLASSIFICATIONS` (`compositor/nodes.py`) — one of
+`pointwise`, `spatial`, `composite`, `explicit` or `raw` — returning it through `alpha_category`; the
+`alpha_coverage_problems` helper and the coverage guard in `tests/test_compositor_alpha.py` fail when a kind is
+missing or mis-categorised (the `raw` set is exactly `input`, `viewer`, `time`, `value`, `math`, `map_range`,
+`scalar_clamp`, `scalar_mix`, `compare` and `switch_data`). The same audit zeroes hidden RGB on the alpha/matte
+and channel nodes (`shape`, `set_alpha`, `alpha_from_luma`, `invert_alpha`, `copy_alpha`, `copy_rgb`,
+`alpha_threshold`, `channel_boolean`, `set_channel`, `shuffle`, `combine_rgba`, `combine_hsva`, feathered
+`crop`, and `invert` with alpha selected) whenever alpha is unsafe, while mask/matte sockets stay 2-D float32
+planes. An AST guard in that test module rejects ad-hoc RGB×alpha multiplication or local `1e-8` thresholds
+outside the shared alpha helpers and the explicit `premultiply` / `unpremultiply` wrappers.
+
 **Intentional appearance change:** semi-transparent blends and composites differ from the old ad-hoc channel
 formula (correct associated-alpha maths and Porter-Duff reference equations); fully opaque outputs are
 numerically unchanged. Existing graphs keep their parameters and mode names unchanged.

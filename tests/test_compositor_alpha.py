@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 import warnings
@@ -20,7 +21,8 @@ from fractalchemy.compositor.alpha import (ALPHA_EPSILON, premultiply, run_gauss
 from fractalchemy.compositor.colour import decode_colour_param
 from fractalchemy.compositor.nodes import (EvalContext, NODE_KINDS, SocketType, _average_shifts, _blend_rgb,
                                             _bright_pass, _blur_image, _fit_shape, _over, _resized, _sample, _shift,
-                                            image_value, mask_value, process, process_node, vector_value)
+                                            image_value, mask_value, process, process_node, scalar_value,
+                                            vector_value)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1715,3 +1717,257 @@ def test_porter_duff_opaque_regression_and_spec_unchanged():
     assert spec.title == "Porter-Duff" and spec.category == "Composite"
     with pytest.raises(ValueError):
         eval_processor("porter_duff", {"fg": image_value(fg), "bg": image_value(bg)}, {"mode": "Clear"})
+
+
+# --- WP2-7: audit/classify every processor and add a coverage guard --------------------------------------------
+def test_every_node_kind_has_alpha_classification(monkeypatch):
+    classifications = node_module.ALPHA_CLASSIFICATIONS
+    assert isinstance(classifications, dict)
+    assert set(classifications) == set(NODE_KINDS)
+    valid = {"pointwise", "spatial", "composite", "explicit", "raw"}
+    assert set(classifications.values()) <= valid
+    assert node_module.ALPHA_CATEGORIES == frozenset(valid)
+    assert compositor.ALPHA_CLASSIFICATIONS is classifications
+    assert compositor.alpha_category is node_module.alpha_category
+    assert compositor.alpha_coverage_problems is node_module.alpha_coverage_problems
+    for kind in NODE_KINDS:
+        assert node_module.alpha_category(kind) == classifications[kind]
+    with pytest.raises(KeyError):
+        node_module.alpha_category("no_such_kind")
+    assert node_module.alpha_coverage_problems(NODE_KINDS) == []
+    problems = node_module.alpha_coverage_problems([*NODE_KINDS, "synthetic_extra_kind"])
+    assert isinstance(problems, list) and len(problems) == 1
+    assert "synthetic_extra_kind" in problems[0]
+
+    raw = {"input", "viewer", "time", "value", "math", "map_range", "scalar_clamp", "scalar_mix", "compare",
+           "switch_data"}
+    spatial = {
+        "blur", "box_blur", "median", "bilateral", "defocus", "motion_blur", "directional_blur", "zoom_blur",
+        "radial_blur", "glow", "fog_glow", "streaks", "high_pass", "low_pass", "sharpen", "diffusion", "denoise",
+        "pixelate", "erode", "dilate", "open", "close", "edge_detect", "emboss", "mask_blur", "matte_cleanup",
+        "edge_extend",
+    }
+    composite = {
+        "mix", "merge", "alpha_over", "alpha_under", "porter_duff", "key_mix", "drop_shadow", "stroke",
+        "texture_overlay", "difference", "dissolve", "light_wrap", "premultiplied_merge", "z_combine",
+        "depth_merge",
+    }
+    explicit = {
+        "transform", "crop", "resize", "reformat", "corner_pin", "mirror", "rotate90", "offset_wrap", "tile",
+        "border_extend", "shear", "polar", "kaleidoscope", "twirl", "ripple", "displace", "stmap",
+        "lens_distortion",
+    }
+    assert {kind for kind, category in classifications.items() if category == "raw"} == raw
+    assert spatial == {kind for kind, category in classifications.items() if category == "spatial"}
+    assert composite == {kind for kind, category in classifications.items() if category == "composite"}
+    assert {kind for kind, category in classifications.items() if category == "explicit"} == explicit
+    remaining = set(NODE_KINDS) - raw - spatial - composite - explicit
+    assert all(classifications[kind] == "pointwise" for kind in remaining)
+    assert {"switch", "premultiply", "unpremultiply"} <= remaining
+
+    monkeypatch.setitem(classifications, "blur", "mystery")
+    flagged = node_module.alpha_coverage_problems(["blur", "synthetic_missing"])
+    assert len(flagged) == 2
+    assert any("blur" in message and "mystery" in message for message in flagged)
+    assert any("synthetic_missing" in message for message in flagged)
+
+
+def _slice_role(node: ast.AST) -> str | None:
+    """Classify a subscript as an RGB colour slice (`[..., :3]`) or an alpha slice (`[..., 3]` / `3:4`)."""
+    if not isinstance(node, ast.Subscript):
+        return None
+    target = node.slice
+    if isinstance(target, ast.Tuple) and target.elts:
+        target = target.elts[-1]
+    if isinstance(target, ast.Slice):
+        lower_is_zero = target.lower is None or (
+            isinstance(target.lower, ast.Constant) and target.lower.value == 0)
+        upper_is_three = isinstance(target.upper, ast.Constant) and target.upper.value == 3
+        if lower_is_zero and upper_is_three and target.step is None:
+            return "rgb"
+        if isinstance(target.lower, ast.Constant) and target.lower.value == 3:
+            return "alpha"
+    if isinstance(target, ast.Constant) and target.value == 3:
+        return "alpha"
+    return None
+
+
+def _mult_operands(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        return _mult_operands(node.left) + _mult_operands(node.right)
+    return [node]
+
+
+def _mentions_alpha(node: ast.AST) -> bool:
+    if _slice_role(node) == "alpha":
+        return True
+    return any(isinstance(child, ast.Name) and child.id in ("alpha", "a") for child in ast.walk(node))
+
+
+def test_no_duplicate_premultiply_formulas_outside_helpers():
+    source = (REPO_ROOT / "fractalchemy" / "compositor" / "nodes.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = [node for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    by_name = {node.name: node for node in functions}
+    assert {"premultiply", "unpremultiply", "safe_alpha"}.isdisjoint(by_name)
+
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "alpha":
+            imported.update(alias.name for alias in node.names)
+    assert {"premultiply", "unpremultiply", "safe_alpha"} <= imported
+    called = {node.func.id for node in ast.walk(tree)
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    assert {"premultiply", "unpremultiply", "safe_alpha", "run_premultiplied"} <= called
+
+    def called_in(function: ast.AST) -> set[str]:
+        return {node.func.id for node in ast.walk(function)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+
+    assert "premultiply" in called_in(by_name["_premultiply"])
+    assert "unpremultiply" in called_in(by_name["_unpremultiply"])
+
+    violations: list[str] = []
+    for function in functions:
+        if function.name in ("_premultiply", "_unpremultiply"):
+            continue
+        for node in ast.walk(function):
+            if isinstance(node, ast.Constant) and isinstance(node.value, float) and node.value == 1e-8:
+                violations.append(f"line {node.lineno}: local 1e-8 guard in {function.name}")
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+                operands = _mult_operands(node)
+                has_rgb = any(_slice_role(operand) == "rgb" for operand in operands)
+                has_alpha = any(_mentions_alpha(operand) for operand in operands)
+                if has_rgb and has_alpha:
+                    violations.append(f"line {node.lineno}: RGB×alpha in {function.name}: {ast.unparse(node)}")
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Mult):
+                if _slice_role(node.target) == "rgb" and _mentions_alpha(node.value):
+                    violations.append(f"line {node.lineno}: RGB×alpha in {function.name}: {ast.unparse(node)}")
+                if _mentions_alpha(node.target) and _slice_role(node.value) == "rgb":
+                    violations.append(f"line {node.lineno}: alpha×RGB in {function.name}: {ast.unparse(node)}")
+    assert not violations, "\n".join(violations)
+
+
+def test_matte_key_and_stroke_fringe_paths():
+    height, width = 13, 15
+    image = np.zeros((height, width, 4), dtype=np.float32)
+    image[7:11, 7:11] = (1.0, 0.0, 0.0, 1.0)
+    image[6, 6] = (0.0, 50.0, 0.0, 0.0)
+    cleaned = with_hidden_rgb_zeroed(image)
+    mask = np.linspace(0.05, 0.75, height * width, dtype=np.float32).reshape(height, width)
+    texture = solid((0.8, 0.0, 0.2, 1.0), size=(height, width))
+    subject = image[..., 3] == 1.0
+
+    def run(kind: str, source: np.ndarray, params: dict, needs_mask: bool, needs_texture: bool):
+        inputs = {"input": image_value(source)}
+        if needs_mask:
+            inputs["mask"] = mask_value(mask)
+        if needs_texture:
+            inputs["texture"] = image_value(texture)
+        return eval_processor(kind, inputs, params)
+
+    cases = [
+        ("chroma_key", {}, False, False),
+        ("luma_key", {}, False, False),
+        ("holdout", {}, True, False),
+        ("edge_extend", {"radius": 4.0}, True, False),
+        ("mask_mix", {}, True, False),
+        ("despill", {"strength": 0.5}, True, False),
+        ("stroke", {"width": 1, "color": "#ffffff"}, False, False),
+        ("drop_shadow", {"offset_x": 2.0, "offset_y": 1.0, "blur": 6.0, "opacity": 0.7}, False, False),
+        ("texture_overlay", {"mode": "Overlay", "factor": 0.6}, True, True),
+    ]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for kind, params, needs_mask, needs_texture in cases:
+            outputs = run(kind, image, params, needs_mask, needs_texture)
+            clean_outputs = run(kind, cleaned, params, needs_mask, needs_texture)
+            out = outputs["output"]
+            assert out.dtype == np.float32 and out.shape == image.shape and np.isfinite(out).all()
+            np.testing.assert_array_equal(out, clean_outputs["output"])
+            hidden = out[..., 3] <= 1e-8
+            if hidden.any():
+                np.testing.assert_array_equal(out[..., :3][hidden], 0.0)
+            visible = out[..., 3] > 1e-6
+            assert visible.any()
+            assert out[..., 1][subject & visible].max() <= 1e-3
+            for key, value in outputs.items():
+                if key != "output":
+                    assert value.dtype == np.float32 and value.ndim == 2
+                    assert value.shape == (height, width) and np.isfinite(value).all()
+    assert not caught
+
+    white = decode_colour_param("#ffffff")[:3]
+    np.testing.assert_allclose(white, 1.0)
+    stroke_out = run("stroke", image, {"width": 1, "color": "#ffffff"}, False, False)["output"]
+    np.testing.assert_allclose(stroke_out[7, 6, :3], white, rtol=0, atol=1e-6)
+    assert stroke_out[7, 6, 3] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_mask_operations_stay_two_dimensional():
+    height, width = 13, 15
+    image = np.zeros((height, width, 4), dtype=np.float32)
+    image[4:9, 4:9] = (1.0, 0.0, 0.0, 1.0)
+    image[11, 12] = (0.0, 50.0, 0.0, 0.0)
+    cleaned = with_hidden_rgb_zeroed(image)
+    context = EvalContext(width, height)
+
+    def run(kind: str, inputs: dict, params: dict | None = None) -> dict[str, np.ndarray]:
+        outputs = process_node(kind, inputs, params or {}, context)
+        return {key: value.array for key, value in outputs.items()}
+
+    def check_mask(value: np.ndarray) -> None:
+        assert isinstance(value, np.ndarray) and value.dtype == np.float32
+        assert value.ndim == 2 and value.shape == (height, width) and np.isfinite(value).all()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for kind in ("constant_mask", "noise_mask", "rectangle_mask", "ellipse_mask"):
+            check_mask(run(kind, {})["output"])
+
+        matte = run("alpha_matte", {"input": image_value(image)})["output"]
+        cleaned_matte = run("alpha_matte", {"input": image_value(cleaned)})["output"]
+        check_mask(matte)
+        np.testing.assert_array_equal(matte, cleaned_matte)
+        np.testing.assert_array_equal(matte, image[..., 3])
+
+        luma = run("luma_key", {"input": image_value(image)})
+        chroma = run("chroma_key", {"input": image_value(image)})
+        from_luma = run("alpha_from_luma", {"input": image_value(image)})
+        shape = run("shape", {})
+        for value in (luma["matte"], chroma["matte"], from_luma["matte"], shape["matte"]):
+            check_mask(value)
+
+        other = np.clip(matte * 0.5 + 0.25, 0.0, 1.0).astype(np.float32)
+        depth = np.linspace(0.0, 30.0, height * width, dtype=np.float32).reshape(height, width)
+        mask_outputs = {
+            "mask_combine": run("mask_combine", {"a": mask_value(matte), "b": mask_value(other)})["output"],
+            "mask_blur": run("mask_blur", {"mask": mask_value(matte)}, {"radius": 4.0})["output"],
+            "mask_levels": run("mask_levels", {"mask": mask_value(matte)},
+                               {"black": 0.1, "white": 0.9, "gamma": 1.2})["output"],
+            "matte_cleanup": run("matte_cleanup", {"mask": mask_value(matte)},
+                                 {"erode": 1, "dilate": 1, "blur": 2.0})["output"],
+            "matte_from_depth": run("matte_from_depth", {"depth": scalar_value(depth)})["output"],
+        }
+        for value in mask_outputs.values():
+            check_mask(value)
+        for kind, params in (("mask_blur", {"radius": 4.0}), ("mask_levels", {"black": 0.1, "white": 0.9}),
+                             ("matte_cleanup", {"erode": 1, "dilate": 1, "blur": 2.0})):
+            from_cleaned = run(kind, {"mask": mask_value(cleaned_matte)}, params)["output"]
+            check_mask(from_cleaned)
+            np.testing.assert_array_equal(from_cleaned, run(kind, {"mask": mask_value(matte)}, params)["output"])
+    assert not caught
+
+
+def test_existing_library_broadness_and_processor_coverage_pass():
+    assert {kind.key for kind in node_module.ADDABLE_KINDS} <= set(node_module._PROCESSORS)
+    assert set(NODE_KINDS) - set(node_module._PROCESSORS) == {"input", "viewer"}
+    assert all(callable(processor) for processor in node_module._PROCESSORS.values())
+    nodeids = [
+        "tests/test_compositor_typed.py::test_the_library_is_broad_and_every_kind_has_a_processor",
+        "tests/test_compositor_typed.py::test_node_kinds_declare_unique_socket_keys_and_valid_parameter_defaults",
+    ]
+    completed = subprocess.run([sys.executable, "-m", "pytest", "-q", *nodeids], cwd=REPO_ROOT,
+                               capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stdout + completed.stderr

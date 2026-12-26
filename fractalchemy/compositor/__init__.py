@@ -16,8 +16,9 @@ from .document import CompositorDocument
 from .evaluate import GraphEvaluator, evaluate, evaluate_all, recipe
 from .graph import CompositorGraph, GraphNode, Link, sockets_compatible
 from .images import ImageLoadError, LoadedImage, load_image
-from .nodes import (ADDABLE_KINDS, BLEND_MODES, EvalContext, NODE_KINDS, NodeKind, ParamSpec, SocketSpec,
-                    SocketType, Value, default_params, process, process_node)
+from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEND_MODES, EvalContext,
+                    NODE_KINDS, NodeKind, ParamSpec, SocketSpec, SocketType, Value, alpha_category,
+                    alpha_coverage_problems, default_params, process, process_node)
 
 __all__ = [
     "CompositorDocument",
@@ -39,6 +40,10 @@ __all__ = [
     "shift_plane",
     "shift_premultiplied",
     "ADDABLE_KINDS",
+    "ALPHA_CATEGORIES",
+    "ALPHA_CLASSIFICATIONS",
+    "alpha_category",
+    "alpha_coverage_problems",
     "BLEND_MODES",
     "EvalContext",
     "NODE_KINDS",
