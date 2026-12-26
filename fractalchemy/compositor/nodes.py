@@ -2291,23 +2291,49 @@ def _alpha_under(inputs, params, context):
 
 @_processor("porter_duff")
 def _porter_duff(inputs, params, context):
+    """Explicit straight-alpha Porter-Duff compositing for the six declared modes.
+
+    `Over` and `Under` delegate to the shared premultiplied source-over helper (`Under` composites the
+    background as source over the foreground backdrop); `In`, `Out`, `Atop` and `Xor` compute their
+    reference `co` / `ao` equations in float64, then return straight float32 RGB via the shared
+    `unpremultiply` helper and `safe_alpha` (RGB exactly 0 where the output alpha is unsafe).  Output
+    alpha alone is clipped to 0..1.  Unknown modes are rejected rather than silently falling back.
+    """
     fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
     mode = str(params.get("mode", "Over"))
-    fa, ba = fg[..., 3:4], bg[..., 3:4]
-    if mode == "In":
-        rgb, alpha = fg[..., :3] * ba, fa * ba
-    elif mode == "Out":
-        rgb, alpha = fg[..., :3] * (1.0 - ba), fa * (1.0 - ba)
-    elif mode == "Atop":
-        rgb, alpha = fg[..., :3] * ba + bg[..., :3] * (1.0 - fa), ba
-    elif mode == "Xor":
-        rgb = fg[..., :3] * (1.0 - ba) + bg[..., :3] * (1.0 - fa)
-        alpha = fa * (1.0 - ba) + ba * (1.0 - fa)
-    elif mode == "Under":
-        return {"output": image_value(_over(bg, fg))}
-    else:
+    if mode == "Over":
         return {"output": image_value(_over(fg, bg))}
-    return {"output": image_value(np.concatenate([rgb, np.clip(alpha, 0.0, 1.0)], axis=-1))}
+    if mode == "Under":
+        return {"output": image_value(_over(bg, fg))}
+    if mode not in ("In", "Out", "Atop", "Xor"):
+        raise ValueError(f"Unknown Porter-Duff mode: {mode!r}")
+    source_rgb = fg[..., :3].astype(np.float64)
+    backdrop_rgb = bg[..., :3].astype(np.float64)
+    source_alpha = fg[..., 3].astype(np.float64)
+    backdrop_alpha = bg[..., 3].astype(np.float64)
+    if mode == "In":
+        ao_raw = source_alpha * backdrop_alpha
+        co = ao_raw[..., None] * source_rgb
+    elif mode == "Out":
+        ao_raw = source_alpha * (1.0 - backdrop_alpha)
+        co = ao_raw[..., None] * source_rgb
+    elif mode == "Atop":
+        ao_raw = backdrop_alpha
+        co = ((source_alpha * backdrop_alpha)[..., None] * source_rgb
+              + ((1.0 - source_alpha) * backdrop_alpha)[..., None] * backdrop_rgb)
+    else:  # Xor
+        source_coverage = source_alpha * (1.0 - backdrop_alpha)
+        backdrop_coverage = backdrop_alpha * (1.0 - source_alpha)
+        ao_raw = source_coverage + backdrop_coverage
+        co = source_coverage[..., None] * source_rgb + backdrop_coverage[..., None] * backdrop_rgb
+    premultiplied = np.empty(fg.shape, dtype=np.float32)
+    premultiplied[..., :3] = co
+    premultiplied[..., 3] = ao_raw
+    out = unpremultiply(premultiplied)
+    safe = safe_alpha(ao_raw)
+    out[..., :3] = np.where(safe[..., None], out[..., :3], np.float32(0.0))
+    out[..., 3] = np.clip(ao_raw, 0.0, 1.0).astype(np.float32)
+    return {"output": image_value(out)}
 
 
 @_processor("switch")

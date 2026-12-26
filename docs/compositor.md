@@ -131,9 +131,18 @@ RGB; `light_wrap` adds the shared premultiplied blurred background weighted by i
 `premultiplied_merge` remains the explicit pointwise premultiply operation (`RGB × alpha`, alpha unchanged — no
 double premultiply; its declared background socket and `factor` stay for graph compatibility), and the pointwise
 `premultiply` / `unpremultiply` nodes call the shared helpers directly.
+
+The `porter_duff` node implements exactly its six declared modes — `Over`, `In`, `Out`, `Atop`, `Xor`, `Under`
+— with straight-alpha reference formulas and the same safe unpremultiply (`RGB = co / ao` where `ao` is finite
+and `> 1e-8`, otherwise `0`; output alpha `clip(ao, 0, 1)`). `Over` and `Under` delegate to the shared
+source-over helper (`Under` composites the background as source over the foreground backdrop); `In`, `Out`,
+`Atop` and `Xor` compute their `co`/`ao` once and return straight float32 RGBA, with RGB exactly 0 wherever
+output alpha is unsafe. Mode names, `fg`/`bg` sockets and the `Over` default are unchanged; unknown modes are
+rejected rather than silently falling back.
+
 **Intentional appearance change:** semi-transparent blends and composites differ from the old ad-hoc channel
-formula (correct associated-alpha maths); fully opaque outputs are numerically unchanged. Existing graphs keep
-their parameters and mode names unchanged.
+formula (correct associated-alpha maths and Porter-Duff reference equations); fully opaque outputs are
+numerically unchanged. Existing graphs keep their parameters and mode names unchanged.
 
 ### Node kinds
 

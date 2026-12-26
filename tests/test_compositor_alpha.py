@@ -18,9 +18,9 @@ from fractalchemy.compositor.alpha import (ALPHA_EPSILON, premultiply, run_gauss
                                             sample_plane, sample_premultiplied, shift_plane, shift_premultiplied,
                                             unpremultiply)
 from fractalchemy.compositor.colour import decode_colour_param
-from fractalchemy.compositor.nodes import (EvalContext, _average_shifts, _blend_rgb, _bright_pass, _blur_image,
-                                            _fit_shape, _over, _resized, _sample, _shift, image_value, mask_value,
-                                            process, process_node, vector_value)
+from fractalchemy.compositor.nodes import (EvalContext, NODE_KINDS, SocketType, _average_shifts, _blend_rgb,
+                                            _bright_pass, _blur_image, _fit_shape, _over, _resized, _sample, _shift,
+                                            image_value, mask_value, process, process_node, vector_value)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1542,3 +1542,176 @@ def test_alpha_matte_mask_key_paths_keep_hidden_rgb_out():
                                   {"strength": 0.5})["output"]
         check_image(suppress)
     assert not caught
+
+
+# --- WP2-6: explicit straight-alpha Porter-Duff modes ----------------------------------------------------------
+def ref_porter_duff(mode, Cf, fa, Cb, ba):
+    """Independent float64 straight-alpha Porter-Duff reference on `Cf`/`Cb` RGB and `fa`/`ba` alpha."""
+    Cf = np.asarray(Cf, dtype=np.float64)
+    Cb = np.asarray(Cb, dtype=np.float64)
+    fa = np.asarray(fa, dtype=np.float64)
+    ba = np.asarray(ba, dtype=np.float64)
+    f = fa[..., None]
+    b = ba[..., None]
+    if mode == "Over":
+        ao = fa + ba * (1.0 - fa)
+        co = f * Cf + b * (1.0 - f) * Cb
+    elif mode == "Under":
+        ao = ba + fa * (1.0 - ba)
+        co = b * Cb + f * (1.0 - b) * Cf
+    elif mode == "In":
+        ao = fa * ba
+        co = f * b * Cf
+    elif mode == "Out":
+        ao = fa * (1.0 - ba)
+        co = f * (1.0 - b) * Cf
+    elif mode == "Atop":
+        ao = ba
+        co = f * b * Cf + (1.0 - f) * b * Cb
+    elif mode == "Xor":
+        ao = fa * (1.0 - ba) + ba * (1.0 - fa)
+        co = f * (1.0 - b) * Cf + b * (1.0 - f) * Cb
+    else:
+        raise ValueError(mode)
+    safe = np.isfinite(ao) & (ao > ALPHA_EPSILON)
+    divisor = np.where(safe, ao, 1.0)[..., None]
+    rgb = np.where(safe[..., None], co / divisor, 0.0)
+    alpha = np.clip(ao, 0.0, 1.0)
+    return np.concatenate([rgb, alpha[..., None]], axis=-1)
+
+
+def _porter_duff_inputs(Cf, fa, Cb, ba):
+    fg = np.concatenate([np.asarray(Cf, dtype=np.float32), np.asarray(fa, dtype=np.float32)[..., None]], axis=-1)
+    bg = np.concatenate([np.asarray(Cb, dtype=np.float32), np.asarray(ba, dtype=np.float32)[..., None]], axis=-1)
+    return {"fg": image_value(fg), "bg": image_value(bg)}, fg, bg
+
+
+@pytest.mark.parametrize("mode", ("Over", "In", "Out", "Atop", "Xor", "Under"))
+@pytest.mark.parametrize("fa,ba", ((1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0), (0.5, 0.5),
+                                   (0.25, 0.75), (0.75, 0.25), (0.3, 0.0), (0.6, 0.4)))
+def test_porter_duff_six_modes_match_reference_table(mode, fa, ba):
+    spec = NODE_KINDS["porter_duff"]
+    assert len(spec.params) == 1
+    mode_param = spec.params[0]
+    assert mode_param.name == "mode" and mode_param.kind == "enum"
+    assert mode_param.choices == ("Over", "In", "Out", "Atop", "Xor", "Under")
+    assert mode_param.default == "Over"
+
+    Cf = (0.8, 0.2, 0.1)
+    Cb = (0.1, 0.4, 0.9)
+    inputs, fg, bg = _porter_duff_inputs(np.array([[Cf]], dtype=np.float32), np.array([[fa]], dtype=np.float32),
+                                         np.array([[Cb]], dtype=np.float32), np.array([[ba]], dtype=np.float32))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = eval_processor("porter_duff", inputs, {"mode": mode})["output"]
+    assert not caught
+    expected = ref_porter_duff(mode, fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64),
+                               bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64))
+    assert out.dtype == np.float32 and out.shape == expected.shape
+    assert np.isfinite(out).all()
+    np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+    zero_alpha = out[..., 3] == 0.0
+    if zero_alpha.any():
+        np.testing.assert_array_equal(out[..., :3][zero_alpha], 0.0)
+    assert ((out[..., 3] >= 0.0) & (out[..., 3] <= 1.0)).all()
+
+
+def test_porter_duff_zero_alpha_outputs_have_zero_rgb():
+    zero_cases = (
+        ("In", 0.0, 0.8), ("In", 0.7, 0.0),
+        ("Out", 0.0, 0.4), ("Out", 0.6, 1.0),
+        ("Atop", 0.8, 0.0),
+        ("Xor", 0.0, 0.0), ("Xor", 1.0, 1.0),
+        ("Over", 0.0, 0.0),
+        ("Under", 0.0, 0.0),
+    )
+    Cf = np.array([[[0.8, 0.2, 0.1]]], dtype=np.float32)
+    Cb = np.array([[[0.1, 0.4, 0.9]]], dtype=np.float32)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for mode, fa, ba in zero_cases:
+            inputs, _, _ = _porter_duff_inputs(Cf, np.array([[fa]], dtype=np.float32), Cb,
+                                               np.array([[ba]], dtype=np.float32))
+            out = eval_processor("porter_duff", inputs, {"mode": mode})["output"]
+            assert out.dtype == np.float32
+            np.testing.assert_array_equal(out[..., :3], 0.0)
+            assert out[0, 0, 3] == 0.0
+    assert not caught
+
+
+def test_porter_duff_symmetry_and_identities():
+    rng = np.random.default_rng(20260625)
+    fg = rng.random((5, 7, 4), dtype=np.float32)
+    bg = rng.random((5, 7, 4), dtype=np.float32)
+    fg[..., 3] = (0.05 + 0.9 * rng.random((5, 7), dtype=np.float32)).astype(np.float32)
+    bg[..., 3] = (0.05 + 0.9 * rng.random((5, 7), dtype=np.float32)).astype(np.float32)
+
+    def run(mode, foreground, background):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = eval_processor("porter_duff", {"fg": image_value(foreground), "bg": image_value(background)},
+                                 {"mode": mode})["output"]
+        assert not caught
+        return out
+
+    xf = run("Xor", fg, bg)
+    xb = run("Xor", bg, fg)
+    np.testing.assert_allclose(xf, xb, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(run("Under", fg, bg), run("Over", bg, fg), rtol=1e-5, atol=1e-6)
+
+    opaque_bg = bg.copy()
+    opaque_bg[..., 3] = 1.0
+    np.testing.assert_allclose(run("Atop", fg, opaque_bg), run("Over", fg, opaque_bg), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(run("In", fg, opaque_bg), fg, rtol=1e-5, atol=1e-6)
+
+    clear_bg = bg.copy()
+    clear_bg[..., 3] = 0.0
+    np.testing.assert_allclose(run("Out", fg, clear_bg), fg, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(run("Over", fg, clear_bg), fg, rtol=1e-5, atol=1e-6)
+
+    opaque_fg = fg.copy()
+    opaque_fg[..., 3] = 1.0
+    fg_rgb_opaque = np.concatenate([opaque_fg[..., :3], np.ones((5, 7, 1), dtype=np.float32)], axis=-1)
+    bg_rgb_opaque = np.concatenate([opaque_bg[..., :3], np.ones((5, 7, 1), dtype=np.float32)], axis=-1)
+    for mode in ("Over", "In", "Atop"):
+        np.testing.assert_allclose(run(mode, opaque_fg, opaque_bg), fg_rgb_opaque, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(run("Under", opaque_fg, opaque_bg), bg_rgb_opaque, rtol=1e-5, atol=1e-6)
+    for mode in ("Out", "Xor"):
+        out = run(mode, opaque_fg, opaque_bg)
+        np.testing.assert_array_equal(out[..., :3], 0.0)
+        np.testing.assert_array_equal(out[..., 3], 0.0)
+
+
+def test_porter_duff_opaque_regression_and_spec_unchanged():
+    fg = opaque_source(seed=51, size=(4, 5))
+    bg = opaque_source(seed=52, size=(4, 5))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for mode in ("Over", "In", "Out", "Atop", "Xor", "Under"):
+            out = eval_processor("porter_duff", {"fg": image_value(fg), "bg": image_value(bg)},
+                                 {"mode": mode})["output"]
+            expected = ref_porter_duff(mode, fg[..., :3].astype(np.float64), fg[..., 3].astype(np.float64),
+                                       bg[..., :3].astype(np.float64), bg[..., 3].astype(np.float64))
+            np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+            if mode in ("Over", "In", "Atop"):
+                np.testing.assert_allclose(out[..., :3], fg[..., :3], rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(out[..., 3], 1.0, rtol=0, atol=1e-6)
+            elif mode == "Under":
+                np.testing.assert_allclose(out[..., :3], bg[..., :3], rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(out[..., 3], 1.0, rtol=0, atol=1e-6)
+            else:
+                np.testing.assert_array_equal(out[..., :3], 0.0)
+                np.testing.assert_array_equal(out[..., 3], 0.0)
+    assert not caught
+
+    spec = NODE_KINDS["porter_duff"]
+    assert [socket.key for socket in spec.inputs] == ["fg", "bg"]
+    assert all(socket.type is SocketType.IMAGE for socket in spec.inputs)
+    assert len(spec.outputs) == 1 and spec.outputs[0].key == "output"
+    assert spec.outputs[0].type is SocketType.IMAGE
+    assert [param.name for param in spec.params] == ["mode"]
+    assert spec.params[0].choices == ("Over", "In", "Out", "Atop", "Xor", "Under")
+    assert spec.params[0].default == "Over"
+    assert spec.title == "Porter-Duff" and spec.category == "Composite"
+    with pytest.raises(ValueError):
+        eval_processor("porter_duff", {"fg": image_value(fg), "bg": image_value(bg)}, {"mode": "Clear"})
