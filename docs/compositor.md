@@ -100,6 +100,22 @@ their declared domain socket, recording a diagnostic when it is missing); `proce
 the context, validates image / mask output shapes and channels, and records a diagnostic on the context when a
 required primary input is absent.
 
+Explicit geometry owns its output raster and validates dimensions before allocating (WP3-3): `nodes.MAX_IMAGE_DIMENSION`
+is **8192**, and `resize`, `reformat`, `rotate90`, `crop`, `tile` and `border_extend` raise `ValueError` naming the
+offending dimension (`width`, `height`, `tile` or `border`) for non-positive, negative or over-limit sizes instead of
+clamping. Crop uses the pinned clamped bounds (`x0 = min(W-1, max(0, round(x*(W-1))))`,
+`x1 = min(W, max(x0+1, round((x+w)*W)))`, likewise for y) and always keeps at least one pixel; feather preserves the
+cropped dimensions and multiplies alpha by a cropped-shape smoothstep matte (centre alpha preserved, border fading to
+0, unsafe RGB cleared). Resize resamples to exact `(width, height)` through the shared premultiplied sampler with
+`Nearest`, `Bilinear` (default) or `Bicubic`, so transparent pixels land as RGB 0 and hidden RGB never bleeds into a
+visible pixel; Reformat implements `Stretch`, aspect-preserving `Fit` with centred transparent letterbox/pillarbox
+padding, and aspect-preserving `Fill` with a centred crop on an explicit canvas. Rotate90 swaps dimensions for
+90°/270° as a lossless contiguous copy; Tile replicates by `x`/`y` counts (counts below 1 are rejected) and with
+`mirror=True` tiles a 2×2 mirrored block; Border Extend validates non-negative pads and performs lossless straight
+`np.pad` (`edge` / `wrap` / transparent zeros), so hidden RGB under alpha 0 is copied with its pixel while alpha stays
+0. The dimension-changing explicit nodes intentionally no longer stretch outputs back to the source context; the other
+geometry kinds preserve input dimensions and the same alpha-safe resampling contract.
+
 ## Image contract and alpha
 
 Every `Value` travelling between processors is a **linear, straight-alpha `(H, W, 4)` float32 image** (or a typed
@@ -117,8 +133,9 @@ kaleidoscope, twirl, ripple, displace, STMap, lens distortion) — runs through 
 `compositor/alpha.py`: it premultiplies, interpolates, and unpremultiplies safely, so a transparent neighbour
 contributes no colour, samples that leave the frame come back transparent with RGB exactly 0, and hidden RGB under an
 alpha of zero never bleeds into a visible pixel. Mattes and displacement maps stay plain 2-D planes
-(`sample_plane` / `shift_plane`). Flips, quarter turns, tiles and the wrap mode of Offset / Wrap interpolate nothing,
-so they stay per-channel and carry straight RGBA — hidden RGB included — bit for bit.
+(`sample_plane` / `shift_plane`). Flips, quarter turns, tiles, integer border padding (`edge` / `wrap` / transparent
+zeros) and the wrap mode of Offset / Wrap interpolate nothing, so they stay per-channel and carry straight RGBA —
+hidden RGB included — bit for bit.
 
 The neighbourhood filters — `box_blur`, `median`, `bilateral`, `defocus`, `denoise`, `pixelate`, the average-shift
 blurs (`motion_blur` / `directional_blur`), `zoom_blur` and `radial_blur` — follow the same contract: RGB and alpha
@@ -185,8 +202,8 @@ contract, while fully opaque grading and compositing outputs are numerically unc
   Filtering runs on premultiplied RGBA; morphology filters RGBA colour as well as coverage.
 * **Resampling and geometry** — `transform`, `crop`, `resize`, `reformat`, `corner_pin`, `mirror`, `rotate90`,
   `offset_wrap`, `tile`, `border_extend`, `shear`, `polar`, `kaleidoscope`, `twirl`, `ripple`, `displace`,
-  `stmap`, `lens_distortion`. Interpolating nodes resample premultiplied; lossless flips, turns, tiles and the
-  wrap mode of Offset / Wrap remain per-channel and preserve hidden RGB bit for bit.
+  `stmap`, `lens_distortion`. Interpolating nodes resample premultiplied; lossless flips, turns, tiles, integer
+  border padding and the wrap mode of Offset / Wrap remain per-channel and preserve hidden RGB bit for bit.
 * **Compositing and blending** — `mix`, `merge`, `alpha_over`, `alpha_under`, `porter_duff`, `key_mix`,
   `drop_shadow`, `stroke`, `texture_overlay`, `difference`, `dissolve`, `light_wrap`, `z_combine`, `depth_merge`,
   `premultiplied_merge`. Semi-transparent blends and composites use the W3C-style source-over equation and the

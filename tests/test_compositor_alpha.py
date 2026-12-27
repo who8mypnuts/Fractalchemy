@@ -639,7 +639,12 @@ def test_geometry_transforms_alpha_safe(name, kind, params, vector, shape):
     assert np.isfinite(out).all()
 
     unsafe = ~safe_alpha(out[..., 3])
-    np.testing.assert_array_equal(out[..., :3][unsafe], np.zeros((int(unsafe.sum()), 3)))
+    if not name.startswith("border-"):
+        np.testing.assert_array_equal(out[..., :3][unsafe], np.zeros((int(unsafe.sum()), 3)))
+    else:
+        # WP3-3: integer border padding is a lossless straight copy, so hidden RGB may remain under
+        # alpha 0; it must never become opaque or leak into a visible pixel.
+        assert np.all(out[..., 3][unsafe] <= 1e-4)
 
     visible = out[..., 3] > 1e-4
     if visible.any():
@@ -674,37 +679,38 @@ def test_lossless_geometry_preserves_straight_rgba_and_hidden_rgb():
 
 
 def test_border_extend_extends_premultiplied_colour():
-    """The border is padded premultiplied: an opaque edge keeps its colour, a hidden one extends as nothing."""
+    """WP3-3 supersedes premature padding: integer borders are lossless straight `np.pad` copies.
+
+    Hidden RGB under alpha 0 travels with its pixel (alpha stays 0, so it never becomes visible);
+    opaque pixels still match exact `edge` / `wrap` / zero padding.
+    """
     image = geometry_source()
     pads = {"left": 2, "right": 3, "top": 1, "bottom": 2}     # the source lands at rows 1..9, cols 2..10
-    hidden = np.zeros((8, 4, 4), dtype=np.float32)            # what the hidden green half must come back as
+    padding = ((pads["top"], pads["bottom"]), (pads["left"], pads["right"]), (0, 0))
+
+    for mode, expected in (("Edge", np.pad(image, padding, mode="edge")),
+                           ("Wrap", np.pad(image, padding, mode="wrap")),
+                           ("Transparent", np.pad(image, padding, mode="constant", constant_values=0.0))):
+        out = eval_image("border_extend", image, {**pads, "mode": mode})
+        assert out.shape == (11, 13, 4) and out.dtype == np.float32
+        np.testing.assert_array_equal(out, expected)
 
     edge = eval_image("border_extend", image, {**pads, "mode": "Edge"})
-    assert edge.shape == (11, 13, 4)
-    np.testing.assert_array_equal(edge[1:9, 2:6], image[:, :4])                             # the opaque source
-    np.testing.assert_array_equal(edge[1:9, 6:10], hidden)                                  # the hidden source
-    np.testing.assert_array_equal(edge[1:9, :2], np.repeat(image[:, :1], 2, axis=1))        # the red edge
-    np.testing.assert_array_equal(edge[0, 2:6], image[0, :4])                               # the top row
-    np.testing.assert_array_equal(edge[1:9, 10:], hidden[:, :3])                            # the green edge
-
-    wrapped = eval_image("border_extend", image, {**pads, "mode": "Wrap"})
-    np.testing.assert_array_equal(wrapped[1:9, :2], hidden[:, :2])                          # wraps as nothing
-    np.testing.assert_array_equal(wrapped[1:9, 10:], np.repeat(image[:, :1], 3, axis=1))
-
+    np.testing.assert_array_equal(edge[1:9, 6:10, 3], np.zeros((8, 4), dtype=np.float32))
+    visible = edge[..., 3] > 1e-4
+    assert visible.any() and edge[..., 1][visible].max() == 0.0  # hidden green never becomes visible
     transparent = eval_image("border_extend", image, {**pads, "mode": "Transparent"})
-    np.testing.assert_array_equal(transparent[0], np.zeros((13, 4)))
-    np.testing.assert_array_equal(transparent[1:9, :2], np.zeros((8, 2, 4)))
-    np.testing.assert_array_equal(transparent[1:9, 10:], np.zeros((8, 3, 4)))
-    np.testing.assert_array_equal(transparent[1:9, 2:6], image[:, :4])
+    np.testing.assert_array_equal(transparent[1:9, 2:10], image)
+    border = np.ones((11, 13), dtype=bool)
+    border[1:9, 2:10] = False
+    np.testing.assert_array_equal(transparent[border], np.zeros((int(border.sum()), 4)))
 
     # an opaque image is padded exactly as straight per-channel padding would have padded it
     opaque = opaque_source(size=(6, 7))
-    padding = ((pads["top"], pads["bottom"]), (pads["left"], pads["right"]), (0, 0))
     for mode, expected in (("Edge", np.pad(opaque, padding, mode="edge")),
                            ("Wrap", np.pad(opaque, padding, mode="wrap")),
                            ("Transparent", np.pad(opaque, padding, mode="constant", constant_values=0.0))):
-        np.testing.assert_allclose(eval_image("border_extend", opaque, {**pads, "mode": mode}), expected,
-                                   rtol=0, atol=1e-6)
+        np.testing.assert_array_equal(eval_image("border_extend", opaque, {**pads, "mode": mode}), expected)
 
 
 IDENTITY_CASES = [

@@ -15,11 +15,13 @@ from scipy import ndimage
 
 import fractalchemy.compositor as compositor
 from fractalchemy.compositor import nodes as node_module
+from fractalchemy.compositor.alpha import premultiply, unpremultiply
+from fractalchemy.compositor.evaluate import GraphEvaluator, evaluate_all
 from fractalchemy.compositor.graph import CompositorGraph
-from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, NODE_KINDS, DomainPolicy, EvalContext, _fit_shape,
-                                           _resized, colour_value, default_params, domain_policy, image_value,
-                                           mask_value, process_node, resolve_domain, scalar_value, to_image,
-                                           to_mask, to_scalar, to_vector, vector_value)
+from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, MAX_IMAGE_DIMENSION, NODE_KINDS, DomainPolicy,
+                                           EvalContext, _fit_shape, _resized, colour_value, default_params,
+                                           domain_policy, image_value, mask_value, process_node, resolve_domain,
+                                           scalar_value, to_image, to_mask, to_scalar, to_vector, vector_value)
 
 # The pinned family sets (plans/compositor-tests.md, WP3-1).
 GENERATOR_KINDS = frozenset({
@@ -358,3 +360,333 @@ def test_legacy_fit_shape_helper_still_bilinear_zoom_crop_pad():
     smaller = _fit_shape(ramp, 2, 2)
     np.testing.assert_array_equal(smaller, ndimage.zoom(ramp, (0.5, 0.5), order=1, mode="nearest"))
     assert smaller.shape == (2, 2)
+
+
+# --- WP3-3: explicit geometry and dimension validation -----------------------------------------------------------
+def _unique_source(height: int, width: int) -> np.ndarray:
+    """A small `(H, W, 4)` image where every pixel is distinct."""
+    y, x = np.mgrid[0:height, 0:width]
+    image = np.empty((height, width, 4), dtype=np.float32)
+    image[..., 0] = (y * width + x) / float(height * width)
+    image[..., 1] = x / float(max(1, width))
+    image[..., 2] = y / float(max(1, height))
+    image[..., 3] = 0.25 + 0.75 * ((y * width + x) / float(height * width))
+    return image
+
+
+def _fringe_source(height: int = 8, width: int = 8) -> np.ndarray:
+    """Opaque red left half with transparent hidden green right half."""
+    image = np.zeros((height, width, 4), dtype=np.float32)
+    split = width // 2
+    image[:, :split, 0] = 1.0
+    image[:, :split, 3] = 1.0
+    image[:, split:, 1] = 1.0
+    return image
+
+
+def _alpha_safe_resize_reference(image: np.ndarray, width: int, height: int, order: int) -> np.ndarray:
+    """Independent premultiplied scipy reference for endpoint-mapped resize."""
+    premultiplied = premultiply(image)
+    source_y = np.linspace(0.0, image.shape[0] - 1.0, height, dtype=np.float32)
+    source_x = np.linspace(0.0, image.shape[1] - 1.0, width, dtype=np.float32)
+    grid_x, grid_y = np.meshgrid(source_x, source_y)
+    channels = [ndimage.map_coordinates(premultiplied[..., channel], [grid_y, grid_x], order=order,
+                                        mode="constant", cval=0.0) for channel in range(4)]
+    return unpremultiply(np.stack(channels, axis=-1).astype(np.float32))
+
+
+def test_crop_dimensions_odd_sizes_and_clamped_bounds():
+    source = _unique_source(9, 11)
+    height, width = source.shape[:2]
+    assert MAX_IMAGE_DIMENSION == 8192 and node_module.MAX_IMAGE_DIMENSION == 8192
+
+    cases = [
+        ((0.25, 0.25, 0.5, 0.5), (2, 2, 8, 7)),
+        ((0.9, 0.9, 0.9, 0.9), (9, 7, 11, 9)),
+        ((-0.5, -0.5, -0.2, -0.2), (0, 0, 1, 1)),
+        ((0.5, 0.5, 0.0, 0.0), (5, 4, 6, 5)),
+    ]
+    for (x, y, crop_w, crop_h), expected_bounds in cases:
+        params = {"x": x, "y": y, "width": crop_w, "height": crop_h}
+        x0 = min(width - 1, max(0, int(round(x * (width - 1)))))
+        y0 = min(height - 1, max(0, int(round(y * (height - 1)))))
+        x1 = min(width, max(x0 + 1, int(round((x + crop_w) * width))))
+        y1 = min(height, max(y0 + 1, int(round((y + crop_h) * height))))
+        assert (x0, y0, x1, y1) == expected_bounds
+        out = eval_processor("crop", {"input": image_value(source)}, params)["output"]
+        expected = source[y0:y1, x0:x1]
+        assert out.shape == expected.shape and out.dtype == np.float32
+        np.testing.assert_array_equal(out, expected)
+
+    feather = eval_processor("crop", {"input": image_value(source)},
+                             {"x": 0.25, "y": 0.25, "width": 0.5, "height": 0.5, "feather": 20})["output"]
+    assert feather.shape == (5, 6, 4) and feather.dtype == np.float32
+    assert np.isfinite(feather).all() and not np.isnan(feather).any()
+    center = feather[feather.shape[0] // 2, feather.shape[1] // 2, 3]
+    assert center == pytest.approx(source[2 + 2, 2 + 3, 3], abs=1e-5)
+    assert feather[0, :, 3].max() < center and feather[:, 0, 3].max() < center
+
+
+@pytest.mark.parametrize("width, height, filter_name",
+                         [(4, 3, "Nearest"), (13, 9, "Bilinear"), (7, 5, "Bicubic")])
+def test_resize_exact_dimensions_all_filters_and_alpha_safe(width, height, filter_name):
+    order = {"Nearest": 0, "Bilinear": 1, "Bicubic": 3}[filter_name]
+    fringe = _fringe_source(5, 7)
+    before = fringe.copy()
+    out = eval_processor("resize", {"input": image_value(fringe)},
+                         {"width": width, "height": height, "filter": filter_name})["output"]
+    assert out.shape == (height, width, 4) and out.dtype == np.float32
+    np.testing.assert_array_equal(fringe, before)                        # source is never mutated
+    transparent = out[..., 3] <= 1e-8
+    np.testing.assert_array_equal(out[..., :3][transparent], 0.0)        # transparent RGB stays exactly 0
+    visible = out[..., 3] > 1e-4
+    assert out[..., 1][visible].max() <= 1e-4                            # hidden green never bleeds
+    if filter_name == "Nearest":
+        opaque_red = out[..., :3][out[..., 3] > 0.5]
+        np.testing.assert_allclose(opaque_red, np.broadcast_to([1.0, 0.0, 0.0], opaque_red.shape),
+                                   rtol=0, atol=1e-6)
+
+    y, x = np.mgrid[0:5, 0:7]
+    opaque = np.empty((5, 7, 4), dtype=np.float32)
+    opaque[..., 0] = x / 6.0
+    opaque[..., 1] = y / 4.0
+    opaque[..., 2] = (x + y) / 12.0
+    opaque[..., 3] = 1.0
+    resized = eval_processor("resize", {"input": image_value(opaque)},
+                             {"width": width, "height": height, "filter": filter_name})["output"]
+    reference = _alpha_safe_resize_reference(opaque, width, height, order)
+    np.testing.assert_allclose(resized, reference, rtol=1e-4, atol=1e-5)
+
+
+def test_reformat_stretch_fit_fill_canvas_and_letterbox():
+    yy, xx = np.mgrid[0:4, 0:8]
+    checker = np.ones((4, 8, 4), dtype=np.float32)
+    light = ((yy + xx) % 2) == 0
+    checker[..., 0] = np.where(light, 1.0, 0.1)
+    checker[..., 1] = np.where(light, 0.2, 0.8)
+    checker[..., 2] = np.where(light, 0.0, 0.5)
+
+    stretch = eval_processor("reformat", {"input": image_value(checker)},
+                             {"width": 10, "height": 10, "fit": "Stretch"})["output"]
+    assert stretch.shape == (10, 10, 4) and stretch.dtype == np.float32
+    assert (stretch[..., 3] > 0).all()
+    np.testing.assert_allclose(stretch, _alpha_safe_resize_reference(checker, 10, 10, 1),
+                               rtol=1e-4, atol=1e-5)
+
+    fitted = eval_processor("reformat", {"input": image_value(checker)},
+                            {"width": 10, "height": 10, "fit": "Fit"})["output"]
+    assert fitted.shape == (10, 10, 4) and fitted.dtype == np.float32
+    scaled_fit = _alpha_safe_resize_reference(checker, 10, 5, 1)
+    np.testing.assert_array_equal(fitted[:2], 0.0)                       # top letterbox transparent
+    np.testing.assert_array_equal(fitted[7:], 0.0)                       # bottom letterbox transparent
+    np.testing.assert_allclose(fitted[2:7], scaled_fit, rtol=1e-4, atol=1e-5)
+    assert (fitted[2:7, :, 3] > 0).all()                                 # content spans the full width
+
+    filled = eval_processor("reformat", {"input": image_value(checker)},
+                            {"width": 10, "height": 10, "fit": "Fill"})["output"]
+    assert filled.shape == (10, 10, 4) and filled.dtype == np.float32
+    assert (filled[..., 3] > 0).all()                                    # opaque source fills the canvas
+    scaled_fill = _alpha_safe_resize_reference(checker, 20, 10, 1)
+    np.testing.assert_allclose(filled, scaled_fill[:, 5:15], rtol=1e-4, atol=1e-5)
+
+    fringe = _fringe_source(4, 8)
+    for fit_mode in ("Stretch", "Fit", "Fill"):
+        out = eval_processor("reformat", {"input": image_value(fringe)},
+                             {"width": 10, "height": 10, "fit": fit_mode})["output"]
+        assert out.shape == (10, 10, 4) and np.isfinite(out).all()
+        visible = out[..., 3] > 1e-4
+        if visible.any():
+            assert out[..., 1][visible].max() <= 1e-4                    # no hidden-green fringe
+        np.testing.assert_array_equal(out[..., :3][out[..., 3] <= 1e-8], 0.0)
+
+
+def test_rotate90_all_turns_swap_dimensions_losslessly():
+    source = _unique_source(3, 5)
+    for turn, quarter_turns in (("0°", 0), ("90°", 1), ("180°", 2), ("270°", 3)):
+        out = eval_processor("rotate90", {"input": image_value(source)}, {"turns": turn})["output"]
+        expected = np.rot90(source, quarter_turns)
+        assert out.shape == expected.shape
+        assert out.shape == ((5, 3, 4) if quarter_turns % 2 else (3, 5, 4))
+        assert out.dtype == np.float32 and out.flags["C_CONTIGUOUS"]
+        np.testing.assert_array_equal(out, expected)
+
+
+def test_tile_and_mirror_dims_and_exact_replication():
+    source = _unique_source(3, 4)
+    source[1, 2] = (0.0, 1.0, 0.0, 0.0)                                  # hidden green under alpha 0
+    plain = eval_processor("tile", {"input": image_value(source)},
+                           {"x": 2, "y": 3, "mirror": False})["output"]
+    expected_plain = np.tile(source, (3, 2, 1))
+    assert plain.shape == (9, 8, 4) and plain.dtype == np.float32
+    np.testing.assert_array_equal(plain, expected_plain)
+
+    mirrored = eval_processor("tile", {"input": image_value(source)},
+                              {"x": 2, "y": 2, "mirror": True})["output"]
+    base = np.concatenate([
+        np.concatenate([source, np.flip(source, axis=1)], axis=1),
+        np.flip(np.concatenate([source, np.flip(source, axis=1)], axis=1), axis=0),
+    ], axis=0)
+    assert base.shape == (6, 8, 4)
+    expected_mirrored = np.tile(base, (2, 2, 1))
+    assert mirrored.shape == (12, 16, 4) and mirrored.dtype == np.float32
+    np.testing.assert_array_equal(mirrored, expected_mirrored)
+    assert ((mirrored[..., 3] == 0.0) & (mirrored[..., 1] == 1.0)).any()  # hidden RGB replicates losslessly
+
+    x_spec = next(spec for spec in NODE_KINDS["tile"].params if spec.name == "x")
+    y_spec = next(spec for spec in NODE_KINDS["tile"].params if spec.name == "y")
+    assert x_spec.clamp(0) == 1 and y_spec.clamp(0) == 1
+    assert default_params("tile") == {"x": 2, "y": 2, "mirror": False}
+
+
+def test_border_extend_modes_and_dimensions():
+    source = _unique_source(2, 3)
+    params = {"left": 2, "right": 3, "top": 1, "bottom": 2}
+    padding = ((1, 2), (2, 3), (0, 0))
+    for mode, pad_mode in (("Edge", "edge"), ("Wrap", "wrap"), ("Transparent", "constant")):
+        out = eval_processor("border_extend", {"input": image_value(source)}, {**params, "mode": mode})["output"]
+        assert out.shape == (5, 8, 4) and out.dtype == np.float32
+        if pad_mode == "constant":
+            expected = np.pad(source, padding, mode=pad_mode, constant_values=0.0)
+        else:
+            expected = np.pad(source, padding, mode=pad_mode)
+        np.testing.assert_array_equal(out, expected)
+        if mode == "Transparent":
+            np.testing.assert_array_equal(out[1:3, 2:5], source)        # interior equal to source
+            border = np.ones((5, 8), dtype=bool)
+            border[1:3, 2:5] = False
+            np.testing.assert_array_equal(out[border], 0.0)              # border alpha 0 RGB 0
+
+    fringe = np.zeros((2, 3, 4), dtype=np.float32)
+    fringe[:, 0] = (1.0, 0.0, 0.0, 1.0)
+    fringe[:, 1] = (0.0, 1.0, 0.0, 0.0)                                  # hidden green
+    fringe[:, 2] = (0.0, 0.0, 1.0, 1.0)
+    for mode in ("Edge", "Wrap", "Transparent"):
+        out = eval_processor("border_extend", {"input": image_value(fringe)}, {**params, "mode": mode})["output"]
+        visible = out[..., 3] > 1e-4
+        assert visible.any() and out[..., 1][visible].max() <= 1e-4      # hidden green never becomes opaque
+
+
+@pytest.mark.parametrize("kind, params, vector", [
+    ("corner_pin", {"x0": 0.1, "y0": 0.05, "x1": 0.95, "y1": 0.0, "x2": 1.0, "y2": 0.9,
+                    "x3": 0.0, "y3": 1.0}, None),
+    ("mirror", {"axis": "Horizontal"}, None),
+    ("offset_wrap", {"x": 1, "y": 0, "wrap": False}, None),
+    ("shear", {"x": 0.2, "y": 0.1}, None),
+    ("transform", {"translate_x": 0.5, "rotate": 15.0, "scale": 1.3, "filter": "Bilinear"}, None),
+    ("polar", {}, None),
+    ("kaleidoscope", {"segments": 6, "angle": 12.0}, None),
+    ("twirl", {"amount": 2.0, "radius": 0.5}, None),
+    ("ripple", {"amplitude": 20.0, "wavelength": 80.0}, None),
+    ("displace", {"amount": 1.0}, "right"),
+    ("stmap", {}, "identity"),
+    ("lens_distortion", {"k1": 0.2, "k2": 0.05}, None),
+], ids=["corner-pin", "mirror", "offset", "shear", "transform", "polar", "kaleidoscope", "twirl", "ripple",
+        "displace", "stmap", "lens"])
+def test_preserve_dimension_geometry_contracts(kind, params, vector):
+    source = _fringe_source(8, 8)
+    if vector == "right":
+        field = np.zeros((8, 8, 2), dtype=np.float32)
+        field[..., 0] = 1.0
+        inputs = {"input": image_value(source), "vector": vector_value(field)}
+    elif vector == "identity":
+        y, x = np.mgrid[0:8, 0:8]
+        field = np.zeros((8, 8, 2), dtype=np.float32)
+        field[..., 0] = x / 7.0
+        field[..., 1] = y / 7.0
+        inputs = {"input": image_value(source), "vector": vector_value(field)}
+    else:
+        inputs = {"input": image_value(source)}
+    out = eval_processor(kind, inputs, params, EvalContext(8, 8))["output"]
+    assert out.shape == source.shape and out.dtype == np.float32
+    assert np.isfinite(out).all()
+    visible = out[..., 3] > 1e-4
+    if visible.any():
+        assert out[..., 1][visible].max() <= 1e-3
+
+
+def test_preserve_dimension_geometry_contracts_identity():
+    rng = np.random.default_rng(11)
+    opaque = rng.random((8, 8, 4), dtype=np.float32)
+    opaque[..., 3] = 1.0
+    y, x = np.mgrid[0:8, 0:8]
+    uv = np.zeros((8, 8, 2), dtype=np.float32)
+    uv[..., 0] = x / 7.0
+    uv[..., 1] = y / 7.0
+    zero = np.zeros((8, 8, 2), dtype=np.float32)
+    identity_cases = [
+        ("corner_pin", {}, None),
+        ("offset_wrap", {"x": 0, "y": 0, "wrap": True}, None),
+        ("offset_wrap", {"x": 0, "y": 0, "wrap": False}, None),
+        ("shear", {"x": 0.0, "y": 0.0}, None),
+        ("transform", {"translate_x": 0.0, "translate_y": 0.0, "rotate": 0.0, "scale": 1.0,
+                       "center_x": 0.5, "center_y": 0.5, "filter": "Bilinear"}, None),
+        ("twirl", {"amount": 0.0, "radius": 0.5}, None),
+        ("ripple", {"amplitude": 0.0, "wavelength": 100.0, "phase": 0.0}, None),
+        ("displace", {"amount": 0.0}, zero),
+        ("stmap", {}, uv),
+        ("lens_distortion", {"k1": 0.0, "k2": 0.0}, None),
+    ]
+    for kind, params, vector in identity_cases:
+        inputs = {"input": image_value(opaque)}
+        if vector is not None:
+            inputs["vector"] = vector_value(vector)
+        out = eval_processor(kind, inputs, params, EvalContext(8, 8))["output"]
+        assert out.shape == opaque.shape and out.dtype == np.float32
+        np.testing.assert_allclose(out, opaque, rtol=0, atol=1e-6, err_msg=kind)
+
+    flipped = eval_processor("mirror", {"input": image_value(opaque)}, {"axis": "Horizontal"})["output"]
+    np.testing.assert_array_equal(flipped, np.flip(opaque, axis=1))
+    rolled = eval_processor("offset_wrap", {"input": image_value(opaque)}, {"x": 1, "y": 0, "wrap": True})["output"]
+    np.testing.assert_array_equal(rolled, np.roll(opaque, 1, axis=1))
+    pixelated = eval_processor("pixelate", {"input": image_value(opaque)}, {"size": 4})["output"]
+    assert pixelated.shape == opaque.shape and pixelated.dtype == np.float32
+
+
+@pytest.mark.parametrize("kind, params, needle", [
+    ("resize", {"width": 0, "height": 4}, "width"),
+    ("resize", {"width": 4, "height": -1}, "height"),
+    ("resize", {"width": MAX_IMAGE_DIMENSION + 1, "height": 4}, "width"),
+    ("reformat", {"width": 100000, "height": 10}, "width"),
+    ("reformat", {"width": 10, "height": 0}, "height"),
+    ("border_extend", {"left": -1, "right": 2, "top": 0, "bottom": 0, "mode": "Edge"}, "border"),
+    ("border_extend", {"left": MAX_IMAGE_DIMENSION, "right": 0, "top": 0, "bottom": 0, "mode": "Edge"},
+     "border"),
+    ("tile", {"x": 0, "y": 2, "mirror": False}, "tile"),
+    ("tile", {"x": 2, "y": 0, "mirror": False}, "tile"),
+])
+def test_explicit_geometry_rejects_invalid_dimensions_before_allocating(kind, params, needle):
+    source = _unique_source(4, 4)
+    with pytest.raises(ValueError) as error:
+        eval_processor(kind, {"input": image_value(source)}, params)
+    assert needle in str(error.value).lower()
+
+
+def test_explicit_geometry_graph_pipeline_through_evaluate():
+    source = _unique_source(8, 12)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    crop = graph.add_node("crop", 100, 100, {"x": 0.25, "y": 0.25, "width": 0.5, "height": 0.5})
+    resize = graph.add_node("resize", 220, 100, {"width": 10, "height": 5, "filter": "Bilinear"})
+    rotate = graph.add_node("rotate90", 340, 100, {"turns": "90°"})
+    viewer = graph.viewer_node()
+    graph.connect(input_node.id, crop.id, "output", "input")
+    graph.connect(crop.id, resize.id, "output", "input")
+    graph.connect(resize.id, rotate.id, "output", "input")
+    graph.connect(rotate.id, viewer.id, "output", "input")
+
+    images = evaluate_all(graph, source)
+    assert set(images) == {viewer.id}
+    output = images[viewer.id]
+    assert output is not None and output.shape == (10, 5, 4) and output.dtype == np.float32
+
+    expected_crop = eval_processor("crop", {"input": image_value(source)},
+                                   {"x": 0.25, "y": 0.25, "width": 0.5, "height": 0.5})["output"]
+    expected_resize = eval_processor("resize", {"input": image_value(expected_crop)},
+                                     {"width": 10, "height": 5, "filter": "Bilinear"})["output"]
+    expected_rotate = eval_processor("rotate90", {"input": image_value(expected_resize)},
+                                     {"turns": "90°"})["output"]
+    np.testing.assert_allclose(output, expected_rotate, rtol=1e-4, atol=1e-5)
+
+    evaluator = GraphEvaluator(graph, source)
+    for node, expected_shape in ((crop, (4, 6, 4)), (resize, (5, 10, 4)), (rotate, (10, 5, 4))):
+        assert evaluator.node_outputs(node.id)["output"].array.shape == expected_shape

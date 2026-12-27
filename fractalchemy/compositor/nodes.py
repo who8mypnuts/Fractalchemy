@@ -32,6 +32,8 @@ from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied,
 from .colour import decode_colour_param, linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+# Explicit geometry never allocates a raster larger than this in either dimension (WP3-3).
+MAX_IMAGE_DIMENSION = 8192
 
 
 # --- model ----------------------------------------------------------------------------------------------------
@@ -1133,8 +1135,8 @@ def _resized(plane: np.ndarray, height: int, width: int) -> np.ndarray:
 #   `to_mask(socket, context, domain=(image.shape[0], image.shape[1]), fit=True)` when they must match a
 #   differently sized primary (WP3-3 audit; masks stay 2-D).
 # * explicit geometry (`crop`, `resize`, `reformat`, `rotate90`, `tile`, `border_extend`): resolve the
-#   input at its own shape, compute the output shape explicitly, and resample only through `_fit_shape` /
-#   `_fit_channels` (WP3-3 adds the `MAX_IMAGE_DIMENSION` guard and alpha-safe resizing).
+#   input at its own shape, validate and compute the output shape explicitly (`MAX_IMAGE_DIMENSION` guard),
+#   and resample through the alpha-safe `_resample_image` / `_sample` helpers (WP3-3).
 # * combine / multi-input (`mix`, `merge`, `alpha_over`, `porter_duff`, `mask_combine`, `combine_*`,
 #   `switch`, `math`, ...): resolve the output domain with `resolve_domain(domain_policy(kind), inputs,
 #   context)`, resample auxiliary image sockets with `to_image(aux, context, domain, fit=True)` when the
@@ -1974,6 +1976,60 @@ def _alpha_threshold(inputs, params, context):
 
 
 # --- transform processors -------------------------------------------------------------------------------------
+def _require_dimension(kind: str, name: str, value: Any) -> int:
+    """Validate one explicit output dimension before any allocation (1 .. MAX_IMAGE_DIMENSION)."""
+    try:
+        dimension = int(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"node '{kind}': {name} must be an integer, got {value!r}") from error
+    if dimension <= 0:
+        raise ValueError(f"node '{kind}': {name} must be positive, got {dimension}")
+    if dimension > MAX_IMAGE_DIMENSION:
+        raise ValueError(f"node '{kind}': {name} {dimension} exceeds MAX_IMAGE_DIMENSION "
+                         f"({MAX_IMAGE_DIMENSION})")
+    return dimension
+
+
+def _require_output_shape(kind: str, height: int, width: int) -> tuple[int, int]:
+    """Validate an explicit output `(height, width)` (checks width first so messages stay stable)."""
+    width = _require_dimension(kind, "width", width)
+    height = _require_dimension(kind, "height", height)
+    return height, width
+
+
+def _resample_image(image: np.ndarray, width: int, height: int, order: int = 1) -> np.ndarray:
+    """Resize a straight-alpha `(H, W, 4)` image to exact `(height, width)` through the alpha-safe sampler.
+
+    Coordinates map the source's first and last pixel centres onto the target's first and last pixel
+    centres (the same endpoint convention as `ndimage.zoom`) and the shared `sample_premultiplied` helper
+    interpolates premultiplied RGBA, so hidden RGB under alpha 0 never contributes to a visible pixel and
+    transparent samples return RGB exactly 0.  Dimensions are validated by the caller before this runs.
+    """
+    image = np.asarray(image, dtype=np.float32)
+    if image.shape[0] == height and image.shape[1] == width:
+        # A same-size resample is an identity for visible colour, but still passes through the shared
+        # premultiplied contract so hidden RGB under unsafe alpha is cleared instead of copied out.
+        return run_premultiplied(image, lambda premultiplied: premultiplied)
+    source_y = np.linspace(0.0, image.shape[0] - 1.0, height, dtype=np.float32)
+    source_x = np.linspace(0.0, image.shape[1] - 1.0, width, dtype=np.float32)
+    grid_x, grid_y = np.meshgrid(source_x, source_y)
+    return _sample(image, grid_x.astype(np.float32), grid_y.astype(np.float32), order)
+
+
+def _crop_feather_matte(height: int, width: int, feather: float) -> np.ndarray:
+    """A cropped-shape smoothstep matte: 0 at the crop border, 1 once `feather` pixels inside."""
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    distance = np.minimum(np.minimum(x, (width - 1) - x), np.minimum(y, (height - 1) - y))
+    # Keep at least one fully opaque centre pixel for small crops so a large feather never turns the
+    # whole crop transparent (the feather radius itself is the number of pixels available inward).
+    span = max(1.0, min(height, width) / 2.0 - 1.0)
+    fade = min(float(feather), span)
+    if fade <= 0.0:
+        return np.ones((height, width), dtype=np.float32)
+    t = np.clip(distance / fade, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
 def _inverse_transform(image: np.ndarray, translate_x: float, translate_y: float, rotate: float, scale: float,
                        center_x: float, center_y: float, order: int) -> np.ndarray:
     """Resample `image` through the inverse of a translate / rotate / scale transform."""
@@ -2003,14 +2059,18 @@ def _transform(inputs, params, context):
 def _crop(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     height, width = image.shape[:2]
-    x0 = int(round(float(params.get("x", 0.0)) * (width - 1)))
-    y0 = int(round(float(params.get("y", 0.0)) * (height - 1)))
-    x1 = max(x0 + 1, int(round((float(params.get("x", 0.0)) + float(params.get("width", 1.0))) * width)))
-    y1 = max(y0 + 1, int(round((float(params.get("y", 0.0)) + float(params.get("height", 1.0))) * height)))
-    out = image[y0:min(height, y1), x0:min(width, x1)].copy()
+    x, y = float(params.get("x", 0.0)), float(params.get("y", 0.0))
+    crop_w, crop_h = float(params.get("width", 1.0)), float(params.get("height", 1.0))
+    # The pinned half-to-even Python `round` formula: clamped bounds, always at least one pixel.
+    x0 = min(width - 1, max(0, int(round(x * (width - 1)))))
+    y0 = min(height - 1, max(0, int(round(y * (height - 1)))))
+    x1 = min(width, max(x0 + 1, int(round((x + crop_w) * width))))
+    y1 = min(height, max(y0 + 1, int(round((y + crop_h) * height))))
+    _require_output_shape("crop", y1 - y0, x1 - x0)
+    out = image[y0:y1, x0:x1].copy()
     feather = float(params.get("feather", 0.0))
     if feather > 0.0 and out.size:
-        matte = _shape_mask(EvalContext(out.shape[1], out.shape[0]), 1.0, 1.0, 0.5, 0.5, feather, False)
+        matte = _crop_feather_matte(out.shape[0], out.shape[1], feather)
         out[..., 3] *= matte
         out = _zero_unsafe_rgb(out)
     return {"output": image_value(out)}
@@ -2019,28 +2079,38 @@ def _crop(inputs, params, context):
 @_processor("resize")
 def _resize(inputs, params, context):
     image = to_image(inputs.get("input"), context)
-    width = max(1, int(params.get("width", image.shape[1])))
-    height = max(1, int(params.get("height", image.shape[0])))
-    return {"output": image_value(_fit_channels(image, height, width, 4))}
+    width = _require_dimension("resize", "width", params.get("width", image.shape[1]))
+    height = _require_dimension("resize", "height", params.get("height", image.shape[0]))
+    order = {"Nearest": 0, "Bilinear": 1, "Bicubic": 3}.get(str(params.get("filter", "Bilinear")), 1)
+    return {"output": image_value(_resample_image(image, width, height, order))}
 
 
 @_processor("reformat")
 def _reformat(inputs, params, context):
     image = to_image(inputs.get("input"), context)
-    width = max(1, int(params.get("width", image.shape[1])))
-    height = max(1, int(params.get("height", image.shape[0])))
+    width = _require_dimension("reformat", "width", params.get("width", image.shape[1]))
+    height = _require_dimension("reformat", "height", params.get("height", image.shape[0]))
     mode = str(params.get("fit", "Stretch"))
-    if mode != "Stretch" and image.shape[0] > 0 and image.shape[1] > 0:
-        scale = max(width / image.shape[1], height / image.shape[0]) if mode == "Fill" else min(
-            width / image.shape[1], height / image.shape[0])
-        new_w, new_h = max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale))
-        scaled = _fit_channels(image, new_h, new_w, 4)
-        canvas = np.zeros((height, width, 4), np.float32)
-        x0, y0 = (width - new_w) // 2, (height - new_h) // 2
-        canvas[max(0, y0):max(0, y0) + new_h, max(0, x0):max(0, x0) + new_w] = \
-            scaled[:max(0, height - y0), :max(0, width - x0)]
-        return {"output": image_value(canvas)}
-    return {"output": image_value(_fit_channels(image, height, width, 4))}
+    if mode == "Stretch" or image.shape[0] <= 0 or image.shape[1] <= 0:
+        return {"output": image_value(_resample_image(image, width, height, 1))}
+    scale = max(width / image.shape[1], height / image.shape[0]) if mode == "Fill" else min(
+        width / image.shape[1], height / image.shape[0])
+    new_w = max(1, int(image.shape[1] * scale))
+    new_h = max(1, int(image.shape[0] * scale))
+    # Guard the intermediate scaled raster before it is allocated (a very wide source in Fill mode can
+    # produce a stretched dimension much larger than the requested canvas).
+    _require_output_shape("reformat", new_h, new_w)
+    scaled = _resample_image(image, new_w, new_h, 1)
+    canvas = np.zeros((height, width, 4), np.float32)
+    x0, y0 = (width - new_w) // 2, (height - new_h) // 2
+    destination_x0, destination_y0 = max(0, x0), max(0, y0)
+    destination_x1, destination_y1 = min(width, x0 + new_w), min(height, y0 + new_h)
+    if destination_x1 > destination_x0 and destination_y1 > destination_y0:
+        source_x0, source_y0 = destination_x0 - x0, destination_y0 - y0
+        canvas[destination_y0:destination_y1, destination_x0:destination_x1] = scaled[
+            source_y0:source_y0 + (destination_y1 - destination_y0),
+            source_x0:source_x0 + (destination_x1 - destination_x0)]
+    return {"output": image_value(canvas)}
 
 
 def _homography(source_points: np.ndarray, destination_points: np.ndarray) -> np.ndarray:
@@ -2063,6 +2133,8 @@ def _corner_pin(inputs, params, context):
                             [params.get("x3", 0), params.get("y3", 1)]], dtype=np.float64)
     source = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float64)
     inverse = _homography(destination, source)                     # destination → source for sampling
+    if np.allclose(inverse, np.eye(3), atol=1e-12, rtol=0.0):
+        inverse = np.eye(3)                                        # exact identity, no SVD rounding
     y, x = np.mgrid[0:height, 0:width].astype(np.float64)
     u = x / max(1.0, width - 1.0)
     v = y / max(1.0, height - 1.0)
@@ -2070,6 +2142,12 @@ def _corner_pin(inputs, params, context):
     denom = np.where(np.abs(denom) > 1e-12, denom, 1e-12)
     sx = (inverse[0, 0] * u + inverse[0, 1] * v + inverse[0, 2]) / denom * (width - 1.0)
     sy = (inverse[1, 0] * u + inverse[1, 1] * v + inverse[1, 2]) / denom * (height - 1.0)
+    # Sampling exactly on the frame edge must not turn into a transparent sliver because a rounded
+    # coordinate landed a few ULPs outside; only snap sub-epsilon overshoot, never an intentional warp.
+    sx = np.where((sx < 0.0) & (sx > -1e-6), 0.0, np.where((sx > width - 1.0) & (sx < width - 1.0 + 1e-6),
+                                                          width - 1.0, sx))
+    sy = np.where((sy < 0.0) & (sy > -1e-6), 0.0, np.where((sy > height - 1.0) & (sy < height - 1.0 + 1e-6),
+                                                          height - 1.0, sy))
     return {"output": image_value(_sample(image, sx.astype(np.float32), sy.astype(np.float32), 1))}
 
 
@@ -2092,6 +2170,10 @@ def _rotate90(inputs, params, context):
     """Quarter turns.  As with `mirror`, a lossless permutation that carries straight RGBA and hidden RGB."""
     image = to_image(inputs.get("input"), context)
     turns = {"0°": 0, "90°": 1, "180°": 2, "270°": 3}.get(str(params.get("turns", "0°")), 0)
+    height, width = image.shape[:2]
+    if turns % 2:
+        height, width = width, height
+    _require_output_shape("rotate90", height, width)
     return {"output": image_value(np.ascontiguousarray(np.rot90(image, turns)))}
 
 
@@ -2110,10 +2192,16 @@ def _offset_wrap(inputs, params, context):
 def _tile(inputs, params, context):
     """Replicate (optionally mirror-replicated) the image.  Copies only — straight RGBA and hidden RGB intact."""
     image = to_image(inputs.get("input"), context)
-    x, y = max(1, int(params.get("x", 2))), max(1, int(params.get("y", 2)))
+    x, y = int(params.get("x", 2)), int(params.get("y", 2))
+    if x < 1 or y < 1:
+        raise ValueError(f"node 'tile': tile counts x and y must be at least 1, got x={x}, y={y}")
+    height, width = image.shape[:2]
     if params.get("mirror", False):
-        image = np.concatenate([image, np.flip(image, axis=1)], axis=1)
-        image = np.concatenate([image, np.flip(image, axis=0)], axis=0)
+        height, width = height * 2, width * 2
+    height, width = _require_output_shape("tile", height * y, width * x)
+    if params.get("mirror", False):
+        block = np.concatenate([image, np.flip(image, axis=1)], axis=1)
+        image = np.concatenate([block, np.flip(block, axis=0)], axis=0)
     out = np.tile(image, (y, x, 1))
     return {"output": image_value(out)}
 
@@ -2123,24 +2211,22 @@ def _border_extend(inputs, params, context):
     image = to_image(inputs.get("input"), context)
     left, right = int(params.get("left", 0)), int(params.get("right", 0))
     top, bottom = int(params.get("top", 0)), int(params.get("bottom", 0))
+    if min(left, right, top, bottom) < 0:
+        raise ValueError(f"node 'border_extend': border values must be non-negative, got left={left}, "
+                         f"right={right}, top={top}, bottom={bottom}")
+    height, width = image.shape[:2]
+    _require_output_shape("border_extend", height + top + bottom, width + left + right)
     mode = str(params.get("mode", "Edge"))
-    if mode == "Transparent":
-        pad_mode, value = "constant", 0.0
-    elif mode == "Wrap":
-        pad_mode, value = "wrap", 0.0
-    else:
-        pad_mode, value = "edge", 0.0
     padding = ((top, bottom), (left, right), (0, 0))
-
-    def _pad(premultiplied: np.ndarray) -> np.ndarray:
-        if pad_mode == "constant":
-            return np.pad(premultiplied, padding, mode="constant", constant_values=value)
-        return np.pad(premultiplied, padding, mode=pad_mode)
-
-    # The border is padded premultiplied and unpremultiplied by its own alpha, so an extended edge keeps the
-    # colour it actually carries and a hidden (alpha ≤ 0) border pixel extends as transparent RGB 0 instead
-    # of smuggling its hidden RGB into the new border.
-    return {"output": image_value(run_premultiplied(image, _pad))}
+    if mode == "Transparent":
+        out = np.pad(image, padding, mode="constant", constant_values=0.0)
+    elif mode == "Wrap":
+        out = np.pad(image, padding, mode="wrap")
+    else:
+        out = np.pad(image, padding, mode="edge")
+    # Integer padding is a lossless copy (no interpolation): straight RGBA — including hidden RGB under
+    # alpha 0 — travels unchanged, so an alpha-0 edge can never become opaque.
+    return {"output": image_value(np.ascontiguousarray(out, dtype=np.float32))}
 
 
 @_processor("shear")
@@ -3297,7 +3383,8 @@ def process(kind: str, pixels: np.ndarray, params: dict[str, Any]) -> np.ndarray
     return value.array if value is not None else pixels
 
 
-__all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "ALPHA_CATEGORIES", "ALPHA_CLASSIFICATIONS",
+__all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "MAX_IMAGE_DIMENSION", "ALPHA_CATEGORIES",
+           "ALPHA_CLASSIFICATIONS",
            "alpha_category", "alpha_coverage_problems", "DOMAIN_POLICIES", "DOMAIN_POLICY_KINDS", "DomainPolicy",
            "domain_policy", "domain_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
            "Value", "EvalContext", "default_params", "process", "process_node", "resolve_domain", "image_value",
