@@ -116,6 +116,21 @@ padding, and aspect-preserving `Fill` with a centred crop on an explicit canvas.
 0. The dimension-changing explicit nodes intentionally no longer stretch outputs back to the source context; the other
 geometry kinds preserve input dimensions and the same alpha-safe resampling contract.
 
+Generators and source / constant nodes own only the reference domain (WP3-4): `input`, `color`, `gradient`,
+`checker`, `grid`, `noise`, `voronoi`, `wave`, `bricks`, `shape`, `read_image`, `constant_mask`, `noise_mask`, `time`,
+`rectangle_mask`, `ellipse_mask` and `value` build their outputs from the evaluation `context.height` /
+`context.width` and never inspect an upstream image shape, so an unrelated Resize elsewhere in the graph cannot
+change their raster or pattern grid. Image outputs are `(context.height, context.width, 4)` float32; mask / scalar /
+value / time outputs (including `shape`'s `matte` and `noise` / `voronoi` / `wave`'s `value`) are 2-D
+`(context.height, context.width)` float32. Mask generators (`rectangle_mask`, `ellipse_mask`) and patterns
+(`gradient`, `checker`, `grid`, `bricks`) evaluate on the context grid; `noise` / `noise_mask` stay deterministic per
+seed and resolution. `read_image` caches the raw source pixels by resolved path in the per-evaluation
+`context.images` cache (no re-read on repeat calls) and resamples them through the shared alpha-safe `_resample_image`
+sampler into the current context domain on every call, so transparent hidden RGB never bleeds into visible pixels and
+changing context dimensions never returns a stale cached raster. `color_ramp` fits its scalar input to the context
+domain; `matte_from_depth` remains an inherit kind, following the supplied depth field's shape and falling back to
+the context domain when absent.
+
 ## Image contract and alpha
 
 Every `Value` travelling between processors is a **linear, straight-alpha `(H, W, 4)` float32 image** (or a typed

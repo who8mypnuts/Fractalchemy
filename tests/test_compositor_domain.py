@@ -11,17 +11,20 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from PIL import Image
 from scipy import ndimage
 
 import fractalchemy.compositor as compositor
+from fractalchemy.compositor import images as compositor_images
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.alpha import premultiply, unpremultiply
 from fractalchemy.compositor.evaluate import GraphEvaluator, evaluate_all
 from fractalchemy.compositor.graph import CompositorGraph
 from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, MAX_IMAGE_DIMENSION, NODE_KINDS, DomainPolicy,
-                                           EvalContext, _fit_shape, _resized, colour_value, default_params,
-                                           domain_policy, image_value, mask_value, process_node, resolve_domain,
-                                           scalar_value, to_image, to_mask, to_scalar, to_vector, vector_value)
+                                           EvalContext, SocketType, _fit_shape, _resized, colour_value,
+                                           default_params, domain_policy, image_value, mask_value, process_node,
+                                           resolve_domain, scalar_value, to_image, to_mask, to_scalar, to_vector,
+                                           vector_value)
 
 # The pinned family sets (plans/compositor-tests.md, WP3-1).
 GENERATOR_KINDS = frozenset({
@@ -690,3 +693,250 @@ def test_explicit_geometry_graph_pipeline_through_evaluate():
     evaluator = GraphEvaluator(graph, source)
     for node, expected_shape in ((crop, (4, 6, 4)), (resize, (5, 10, 4)), (rotate, (10, 5, 4))):
         assert evaluator.node_outputs(node.id)["output"].array.shape == expected_shape
+
+
+# --- WP3-4: generators and source / constant nodes use only the reference domain --------------------------------
+def test_every_generator_uses_context_dimensions():
+    height, width = 7, 11
+    context = EvalContext(width, height)
+    source = _unique_source(height, width)
+
+    for kind in sorted(GENERATOR_KINDS):
+        unrelated = {"input": mask_value(np.ones((2, 3), dtype=np.float32))}
+        assert resolve_domain(kind, unrelated, context) == (height, width)
+
+        if kind == "input":
+            graph = CompositorGraph.default()
+            input_node = graph.input_node()
+            viewer = graph.viewer_node()
+            evaluator = GraphEvaluator(graph, source)
+            assert evaluator.node_outputs(input_node.id)["output"].array.shape == (height, width, 4)
+            assert evaluator.viewer_image(viewer.id).shape == (height, width, 4)
+            continue
+
+        outputs = process_node(kind, {}, default_params(kind), context)
+        assert outputs, kind
+        for socket, value in outputs.items():
+            assert value.array.dtype == np.float32, (kind, socket)
+            if value.type is SocketType.IMAGE:
+                assert value.array.shape == (height, width, 4), (kind, socket)
+            elif value.type in (SocketType.MASK, SocketType.SCALAR):
+                assert value.array.shape == (height, width), (kind, socket)
+            else:
+                pytest.fail(f"{kind}.{socket} has unexpected type {value.type}")
+
+    # The shape-only pin also covers the secondary outputs called out by the contract.
+    assert process_node("shape", {}, default_params("shape"), context)["matte"].array.shape == (height, width)
+    for kind in ("noise", "voronoi", "wave"):
+        assert process_node(kind, {}, default_params(kind), context)["value"].array.shape == (height, width)
+
+
+def test_generators_ignore_resized_upstream_graph_domain():
+    source = _unique_source(6, 8)
+    context = EvalContext(8, 6)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer_a = graph.viewer_node()
+    resize = graph.add_node("resize", 180, 0, {"width": 16, "height": 12, "filter": "Bilinear"})
+    graph.connect(input_node.id, resize.id, "output", "input")
+    graph.connect(resize.id, viewer_a.id, "output", "input")
+
+    params_by_kind = {
+        "color": {"color": "#336699", "alpha": 0.75},
+        "gradient": {"type": "Linear", "angle": 35.0},
+        "checker": {"size": 3},
+        "noise": {"type": "Fractal", "scale": 17.0, "detail": 2.0, "seed": 9},
+        "shape": {"shape": "Ellipse", "width": 0.5, "height": 0.7},
+        "time": {"frame": 4},
+        "value": {"value": 0.375},
+    }
+    cases = {}
+    for index, kind in enumerate(params_by_kind):
+        node = graph.add_node(kind, 220, 100 + 70 * index, params_by_kind[kind])
+        viewer = graph.add_node("viewer", 440, 100 + 70 * index)
+        graph.connect(node.id, viewer.id)
+        cases[kind] = (node, viewer)
+
+    images = evaluate_all(graph, source)
+    assert images[viewer_a.id].shape == (12, 16, 4)
+
+    evaluator = GraphEvaluator(graph, source)
+    for kind, (node, viewer) in cases.items():
+        standalone = process_node(kind, {}, node.params, context)["output"]
+        evaluator_output = evaluator.node_outputs(node.id)["output"]
+        assert evaluator_output.type is standalone.type
+        assert evaluator_output.array.dtype == np.float32
+        expected_direct = (6, 8) if standalone.type is SocketType.SCALAR else (6, 8, 4)
+        assert evaluator_output.array.shape == expected_direct, kind
+        np.testing.assert_array_equal(evaluator_output.array, standalone.array)
+
+        viewer_image = images[viewer.id]
+        assert viewer_image is not None and viewer_image.shape == (6, 8, 4), kind
+        np.testing.assert_array_equal(viewer_image, to_image(standalone, context))
+
+
+def test_generator_pattern_values_use_context_grid_not_resized():
+    source = _unique_source(5, 9)
+    context = EvalContext(9, 5)                                         # W=9, H=5
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer = graph.viewer_node()
+    resize = graph.add_node("resize", 120, 0, {"width": 20, "height": 20, "filter": "Bilinear"})
+    graph.connect(input_node.id, resize.id, "output", "input")
+    graph.connect(resize.id, viewer.id, "output", "input")
+
+    patterns = {
+        "gradient": {"type": "Linear", "angle": 0.0, "color1": "#000000", "color2": "#ffffff"},
+        "checker": {"size": 2, "color1": "#202020", "color2": "#d0d0d0"},
+        "grid": {"size": 4, "thickness": 1, "color1": "#101010", "color2": "#e0e0e0"},
+    }
+    cases = {}
+    for index, (kind, overrides) in enumerate(patterns.items()):
+        node = graph.add_node(kind, 220, 100 + 80 * index, overrides)
+        pattern_viewer = graph.add_node("viewer", 440, 100 + 80 * index)
+        graph.connect(node.id, pattern_viewer.id)
+        cases[kind] = (node, pattern_viewer)
+
+    images = evaluate_all(graph, source)
+    assert images[viewer.id].shape == (20, 20, 4)
+
+    standalone = {}
+    for kind, (node, pattern_viewer) in cases.items():
+        expected = process_node(kind, {}, node.params, context)["output"].array
+        standalone[kind] = expected
+        assert expected.shape == (5, 9, 4) and expected.dtype == np.float32
+        assert images[pattern_viewer.id].shape == (5, 9, 4)
+        np.testing.assert_array_equal(images[pattern_viewer.id], expected)
+
+    # Linear angle 0 runs along the context x grid: rows identical, nine columns spanning 0..1.
+    gradient = standalone["gradient"]
+    np.testing.assert_array_equal(gradient[0], gradient[-1])
+    np.testing.assert_allclose(gradient[2, :, 0], np.linspace(0.0, 1.0, 9, dtype=np.float32),
+                               rtol=0, atol=1e-6)
+
+    # Checker cell size 2 is counted in context pixels, not in a 20-pixel downstream raster.
+    checker = standalone["checker"]
+    py, px = np.mgrid[0:5, 0:9]
+    parity = ((px // 2) + (py // 2)) % 2
+    tone_a, tone_b = checker[0, 0, :3], checker[0, 2, :3]
+    np.testing.assert_array_equal(checker[..., :3], np.where(parity[..., None] == 0, tone_a, tone_b))
+
+    # Grid lines fall on context coordinates (0, 4, 8 in x; 0, 4 in y).
+    grid = standalone["grid"]
+    lines = ((px % 4) < 1) | ((py % 4) < 1)
+    np.testing.assert_array_equal(grid[..., :3],
+                                  np.where(lines[..., None], grid[0, 0, :3], grid[1, 1, :3]))
+
+
+def test_read_image_resamples_to_context_domain_and_caches(tmp_path, monkeypatch):
+    # 3x5 PNG: opaque red left side, transparent hidden green right side (8-bit straight RGBA).
+    pixels8 = np.zeros((3, 5, 4), dtype=np.uint8)
+    pixels8[:, :2] = (255, 0, 0, 255)
+    pixels8[:, 2:] = (0, 255, 0, 0)
+    path = tmp_path / "fringe.png"
+    Image.fromarray(pixels8, "RGBA").save(path)
+
+    base_loaded = compositor_images.load_image(path)
+    calls = []
+
+    def counting_load(requested):
+        calls.append(requested)
+        return base_loaded
+
+    monkeypatch.setattr(compositor_images, "load_image", counting_load)
+
+    context = EvalContext(10, 6)
+    output = eval_processor("read_image", {}, {"path": str(path)}, context)["output"]
+    assert output.shape == (6, 10, 4) and output.dtype == np.float32
+    expected = _alpha_safe_resize_reference(base_loaded.pixels, 10, 6, 1)
+    np.testing.assert_allclose(output, expected, rtol=1e-4, atol=1e-5)
+    assert float(output[..., 1].max()) <= 1e-5                # hidden green never bleeds into visible pixels
+
+    assert len(calls) == 1
+    cache = context.image_cache()
+    assert set(cache) == {str(path.resolve())}
+    np.testing.assert_array_equal(cache[str(path.resolve())], base_loaded.pixels)
+
+    # The same context hits the cached raw source and returns the same result.
+    again = eval_processor("read_image", {}, {"path": str(path)}, context)["output"]
+    assert len(calls) == 1
+    np.testing.assert_array_equal(again, output)
+
+    # A different context sharing the cache resamples the raw source again, never a stale 6x10 raster.
+    context_small = EvalContext(8, 4)
+    context_small.images = cache
+    smaller = eval_processor("read_image", {}, {"path": str(path)}, context_small)["output"]
+    assert len(calls) == 1
+    assert smaller.shape == (4, 8, 4) and smaller.dtype == np.float32
+    np.testing.assert_allclose(smaller, _alpha_safe_resize_reference(base_loaded.pixels, 8, 4, 1),
+                               rtol=1e-4, atol=1e-5)
+
+    restored = eval_processor("read_image", {}, {"path": str(path)}, context)["output"]
+    assert len(calls) == 1
+    np.testing.assert_array_equal(restored, output)
+
+
+def test_masks_and_scalar_constants_context_shapes():
+    context = EvalContext(11, 7)
+    for kind in ("constant_mask", "noise_mask", "rectangle_mask", "ellipse_mask", "time", "value"):
+        output = eval_processor(kind, {}, default_params(kind), context)["output"]
+        assert output.shape == (7, 11), kind
+        assert output.ndim == 2 and output.dtype == np.float32
+        assert np.isfinite(output).all(), kind
+
+    assert np.all(eval_processor("time", {}, {"frame": 5}, context)["output"] == 5.0)
+    assert np.all(eval_processor("value", {}, {"value": 0.25}, context)["output"] == pytest.approx(0.25))
+    assert np.all(eval_processor("constant_mask", {}, {"value": 0.4}, context)["output"] == pytest.approx(0.4))
+
+    # Shape generators follow the reference dimensions, not a 20x20 upstream resize elsewhere in the graph.
+    for kind in ("rectangle_mask", "ellipse_mask"):
+        params = {"width": 0.6, "height": 0.6, "center_x": 0.5, "center_y": 0.5, "feather": 0}
+        narrow = eval_processor(kind, {}, params, EvalContext(11, 7))["output"]
+        large = eval_processor(kind, {}, params, EvalContext(20, 20))["output"]
+        assert narrow.shape == (7, 11) and large.shape == (20, 20)
+        assert narrow[0, 0] == pytest.approx(0.0) and narrow[3, 5] == pytest.approx(1.0)
+        assert large[0, 0] == pytest.approx(0.0) and large[10, 10] == pytest.approx(1.0)
+
+        graph = CompositorGraph.default()
+        input_node = graph.input_node()
+        viewer = graph.viewer_node()
+        resize = graph.add_node("resize", 120, 0, {"width": 20, "height": 20, "filter": "Bilinear"})
+        mask = graph.add_node(kind, 220, 140, params)
+        mask_viewer = graph.add_node("viewer", 420, 140)
+        graph.connect(input_node.id, resize.id, "output", "input")
+        graph.connect(resize.id, viewer.id, "output", "input")
+        graph.connect(mask.id, mask_viewer.id)
+        images = evaluate_all(graph, _unique_source(7, 11))
+        assert images[viewer.id].shape == (20, 20, 4)
+        assert images[mask_viewer.id].shape == (7, 11, 4)
+        evaluator = GraphEvaluator(graph, _unique_source(7, 11))
+        np.testing.assert_array_equal(evaluator.node_outputs(mask.id)["output"].array, narrow)
+
+
+def test_noise_determinism_unaffected_by_reference_resolution():
+    params = {"type": "Fractal", "scale": 12.0, "detail": 2.0, "seed": 7, "contrast": 1.0}
+    context = EvalContext(8, 8)
+    first = eval_processor("noise", {}, params, context)
+    second = eval_processor("noise", {}, params, context)
+    assert first["output"].shape == (8, 8, 4) and first["value"].shape == (8, 8)
+    np.testing.assert_array_equal(first["output"], second["output"])
+    np.testing.assert_array_equal(first["value"], second["value"])
+    assert np.isfinite(first["output"]).all() and np.isfinite(first["value"]).all()
+
+    other_seed = eval_processor("noise", {}, {**params, "seed": 8}, context)
+    assert not np.array_equal(other_seed["output"], first["output"])
+    assert not np.array_equal(other_seed["value"], first["value"])
+
+    large_context = EvalContext(16, 16)
+    large = eval_processor("noise", {}, params, large_context)
+    large_again = eval_processor("noise", {}, params, large_context)
+    assert large["output"].shape == (16, 16, 4) and large["value"].shape == (16, 16)
+    assert np.isfinite(large["output"]).all() and np.isfinite(large["value"]).all()
+    np.testing.assert_array_equal(large["output"], large_again["output"])
+    np.testing.assert_array_equal(large["value"], large_again["value"])
+
+    mask_params = {"scale": 12.0, "detail": 2.0, "seed": 7}
+    mask_a = eval_processor("noise_mask", {}, mask_params, context)["output"]
+    mask_b = eval_processor("noise_mask", {}, mask_params, context)["output"]
+    assert mask_a.shape == (8, 8) and mask_a.dtype == np.float32
+    np.testing.assert_array_equal(mask_a, mask_b)

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -1125,8 +1126,9 @@ def _resized(plane: np.ndarray, height: int, width: int) -> np.ndarray:
 # * source / generators (`input`, `color`, `gradient`, `checker`, `grid`, `noise`, `voronoi`, `wave`,
 #   `bricks`, `shape`, `read_image`, `constant_mask`, `noise_mask`, `time`, `rectangle_mask`,
 #   `ellipse_mask`, `value`): build arrays at the context (reference) resolution from `context.height` /
-#   `context.width`; they never convert an upstream image.  `_read_image` resamples through `_fit_channels`
-#   into the context domain (WP3-4 keeps this rule).
+#   `context.width`; they never read an upstream shape.  `_read_image` caches the raw source pixels by
+#   resolved path and resamples them into the context domain through the alpha-safe `_resample_image`
+#   helper (WP3-4).
 # * pointwise grades (`exposure`, `gamma`, `brightness`, `contrast`, `saturation`, ...): call
 #   `to_image(inputs["input"], context)` — under the WP3-2 default (`fit=False`) the value keeps its own
 #   shape, so a grade no longer stretches a resized input back to the source canvas.  No further change.
@@ -3188,17 +3190,24 @@ def _shape(inputs, params, context):
 
 @_processor("read_image")
 def _read_image(inputs, params, context):
+    """Load a source image at the reference domain, cached by resolved path and resampled alpha-safely.
+
+    The cache holds the raw source pixels, so the same file can be reused across contexts of different
+    dimensions without returning a stale resampled raster; each call resamples to the current context
+    through `_resample_image` (premultiplied, so hidden RGB under transparent pixels never bleeds).
+    """
     path = str(params.get("path", "")).strip()
     if not path:
         return {"output": image_value(np.zeros((context.height, context.width, 4), np.float32))}
+    key = str(Path(path).expanduser().resolve())
     cache = context.image_cache()
-    if path not in cache:
+    if key not in cache:
         try:
             from .images import load_image
-            cache[path] = load_image(path).pixels
+            cache[key] = load_image(key).pixels
         except Exception:                                                 # noqa: BLE001 - a missing file is not fatal
-            cache[path] = np.zeros((1, 1, 4), np.float32)
-    return {"output": image_value(_fit_channels(cache[path], context.height, context.width, 4))}
+            cache[key] = np.zeros((1, 1, 4), np.float32)
+    return {"output": image_value(_resample_image(cache[key], context.width, context.height, 1))}
 
 
 @_processor("constant_mask")
@@ -3222,8 +3231,8 @@ def _time(inputs, params, context):
 
 @_processor("color_ramp")
 def _color_ramp(inputs, params, context):
-    # A generator builds at the context resolution, so its scalar input is explicitly fitted there (WP3-4
-    # owns the full generator-family audit); other processors keep the conversion's preserve-shape default.
+    # Generators build at the context/reference resolution, so this scalar input is explicitly fitted there;
+    # other processors keep the conversion's preserve-shape default.
     value = np.clip(to_scalar(inputs.get("input"), context, fit=True), 0.0, 1.0)[..., None]
     low, high = _colour(params.get("color1", "#000000"))[:3], _colour(params.get("color2", "#ffffff"))[:3]
     image = np.ones((context.height, context.width, 4), dtype=np.float32)
@@ -3239,6 +3248,11 @@ def _value(inputs, params, context):
 
 # --- utility processors ---------------------------------------------------------------------------------------
 def _scalar_input(inputs, key: str, context: EvalContext, default: float = 0.0) -> np.ndarray:
+    """One scalar utility input; an absent socket broadcasts at the context (reference) shape.
+
+    A supplied spatial value keeps its own shape here — the combine domain policy fits it to the resolved
+    domain in WP3-5.
+    """
     value = inputs.get(key)
     if value is None:
         return np.full((context.height, context.width), float(default), dtype=np.float32)
