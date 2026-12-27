@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8 and WP3-1–WP3-8 are complete, tested and pushed on branch `compositor`; WP4-1 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8 and WP4-1 are complete, tested and pushed on branch `compositor`; WP4-2 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -33,7 +33,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP3-6 — make evaluator, viewers, facts, and save honour actual output dimensions | Completed | `f0728d8` |
 | WP3-7 — own the structured diagnostic model and shape-failure contract | Completed | `67b6492` |
 | WP3-8 — document domain policies and verify WP3 | Completed | `6c0f98c` |
-| Remaining tasks (WP4-1 onward) | Pending | — |
+| WP4-1 — decode colour parameters from sRGB display to linear at consumption | Completed | `732eff1` |
+| Remaining tasks (WP4-2 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
@@ -594,3 +595,43 @@ Domain contract (D2): every value array owns its shape; `EvalContext.width/heigh
 - **Acceptance:** All exit criteria and regression suites pass; no thread/timer leaks; frozen compatibility/migration requirements met; documentation/status updated; final evidence recorded.
 - **Test targets:** full test suite subset per WP8-1; manual/offscreen smoke of open→edit→frame→inspect→mute/paste→effect→export/import→save EXR/LDR flows; review of writer/renderer callers untouched; grep check for old coercion/duplicate colour helpers.
 - **Risk:** Time-consuming full run; run focused suites during development and full pass here. Watch for environment-specific GUI plugin issues and write down the exact test command (`QT_QPA_PLATFORM=offscreen` etc.) in docs/TASK_STATE.
+
+---
+
+## WP4 progress
+
+* **WP4-1 (`732eff1`) — decode colour parameters to linear at consumption** — `nodes._colour` now delegates to
+  the shared `colour.decode_colour_param`, so every colour-parameter consumer receives linear float32 RGBA
+  instead of display-coded `/255` values while `parse_colour` / `_normalise_colour` keep the UI and graph
+  validation on display-coded `#rrggbb` / `#rrggbbaa` strings. `to_colour` (exported from `nodes` and the
+  compositor package) converts an already-linear colour socket value without re-applying a transfer; the colour
+  node preserves explicit `#rrggbbaa` alpha, and `drop_shadow` gained a display-coded `color` parameter
+  (default `#000000`) that is decoded once into the shadow. `color_space` remains an explicit image conversion
+  through the shared transfer helpers and is never automatically inserted or double-applied to parameters.
+  `docs/compositor.md` records the intentional mid-tone darkening (`#808080` → linear RGB ≈ `0.2158605`),
+  unchanged white/black endpoints, unchanged hex storage/editor round-trip and the socket-value rule.
+
+Tests: `tests/test_compositor_colour.py` gains the four pinned core WP4-1 functions
+(`test_colour_node_and_ramp_linearise_display_hex`, `test_all_colour_param_consumers_use_linear_decode`,
+`test_colour_consumers_do_not_double_decode_or_display_lookup`,
+`test_colour_defaults_and_validation_preserved`) plus a reusable `eval_processor` helper;
+`tests/test_compositor_window.py` gains `test_colour_editor_round_trips_display_hex`.
+
+### Verification (WP4-1)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 460 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_colour.py tests/test_compositor_window.py \
+    tests/test_compositor_docs.py tests/test_compositor_typed.py tests/test_compositor_domain.py
+# 196 passed, 1 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-1 acceptance verified: `#808080` is consumed as linear RGB `≈0.2158605`; black/white endpoints stay
+exact; `#rrggbbaa` alpha is preserved by the colour node; numeric/socket colour values are not decoded
+twice; display-coded storage, validation and the Properties-panel editor round-trip remain unchanged; and
+`_color_space` performs one explicit image transfer only.
+
+Next task: **WP4-2** — resolve Read Image paths relative to the source and surface load diagnostics.

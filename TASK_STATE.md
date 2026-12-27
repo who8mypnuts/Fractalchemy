@@ -1269,4 +1269,45 @@ and save; inherit nodes preserve input dimensions; generators use the source/ref
 inherit a resized canvas; combine domain sockets are documented and tested; shape failures and other
 evaluation problems are reported as structured diagnostics, separate from `validate()` strings.
 
-Next task: **WP4-1** — decode colour parameters from sRGB display to linear at consumption.
+* **WP4-1 (`732eff1`) — decode colour parameters from sRGB display to linear at consumption** —
+  `fractalchemy/compositor/nodes.py::_colour` now delegates directly to `colour.decode_colour_param`, so all
+  colour-parameter consumers (`_tint`, `_split_toning`, `_gradient_map`, `_drop_shadow`, `_stroke`,
+  `_chroma_key`, `_color`, `_gradient`, `_checker`, `_grid_node`, `_bricks`, `_shape` and `_color_ramp`)
+  receive linear float32 RGBA rather than display-coded `/255` values. `parse_colour` and `_normalise_colour`
+  remain display-coded for the UI, graph validation and stored `#rrggbb` / `#rrggbbaa` values. The new
+  `to_colour` conversion (exported from `nodes` and `fractalchemy.compositor`) returns already-linear colour
+  socket components unchanged, preventing a second transfer; the `color` node preserves explicit `#rrggbbaa`
+  alpha while six-digit hex still uses its separate alpha parameter. `drop_shadow` gained a display-coded
+  `color` parameter (default `#000000`) whose RGB is decoded once into the shadow. `_color_space` remains an
+  explicit image conversion through the shared helpers and is not automatically inserted or double-applied.
+  `docs/compositor.md` records the intentional appearance change: `#808080` is consumed as linear RGB
+  `≈0.2158605`, `#000000` and `#ffffff` stay exact, storage/editor round-trip stays display hex, and old
+  display-coded mid-tone graphs intentionally render darker.
+
+Tests: `tests/test_compositor_colour.py` gains `test_colour_node_and_ramp_linearise_display_hex`,
+`test_all_colour_param_consumers_use_linear_decode`,
+`test_colour_consumers_do_not_double_decode_or_display_lookup`,
+`test_colour_defaults_and_validation_preserved`, and a reusable `eval_processor` helper;
+`tests/test_compositor_window.py` gains `test_colour_editor_round_trips_display_hex`.
+`tzero-mcp` (`build_ast_snapshot`, `audit_code_quality`, `analyze_change_impact`) rebuilt the 1,338-module
+index and reported T-001/T-002/T-003 pass with no new security or architectural-boundary findings; the
+remaining `nodes.py` T-003/T-004 docstring/argument smells are pre-existing and unrelated to this change.
+
+### Verification (WP4-1)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 460 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_colour.py tests/test_compositor_window.py \
+    tests/test_compositor_docs.py tests/test_compositor_typed.py tests/test_compositor_domain.py
+# 196 passed, 1 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-1 exit criteria verified: shared EOTF decoding happens once per colour parameter; black/white endpoints
+stay exact; `#rrggbbaa` alpha is preserved; numeric/socket colours are not double-decoded; display-coded
+storage, validation and the Properties-panel editor are unchanged; and `_color_space` performs one explicit
+image transfer only.
+
+Next task: **WP4-2** — resolve Read Image paths relative to the source and surface load diagnostics.
