@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from .colour import linear_to_srgb, to_display_rgba8, to_display_uint16
+from .diagnostics import EvaluationDiagnostic, EvaluationError
 from .graph import CompositorGraph
 from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node
 
@@ -60,20 +61,38 @@ def _viewer_rgba(value: Value) -> np.ndarray:
 
 
 class GraphEvaluator:
-    """One evaluation frame: memoises every node's outputs and resolves sockets on demand."""
+    """One evaluation frame: memoises every node's outputs and resolves sockets on demand.
 
-    def __init__(self, graph: CompositorGraph, image: np.ndarray, source_path: str = "", frame: int = 0):
+    By default evaluation is **strict**: a fatal processor / shape failure raises
+    :class:`EvaluationError` carrying the structured diagnostic.  ``isolate=True`` catches each failing
+    node, records its diagnostic once and substitutes typed safe defaults at the context domain so
+    unaffected branches and viewers still render.  ``diagnostics`` is an optional list (or callable
+    sink) that receives every emitted record; the evaluator also exposes them on ``self.diagnostics``.
+    """
+
+    def __init__(self, graph: CompositorGraph, image: np.ndarray, source_path: str = "", frame: int = 0,
+                 *, isolate: bool = False, diagnostics=None):
         """
         Args:
             graph: The graph to evaluate.
             image: The Input node's `(H, W, 4)` float32 image; also fixes the working resolution.
             source_path: Recorded in the context (relative Read Image paths resolve against it).
             frame: Recorded in the context for time-driven nodes.
+            isolate: Catch fatal node failures as diagnostics and substitute shape-correct defaults.
+            diagnostics: Optional list-like sink or callable receiving each ``EvaluationDiagnostic``.
         """
         self.graph = graph
         self.source = np.asarray(image, dtype=np.float32)
         height, width = (self.source.shape[0], self.source.shape[1]) if self.source.ndim >= 2 else (1, 1)
+        self.isolate = bool(isolate)
+        self.failed_nodes: set[str] = set()
+        self._sink = diagnostics if callable(diagnostics) else None
+        if diagnostics is not None and not callable(diagnostics):
+            self.diagnostics = diagnostics
+        else:
+            self.diagnostics = []
         self.context = EvalContext(width, height, source_path, frame)
+        self.context.on_diagnostic = self._emit
         self._outputs: dict[str, dict[str, Value]] = {}
         self._active: set[str] = set()
 
@@ -113,7 +132,50 @@ class GraphEvaluator:
         return _viewer_rgba(value)
 
     # --- internals -----------------------------------------------------------------------------------------
+    def _emit(self, diagnostic: EvaluationDiagnostic) -> None:
+        """Record one structured diagnostic in this frame and forward it to an optional callable sink."""
+        self.diagnostics.append(diagnostic)
+        if self._sink is not None:
+            self._sink(diagnostic)
+
+    @staticmethod
+    def _failure_diagnostic(node, error: Exception) -> EvaluationDiagnostic:
+        """Wrap a node failure into the shared diagnostic model, preserving its exception detail."""
+        text = str(error)
+        lowered = text.lower()
+        shape_terms = ("shape", "channel", "width", "height", "dimension", "tile", "border", "array", "positive",
+                       "exceeds", "outputs")
+        kind = "shape" if isinstance(error, ValueError) and any(term in lowered for term in shape_terms) else "processor"
+        message = f"{node.title} failed: {text}" if text else f"{node.title} failed"
+        detail = f"{type(error).__name__}: {text}" if text else type(error).__name__
+        return EvaluationDiagnostic(
+            severity="error",
+            node_id=node.id,
+            kind=kind,
+            title=node.title,
+            message=message,
+            detail=detail,
+            fatal=True,
+        )
+
+    def _safe_defaults(self, node) -> dict[str, Value]:
+        """Typed transparent / zero defaults at the context domain for a failed node's outputs."""
+        height, width = self.context.height, self.context.width
+        defaults: dict[str, Value] = {}
+        for spec in node.outputs:
+            if spec.type is SocketType.IMAGE:
+                array = np.zeros((height, width, 4), dtype=np.float32)
+            elif spec.type is SocketType.VECTOR:
+                array = np.zeros((height, width, 3), dtype=np.float32)
+            elif spec.type is SocketType.COLOR:
+                array = np.zeros((4,), dtype=np.float32)
+            else:
+                array = np.zeros((height, width), dtype=np.float32)
+            defaults[spec.key] = Value(spec.type, array)
+        return defaults
+
     def _compute(self, node) -> dict[str, Value]:
+        """Resolve a node's inputs and run its processor, wrapping or isolating failures."""
         if node.kind == "input":
             return {spec.key: image_value(self.source) for spec in node.outputs}
         if node.kind == "viewer":
@@ -126,7 +188,25 @@ class GraphEvaluator:
             value = self.output(link.source, link.source_socket)
             if value is not None:
                 inputs[spec.key] = value
-        return process_node(node.kind, inputs, node.params, self.context)
+        previous = (self.context.node_id, self.context.node_title)
+        self.context.node_id, self.context.node_title = node.id, node.title
+        try:
+            return process_node(node.kind, inputs, node.params, self.context)
+        except EvaluationError as error:
+            self._emit(error.diagnostic)
+            if self.isolate:
+                self.failed_nodes.add(node.id)
+                return self._safe_defaults(node)
+            raise
+        except Exception as error:  # noqa: BLE001 - converted into the structured diagnostic model
+            diagnostic = self._failure_diagnostic(node, error)
+            self._emit(diagnostic)
+            if self.isolate:
+                self.failed_nodes.add(node.id)
+                return self._safe_defaults(node)
+            raise EvaluationError(diagnostic) from error
+        finally:
+            self.context.node_id, self.context.node_title = previous
 
 
 def evaluate(graph: CompositorGraph, image: np.ndarray, source_path: str = "", frame: int = 0) -> np.ndarray | None:
@@ -183,5 +263,5 @@ def recipe(graph: CompositorGraph, source_path: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
-__all__ = ["evaluate", "evaluate_all", "GraphEvaluator", "linear_to_srgb", "to_display_uint16",
-           "to_display_rgba8", "recipe", "SocketType"]
+__all__ = ["evaluate", "evaluate_all", "GraphEvaluator", "EvaluationDiagnostic", "EvaluationError",
+           "linear_to_srgb", "to_display_uint16", "to_display_rgba8", "recipe", "SocketType"]

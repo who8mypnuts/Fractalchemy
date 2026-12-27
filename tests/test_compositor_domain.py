@@ -9,6 +9,10 @@ context.  WP3-3..WP3-7 build on these seams to remove implicit stretching to the
 
 from __future__ import annotations
 
+import dataclasses
+import importlib
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +24,7 @@ import fractalchemy.compositor as compositor
 from fractalchemy.compositor import images as compositor_images
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.alpha import premultiply, unpremultiply
+from fractalchemy.compositor.diagnostics import EvaluationDiagnostic, EvaluationError
 from fractalchemy.compositor.evaluate import GraphEvaluator, evaluate, evaluate_all, recipe
 from fractalchemy.compositor.graph import CompositorGraph
 from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, MAX_IMAGE_DIMENSION, NODE_KINDS, DomainPolicy,
@@ -1486,3 +1491,256 @@ def test_recipe_and_evaluate_all_keep_actual_shapes(monkeypatch):
     assert direct.shape == (8, 12, 4)
     np.testing.assert_array_equal(direct, source)
     assert not calls
+
+
+# --- WP3-7: structured diagnostics and the strict vs isolated shape-failure contract ---------------------------
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_diagnostics_module_is_qt_free_single_model():
+    code = ("import sys; import fractalchemy.compositor.diagnostics as d; "
+            "assert 'PySide6' not in sys.modules; print(d.EvaluationDiagnostic.__name__)")
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "EvaluationDiagnostic"
+
+    diagnostics_module = importlib.import_module("fractalchemy.compositor.diagnostics")
+    evaluate_module = importlib.import_module("fractalchemy.compositor.evaluate")
+    assert evaluate_module.EvaluationDiagnostic is diagnostics_module.EvaluationDiagnostic
+    assert evaluate_module.EvaluationError is diagnostics_module.EvaluationError
+    assert compositor.EvaluationDiagnostic is diagnostics_module.EvaluationDiagnostic
+    assert compositor.EvaluationError is diagnostics_module.EvaluationError
+    fields = [field.name for field in dataclasses.fields(diagnostics_module.EvaluationDiagnostic)]
+    assert fields == ["severity", "node_id", "kind", "title", "message", "detail", "fatal"]
+    assert diagnostics_module.EvaluationDiagnostic.__dataclass_params__.frozen
+    diagnostic = EvaluationDiagnostic("warning", "", "domain", "Graph", "note")
+    assert diagnostic.detail == "" and diagnostic.fatal is False
+    with pytest.raises(Exception):
+        diagnostic.message = "changed"
+
+    # One definition: evaluate/nodes only import the shared model.
+    for module in (evaluate_module, node_module):
+        source = Path(module.__file__).read_text(encoding="utf-8")
+        assert "class EvaluationDiagnostic" not in source
+        assert "class EvaluationError" not in source
+
+    error = EvaluationError(EvaluationDiagnostic("error", "exposure-2", "processor", "Exposure", "failed", "boom",
+                                                  True))
+    assert error.diagnostic.node_id == "exposure-2"
+    text = str(error)
+    assert all(token in text for token in ("Exposure", "exposure-2", "failed", "boom"))
+
+
+def test_strict_evaluate_raises_evaluation_error_for_processor_failure(monkeypatch):
+    source = _unique_source(8, 12)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer = graph.viewer_node()
+    exposure = graph.add_node("exposure", 220, 100, {"gain": 1.5})
+    graph.connect(input_node.id, exposure.id, "output", "input")
+    graph.connect(exposure.id, viewer.id, "output", "input")
+
+    def boom(_inputs, _params, _context):
+        raise RuntimeError("boom")
+
+    monkeypatch.setitem(node_module._PROCESSORS, "exposure", boom)
+    for call in (lambda: evaluate(graph, source), lambda: evaluate_all(graph, source)):
+        with pytest.raises(EvaluationError) as caught:
+            call()
+        error = caught.value
+        diagnostic = error.diagnostic
+        assert isinstance(diagnostic, EvaluationDiagnostic)
+        assert diagnostic.node_id == exposure.id
+        assert diagnostic.kind in {"processor", "runtime"}
+        assert diagnostic.severity == "error" and diagnostic.fatal is True
+        assert diagnostic.title == "Exposure"
+        assert "boom" in diagnostic.message or "boom" in diagnostic.detail
+        assert "RuntimeError" in diagnostic.detail
+        text = str(error)
+        assert all(token in text for token in ("Exposure", exposure.id, "boom", "RuntimeError"))
+
+
+def test_strict_evaluate_raises_for_invalid_resize_and_malformed_shape(monkeypatch):
+    source = _unique_source(8, 12)
+    graph, _input_node, resize, _viewer = _resize_graph(4, 4)
+    resize.params["width"] = 0
+    with pytest.raises(EvaluationError) as caught:
+        evaluate(graph, source)
+    diagnostic = caught.value.diagnostic
+    assert diagnostic.node_id == resize.id and diagnostic.kind == "shape"
+    assert diagnostic.severity == "error" and diagnostic.fatal is True
+    assert "width" in diagnostic.detail.lower()
+    assert "positive" in diagnostic.detail.lower()
+
+    resize.params["width"] = MAX_IMAGE_DIMENSION + 1
+    with pytest.raises(EvaluationError) as caught:
+        evaluate_all(graph, source)
+    over_limit = caught.value.diagnostic
+    assert over_limit.node_id == resize.id and over_limit.kind == "shape"
+    assert "width" in over_limit.detail.lower() and "exceeds" in over_limit.detail.lower()
+
+    malformed = CompositorGraph.default()
+    input_node = malformed.input_node()
+    viewer = malformed.viewer_node()
+    exposure = malformed.add_node("exposure", 220, 100)
+    malformed.connect(input_node.id, exposure.id, "output", "input")
+    malformed.connect(exposure.id, viewer.id, "output", "input")
+    for bad in (np.ones((8, 12, 3), np.float32), np.zeros((0, 12, 4), np.float32)):
+        monkeypatch.setitem(node_module._PROCESSORS, "exposure",
+                            lambda _inputs, _params, _context, array=bad: {"output": image_value(array)})
+        with pytest.raises(EvaluationError) as caught:
+            evaluate(malformed, source)
+        diagnostic = caught.value.diagnostic
+        assert diagnostic.node_id == exposure.id
+        assert diagnostic.kind == "shape" and diagnostic.severity == "error" and diagnostic.fatal is True
+        assert "shape" in diagnostic.detail.lower()
+        assert "channel" in diagnostic.detail.lower()
+
+
+def test_isolated_evaluation_records_diagnostic_and_keeps_other_viewers(monkeypatch):
+    source = _unique_source(8, 12)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer_a = graph.viewer_node()
+    exposure = graph.add_node("exposure", 220, 100, {"gain": 1.5})
+    invert = graph.add_node("invert", 220, 300)
+    viewer_b = graph.add_node("viewer", 520, 300)
+    graph.connect(input_node.id, exposure.id, "output", "input")
+    graph.connect(exposure.id, viewer_a.id, "output", "input")
+    graph.connect(input_node.id, invert.id, "output", "input")
+    graph.connect(invert.id, viewer_b.id, "output", "input")
+
+    def boom(_inputs, _params, _context):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setitem(node_module._PROCESSORS, "exposure", boom)
+    sink: list[EvaluationDiagnostic] = []
+    evaluator = GraphEvaluator(graph, source, isolate=True, diagnostics=sink)
+    failed_viewer = evaluator.viewer_image(viewer_a.id)
+    healthy_viewer = evaluator.viewer_image(viewer_b.id)
+
+    assert failed_viewer is not None and failed_viewer.shape == source.shape
+    assert failed_viewer.dtype == np.float32
+    np.testing.assert_array_equal(failed_viewer, np.zeros_like(source))
+    expected_invert = eval_processor("invert", {"input": image_value(source)},
+                                     default_params("invert"))["output"]
+    np.testing.assert_allclose(healthy_viewer, expected_invert, rtol=1e-5, atol=1e-6)
+    assert evaluator.diagnostics is sink
+    assert len(sink) == 1
+    diagnostic = sink[0]
+    assert isinstance(diagnostic, EvaluationDiagnostic)
+    assert diagnostic.node_id == exposure.id and diagnostic.title == "Exposure"
+    assert diagnostic.kind == "processor" and diagnostic.severity == "error" and diagnostic.fatal is True
+    assert "kaboom" in diagnostic.message and "kaboom" in diagnostic.detail
+    assert "RuntimeError" in diagnostic.detail
+    assert all(item.node_id != invert.id for item in sink)
+    assert evaluator.failed_nodes == {exposure.id}
+
+
+def test_isolated_safe_default_preserves_domain_and_downstream_shape():
+    source = _unique_source(8, 12)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer_a = graph.viewer_node()
+    resize = graph.add_node("resize", 220, 100, {"width": 0, "height": 4, "filter": "Bilinear"})
+    resize.params["width"] = 0                                     # bypass clamp like a malformed saved graph
+    crop = graph.add_node("crop", 340, 100, {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0})
+    filter_node = graph.add_node("exposure", 460, 100, {"gain": 2.0})
+    graph.connect(input_node.id, resize.id, "output", "input")
+    graph.connect(resize.id, crop.id, "output", "input")
+    graph.connect(crop.id, filter_node.id, "output", "input")
+    graph.connect(filter_node.id, viewer_a.id, "output", "input")
+    viewer_b = graph.add_node("viewer", 520, 300)
+    graph.connect(input_node.id, viewer_b.id, "output", "input")
+
+    evaluator = GraphEvaluator(graph, source, isolate=True)
+    failed = evaluator.viewer_image(viewer_a.id)
+    healthy = evaluator.viewer_image(viewer_b.id)
+    assert failed is not None and failed.shape == source.shape, "safe defaults must live on the context domain"
+    np.testing.assert_array_equal(failed, np.zeros_like(source))
+    assert healthy is not None
+    np.testing.assert_array_equal(healthy, source)
+    assert evaluator.failed_nodes == {resize.id}
+    assert len(evaluator.diagnostics) == 1
+    diagnostic = evaluator.diagnostics[0]
+    assert diagnostic.node_id == resize.id and diagnostic.kind == "shape"
+    assert "width" in diagnostic.detail.lower()
+
+
+def test_clean_graph_has_no_diagnostics():
+    source = _unique_source(8, 12)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer = graph.viewer_node()
+    exposure = graph.add_node("exposure", 220, 100, {"gain": 1.2})
+    graph.connect(input_node.id, exposure.id, "output", "input")
+    graph.connect(exposure.id, viewer.id, "output", "input")
+
+    sink: list[EvaluationDiagnostic] = []
+    evaluator = GraphEvaluator(graph, source, isolate=True, diagnostics=sink)
+    image = evaluator.viewer_image(viewer.id)
+    assert image is not None and image.shape == source.shape
+    assert evaluator.diagnostics == [] and sink == [] and evaluator.failed_nodes == set()
+
+    strict = GraphEvaluator(graph, source)
+    assert strict.viewer_image(viewer.id).shape == source.shape
+    assert strict.diagnostics == [] and strict.failed_nodes == set()
+    assert evaluate(graph, source).shape == source.shape
+    assert evaluate_all(graph, source)[viewer.id].shape == source.shape
+
+
+def test_validation_problems_stay_separate_from_records():
+    source = _unique_source(8, 12)
+    graph = CompositorGraph()
+    input_node = graph.add_node("input", 40, 140)
+    viewer = graph.add_node("viewer", 480, 100)
+    exposure = graph.add_node("exposure", 220, 100)
+    graph.connect(exposure.id, viewer.id, "output", "input")
+
+    problems = graph.validate()
+    assert isinstance(problems, list) and problems
+    assert all(isinstance(problem, str) for problem in problems)
+
+    evaluator = GraphEvaluator(graph, source, isolate=True)
+    image = evaluator.viewer_image(viewer.id)
+    assert image is not None and image.shape == source.shape
+    assert all(isinstance(item, EvaluationDiagnostic) for item in evaluator.diagnostics)
+    assert not any(item.message in problems for item in evaluator.diagnostics)
+    assert not any(str(item) in problems for item in evaluator.diagnostics)
+    assert evaluator.failed_nodes == set(), "a non-fatal missing-input warning is not a failed node"
+    # A healthy graph still has its validation list untouched by evaluation records.
+    clean = CompositorGraph.default()
+    assert clean.validate() == []
+    clean_eval = GraphEvaluator(clean, source, isolate=True)
+    assert clean_eval.viewer_image(clean.viewer_node().id).shape == source.shape
+    assert clean_eval.diagnostics == []
+    assert input_node.id in graph.nodes and exposure.id in graph.nodes
+
+
+def test_duplicate_failure_for_same_node_not_emitted_twice_in_one_evaluation(monkeypatch):
+    source = _unique_source(8, 12)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer_a = graph.viewer_node()
+    exposure = graph.add_node("exposure", 220, 100)
+    viewer_b = graph.add_node("viewer", 520, 300)
+    graph.connect(input_node.id, exposure.id, "output", "input")
+    graph.connect(exposure.id, viewer_a.id, "output", "input")
+    graph.connect(exposure.id, viewer_b.id, "output", "input")
+
+    calls = []
+
+    def boom(_inputs, _params, _context):
+        calls.append(True)
+        raise RuntimeError("shared failure")
+
+    monkeypatch.setitem(node_module._PROCESSORS, "exposure", boom)
+    evaluator = GraphEvaluator(graph, source, isolate=True)
+    first = evaluator.viewer_image(viewer_a.id)
+    second = evaluator.viewer_image(viewer_b.id)
+    assert first is not None and second is not None
+    np.testing.assert_array_equal(first, np.zeros_like(source))
+    np.testing.assert_array_equal(second, np.zeros_like(source))
+    assert len(calls) == 1
+    assert len(evaluator.diagnostics) == 1
+    assert evaluator.diagnostics[0].node_id == exposure.id
+    assert evaluator.failed_nodes == {exposure.id}

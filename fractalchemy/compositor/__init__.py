@@ -13,6 +13,7 @@ from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied,
 from .colour import (apply_display_transform, decode_colour_param, display_transform_ids,
                      display_transform_label, linear_to_srgb, srgb_to_linear, to_display_rgba8,
                      to_display_uint16)
+from .diagnostics import EvaluationDiagnostic, EvaluationError
 from .document import CompositorDocument
 from .evaluate import GraphEvaluator, evaluate, evaluate_all, recipe
 from .graph import CompositorGraph, GraphNode, Link, sockets_compatible
@@ -68,6 +69,8 @@ __all__ = [
     "evaluate",
     "evaluate_all",
     "GraphEvaluator",
+    "EvaluationDiagnostic",
+    "EvaluationError",
     "linear_to_srgb",
     "srgb_to_linear",
     "decode_colour_param",

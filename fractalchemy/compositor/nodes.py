@@ -31,6 +31,7 @@ from scipy import ndimage
 from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
                     sample_premultiplied, shift_plane, shift_premultiplied, unpremultiply)
 from .colour import decode_colour_param, linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
+from .diagnostics import EvaluationDiagnostic
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 # Explicit geometry never allocates a raster larger than this in either dimension (WP3-3).
@@ -897,10 +898,11 @@ class Value:
 class EvalContext:
     """What processors know about the evaluation: the working resolution and the source.
 
-    ``diagnostics`` is the lightweight non-fatal sink: conversion / domain helpers and ``process_node``
-    record messages here (a missing primary input, a missing combine domain socket, …) without raising.
-    The structured ``EvaluationDiagnostic`` model and the strict evaluator that turn these into
-    ``EvaluationError`` are introduced later (WP3-7); WP3 only appends plain strings.
+    ``diagnostics`` keeps the lightweight string sink used by direct processor calls, while
+    ``on_diagnostic`` is the structured hook the evaluator attaches: conversion / domain helpers and
+    ``process_node`` record here (a missing primary input, a missing combine domain socket, …) without
+    raising, and the evaluator turns those records into ``EvaluationDiagnostic`` entries.  ``node_id`` /
+    ``node_title`` identify the node currently running so hooks can stamp each record with its identity.
     """
     width: int
     height: int
@@ -908,17 +910,32 @@ class EvalContext:
     frame: int = 0
     images: dict[str, np.ndarray] | None = None
     diagnostics: list[str] | None = None
+    on_diagnostic: Callable[[EvaluationDiagnostic], None] | None = None
+    node_id: str = ""
+    node_title: str = ""
 
     def image_cache(self) -> dict[str, np.ndarray]:
         if self.images is None:
             self.images = {}
         return self.images
 
-    def record_diagnostic(self, message: str) -> None:
-        """Append one non-fatal diagnostic message to the context sink."""
+    def record_diagnostic(self, message: str, *, kind: str = "domain", severity: str = "warning",
+                          detail: str = "", fatal: bool = False, node_id: str | None = None,
+                          title: str | None = None) -> None:
+        """Record one non-fatal diagnostic message and notify the structured hook when attached."""
         if self.diagnostics is None:
             self.diagnostics = []
         self.diagnostics.append(message)
+        if self.on_diagnostic is not None:
+            self.on_diagnostic(EvaluationDiagnostic(
+                severity=severity,
+                node_id=self.node_id if node_id is None else node_id,
+                kind=kind,
+                title=self.node_title if title is None else title,
+                message=str(message),
+                detail=str(detail),
+                fatal=fatal,
+            ))
 
 
 def image_value(array: np.ndarray) -> Value:
@@ -3484,15 +3501,19 @@ def process_node(kind: str, inputs: dict[str, Value], params: dict[str, Any],
       processor still runs and the absent socket converts to transparent zeros at the context domain.
     * Outputs are never coerced back to the context resolution: a processor that changes resolution
       (``crop``, ``resize``, ...) keeps its own output shape.
-    * Every IMAGE output must be a non-empty ``(H, W, 4)`` array and every MASK output a non-empty 2-D
-      array; anything else raises ``ValueError`` naming the kind, the socket and the bad shape.  The
-      structured ``EvaluationError`` wrapper arrives with the strict evaluator in WP3-7.
+    * Every IMAGE output must be a non-empty ``(H, W, 4)`` array, mask / scalar / depth outputs non-empty
+      2-D arrays, vector outputs non-empty ``(H, W, C)`` arrays and colour outputs ``(4,)``; anything else
+      raises ``ValueError`` naming the kind, socket and bad shape.  The strict evaluator wraps failures in
+      the structured ``EvaluationError`` diagnostic model.
     """
     function = _PROCESSORS.get(kind)
     if function is None:
         return {}
     _record_missing_primary(kind, inputs, context)
     outputs = function(inputs, params, context)
+    if not isinstance(outputs, dict):
+        raise ValueError(f"node '{kind}': processor must return a dict of typed outputs, "
+                         f"got {type(outputs).__name__}")
     _validate_outputs(kind, outputs)
     return outputs
 
@@ -3513,17 +3534,39 @@ def _record_missing_primary(kind: str, inputs: dict[str, Value], context: EvalCo
 
 
 def _validate_outputs(kind: str, outputs: dict[str, Value]) -> None:
-    """Reject IMAGE / MASK outputs with an empty or wrong-channel shape; never coerce."""
+    """Reject non-Value outputs and empty / wrong-rank / wrong-channel / wrong-type shapes; never coerce."""
+    spec = NODE_KINDS.get(kind)
+    if spec is not None:
+        missing = [socket.key for socket in spec.outputs if socket.key not in outputs]
+        if missing:
+            raise ValueError(f"node '{kind}': processor did not return declared output(s) {', '.join(missing)}")
+    declared = {socket.key: socket.type for socket in spec.outputs} if spec is not None else {}
     for key, value in outputs.items():
+        if not isinstance(value, Value):
+            raise ValueError(f"node '{kind}' socket '{key}': processor returned {type(value).__name__}, "
+                             "expected a typed Value output")
+        expected_type = declared.get(key)
+        if expected_type is not None and value.type is not expected_type:
+            raise ValueError(f"node '{kind}' socket '{key}': expected {expected_type.value} output, "
+                             f"got {value.type.value}")
         array = np.asarray(value.array)
         if value.type is SocketType.IMAGE:
             if array.ndim != 3 or array.shape[2] != 4 or not array.shape[0] or not array.shape[1]:
                 raise ValueError(f"node '{kind}' socket '{key}': image outputs must be non-empty (H, W, 4) "
-                                 f"arrays, got shape {tuple(array.shape)}")
-        elif value.type is SocketType.MASK:
+                                 f"arrays (4 channels), got shape {tuple(array.shape)}")
+        elif value.type in (SocketType.MASK, SocketType.SCALAR, SocketType.DEPTH):
+            label = value.type.value
             if array.ndim != 2 or not array.shape[0] or not array.shape[1]:
-                raise ValueError(f"node '{kind}' socket '{key}': mask outputs must be non-empty 2-D arrays, "
-                                 f"got shape {tuple(array.shape)}")
+                raise ValueError(f"node '{kind}' socket '{key}': {label} outputs must be non-empty single-channel "
+                                 f"2-D arrays, got shape {tuple(array.shape)}")
+        elif value.type is SocketType.VECTOR:
+            if array.ndim != 3 or array.shape[2] < 1 or not array.shape[0] or not array.shape[1]:
+                raise ValueError(f"node '{kind}' socket '{key}': vector outputs must be non-empty (H, W, C) "
+                                 f"arrays (at least 1 channel), got shape {tuple(array.shape)}")
+        elif value.type is SocketType.COLOR:
+            if array.shape != (4,):
+                raise ValueError(f"node '{kind}' socket '{key}': colour outputs must have shape (4,) "
+                                 f"(4 channels), got shape {tuple(array.shape)}")
 
 
 def process(kind: str, pixels: np.ndarray, params: dict[str, Any]) -> np.ndarray:

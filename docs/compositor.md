@@ -159,6 +159,22 @@ EXR files carry the evaluated dimensions. The recipe text format is unchanged an
 claim. Canvas QImage creation handles non-contiguous arrays, extreme aspect ratios and empty arrays safely (empty
 returns a null QImage and paints as "No input").
 
+Evaluation failures are structured records (WP3-7). `fractalchemy/compositor/diagnostics.py` is the single Qt-free
+definition of `EvaluationDiagnostic(severity, node_id, kind, title, message, detail="", fatal=False)` and
+`EvaluationError(diagnostic)`; `evaluate` and the node registry import that shared model rather than defining a second
+one. `GraphEvaluator(graph, image, source_path="", frame=0, *, isolate=False, diagnostics=None)` is strict by default:
+processor exceptions, non-positive/over-limit explicit dimensions, malformed or missing output arrays, wrong output
+channel/type counts and shape incompatibilities raise `EvaluationError` carrying the node identity, title, message and
+original exception detail, and `evaluate`/`evaluate_all` preserve that strict behaviour and their return signatures.
+With `isolate=True` the evaluator catches each failing node once per pass, records one diagnostic, adds the node to
+`failed_nodes` and substitutes typed context-domain safe defaults (transparent `(H, W, 4)` images, zero masks /
+scalars / depths / vectors / colours), so downstream nodes and unrelated Output nodes keep evaluating and rendering.
+Recoverable conditions (missing primary or combine domain sockets, mismatched scalar fields) are structured warning
+records attached to their node. `CompositorGraph.validate()` stays a separate list of plain structural problem strings;
+the window evaluates in isolated mode, shows a concise diagnostic in the status bar and lists evaluation diagnostics
+separately from validation problems in the Facts panel, with the selected node's diagnostics in Properties, so one
+failing branch never blanks unrelated viewers.
+
 ## Image contract and alpha
 
 Every `Value` travelling between processors is a **linear, straight-alpha `(H, W, 4)` float32 image** (or a typed
@@ -379,6 +395,7 @@ fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 ├── alpha.py                     premultiply / unpremultiply / safe_alpha / run_premultiplied / run_gaussian /
 │                                sample_plane / sample_premultiplied / shift_plane / shift_premultiplied
 ├── colour.py                    sRGB transfer, colour-parameter decoding, display-transform registry + display edges
+├── diagnostics.py               EvaluationDiagnostic / EvaluationError — the single Qt-free diagnostic model
 ├── nodes.py                     NODE_KINDS, SocketSpec / SocketType, ParamSpec, the numpy processors
 ├── graph.py                     GraphNode, typed Link, CompositorGraph, socket compatibility
 ├── evaluate.py                  GraphEvaluator, evaluate, evaluate_all, to_display_uint16, recipe

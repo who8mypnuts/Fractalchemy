@@ -12,6 +12,7 @@ without rebuilding them while they have focus.
 
 from __future__ import annotations
 
+from html import escape
 from typing import Callable
 
 from PySide6.QtCore import Qt, Signal
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBo
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox,
                                QVBoxLayout, QWidget)
 
+from ...compositor.diagnostics import EvaluationDiagnostic, format_diagnostic
 from ...compositor.graph import GraphNode
 from ...compositor.images import LoadedImage
 from ...compositor.nodes import NODE_KINDS, ParamSpec, parse_colour
@@ -46,7 +48,9 @@ class FactsPanel(QWidget):
         self.source_facts = QLabel(self)
         self.composite_facts = QLabel(self)
         self.problems = QLabel(self)
-        for label in (self.source_facts, self.composite_facts, self.problems):
+        self.diagnostics = QLabel(self)
+        self._diagnostics: list[EvaluationDiagnostic] = []
+        for label in (self.source_facts, self.composite_facts, self.problems, self.diagnostics):
             label.setWordWrap(True)
             label.setTextFormat(Qt.TextFormat.RichText)
         self._build()
@@ -62,10 +66,19 @@ class FactsPanel(QWidget):
         composite = QGroupBox("Composite", self)
         composite_layout = QVBoxLayout(composite)
         composite_layout.addWidget(self.composite_facts)
+        self.problems_group = QGroupBox("Validation", self)
+        problems_layout = QVBoxLayout(self.problems_group)
+        problems_layout.addWidget(self.problems)
+        self.problems_group.hide()
+        self.diagnostics_group = QGroupBox("Diagnostics", self)
+        diagnostics_layout = QVBoxLayout(self.diagnostics_group)
+        diagnostics_layout.addWidget(self.diagnostics)
+        self.diagnostics_group.hide()
         layout = QVBoxLayout(self)
         layout.addWidget(source)
         layout.addWidget(composite)
-        layout.addWidget(self.problems)
+        layout.addWidget(self.problems_group)
+        layout.addWidget(self.diagnostics_group)
         layout.addStretch(1)
 
     # --- data -------------------------------------------------------------------------------------------------
@@ -104,9 +117,31 @@ class FactsPanel(QWidget):
                                       "OpenEXR; display-referred 16-bit for LDR formats (PNG / TIFF / JPEG …).")
 
     def set_problems(self, problems: list[str]) -> None:
-        """Graph validation remarks (hidden when there are none)."""
-        self.problems.setText(colored_html("; ".join(problems), "warning") if problems else "")
-        self.problems.setVisible(bool(problems))
+        """Graph validation remarks in their own group (hidden when there are none)."""
+        if problems:
+            self.problems.setText("<br>".join(colored_html(escape(problem), "warning") for problem in problems))
+            self.problems_group.show()
+        else:
+            self.problems.setText("")
+            self.problems_group.hide()
+
+    def set_diagnostics(self, diagnostics: list[EvaluationDiagnostic]) -> None:
+        """Evaluation diagnostics in their own group, separate from graph validation problems."""
+        self._diagnostics = list(diagnostics or [])
+        if not self._diagnostics:
+            self.diagnostics.setText("")
+            self.diagnostics_group.hide()
+            return
+        lines = []
+        for item in self._diagnostics:
+            if isinstance(item, str):
+                role, text = "info", item
+            else:
+                role = item.severity if item.severity in ("error", "warning", "info") else "info"
+                text = format_diagnostic(item)
+            lines.append(colored_html(escape(text).replace("\n", "<br>"), role))
+        self.diagnostics.setText("<br>".join(lines))
+        self.diagnostics_group.show()
 
     # --- slots ------------------------------------------------------------------------------------------------
     def _on_path_committed(self) -> None:
@@ -131,11 +166,16 @@ class PropertiesPanel(QScrollArea):
         self._kind: str | None = None
         self._editors: dict[str, QWidget] = {}
         self._refreshers: dict[str, Callable[[str], None]] = {}
+        self._diagnostics: list[EvaluationDiagnostic] = []
         self._building = False
         self.title = QLabel(self)
         self.title.setWordWrap(True)
         self.subtitle = QLabel(self)
         self.subtitle.setWordWrap(True)
+        self.diagnostic_label = QLabel(self)
+        self.diagnostic_label.setWordWrap(True)
+        self.diagnostic_label.setTextFormat(Qt.TextFormat.RichText)
+        self.diagnostic_label.hide()
         self.empty = QLabel("Select a node to edit its parameters.", self)
         self.empty.setWordWrap(True)
         self.form_host = QWidget(self)
@@ -146,6 +186,7 @@ class PropertiesPanel(QScrollArea):
         layout = QVBoxLayout(body)
         layout.addWidget(self.title)
         layout.addWidget(self.subtitle)
+        layout.addWidget(self.diagnostic_label)
         layout.addWidget(self.empty)
         layout.addWidget(self.form_host)
         layout.addStretch(1)
@@ -158,6 +199,34 @@ class PropertiesPanel(QScrollArea):
         """The node being edited, if any."""
         return self._node_id
 
+    def set_diagnostics(self, diagnostics: list[EvaluationDiagnostic]) -> None:
+        """Show the evaluation diagnostics belonging to the currently selected node."""
+        self._diagnostics = list(diagnostics or [])
+        self._refresh_diagnostics()
+
+    def diagnostics_text(self) -> str:
+        """Plain text of the selected node's current diagnostics (empty when it has none)."""
+        return "\n".join(format_diagnostic(item) for item in self._selected_diagnostics())
+
+    def _selected_diagnostics(self) -> list[EvaluationDiagnostic]:
+        if self._node_id is None:
+            return []
+        return [item for item in self._diagnostics
+                if not isinstance(item, str) and item.node_id == self._node_id]
+
+    def _refresh_diagnostics(self) -> None:
+        items = self._selected_diagnostics()
+        if not items:
+            self.diagnostic_label.setText("")
+            self.diagnostic_label.hide()
+            return
+        lines = []
+        for item in items:
+            role = item.severity if item.severity in ("error", "warning", "info") else "info"
+            lines.append(colored_html(escape(format_diagnostic(item)).replace("\n", "<br>"), role))
+        self.diagnostic_label.setText("<br>".join(lines))
+        self.diagnostic_label.show()
+
     def set_node(self, node: GraphNode | None) -> None:
         """Rebuild the editors for `node` (or show the placeholder when None)."""
         if node is not None and node.id == self._node_id and node.kind == self._kind:
@@ -168,12 +237,14 @@ class PropertiesPanel(QScrollArea):
         self._kind = node.kind if node is not None else None
         if node is None:
             self._show_empty("Select a node to edit its parameters.")
+            self._refresh_diagnostics()
             return
         spec = NODE_KINDS.get(node.kind, NODE_KINDS["exposure"])
         self.title.setText(f"<b>{node.title}</b>")
         self.subtitle.setText(colored_html(spec.description or spec.category, "dim_text"))
         if not spec.params:
             self._show_empty("This node has no parameters.")
+            self._refresh_diagnostics()
             return
         self.empty.hide()
         self.form_host.show()
@@ -185,6 +256,7 @@ class PropertiesPanel(QScrollArea):
                 self.form.addRow(param.label, editor)
         finally:
             self._building = False
+        self._refresh_diagnostics()
 
     def refresh(self, node: GraphNode | None) -> None:
         """Pull the graph's current values into the editors (no signals, focus-safe)."""
@@ -196,6 +268,7 @@ class PropertiesPanel(QScrollArea):
             if editor is None:
                 continue
             self._set_editor_value(editor, param, node.params.get(param.name, param.default))
+        self._refresh_diagnostics()
 
     def _set_editor_value(self, editor: QWidget, param: ParamSpec, value) -> None:
         if editor.hasFocus() or (isinstance(editor, QWidget) and editor.focusWidget() is not None):

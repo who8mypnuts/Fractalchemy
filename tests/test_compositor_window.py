@@ -7,11 +7,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PIL import Image
-from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
+from PySide6.QtCore import QPoint, QPointF, QSettings, QTimer, Qt
 from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLineEdit, QWidget
 
+from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.io import DISPLAY_TRANSFORM_KEY, load_display_transform, load_presets, save_display_transform
@@ -1576,3 +1577,59 @@ def test_canvas_thumbnail_handles_extreme_aspect_and_empty_safely(compositor):
         window.canvas.set_viewer_image(image, viewer.id)
         grabbed = window.canvas.grab()
         assert grabbed is not None and not grabbed.isNull()
+
+
+def test_window_shows_diagnostic_and_keeps_unaffected_viewer_previewable(compositor, qapp, monkeypatch, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    input_node = graph.input_node()
+    failing_viewer = graph.viewer_node()
+    failing = window.document.add_node("exposure", 220, 100, {"gain": 1.5})
+    healthy_viewer = window.document.add_node("viewer", 520, 260)
+    window.document.connect(input_node.id, failing.id, "output", "input")
+    window.document.connect(failing.id, failing_viewer.id, "output", "input")
+    window.document.connect(input_node.id, healthy_viewer.id, "output", "input")
+    disconnected = window.document.add_node("gamma", 220, 420)      # validation problem, not evaluated
+
+    def boom(_inputs, _params, _context):
+        raise RuntimeError("diagnostic boom")
+
+    monkeypatch.setitem(node_module._PROCESSORS, "exposure", boom)
+    _evaluate_now(window)
+
+    status = window.statusBar().currentMessage()
+    facts = window.panel.diagnostics.text()
+    for text in (status, facts):
+        assert "Exposure" in text and failing.id in text and "diagnostic boom" in text
+    assert not window.panel.diagnostics_group.isHidden()
+    assert window.panel.diagnostics_group.title() == "Diagnostics"
+
+    # The unrelated viewer still has its exact source pixels.
+    preview = window.canvas.viewer_image(healthy_viewer.id)
+    assert preview is not None and not preview.isNull()
+    expected = rgba_to_qimage(to_display_rgba8(window.image.pixels, window.display_transform))
+    np.testing.assert_array_equal(_qimage_rgba(preview), _qimage_rgba(expected))
+
+    # Validation problems remain a separate labelled group/content.
+    assert not window.panel.problems_group.isHidden()
+    assert window.panel.problems_group.title() == "Validation"
+    assert "Gamma" in window.panel.problems.text()
+    assert "Gamma" not in window.panel.diagnostics.text()
+
+    # Selecting the failing node surfaces its diagnostic in Properties; a healthy node clears it.
+    window.canvas.select(failing.id)
+    assert "diagnostic boom" in window.properties.diagnostic_label.text()
+    assert "diagnostic boom" in window.properties.diagnostics_text()
+    assert failing.id in window.properties.diagnostic_label.text()
+    window.canvas.select(healthy_viewer.id)
+    assert window.properties.diagnostic_label.text() == ""
+    assert window.properties.diagnostics_text() == ""
+
+    # Evaluation never blocks the event loop: a queued callback still fires.
+    fired: list[bool] = []
+    QTimer.singleShot(0, lambda: fired.append(True))
+    qapp.processEvents()
+    assert fired == [True]
+    assert disconnected.id in graph.nodes

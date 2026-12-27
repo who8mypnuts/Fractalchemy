@@ -18,8 +18,9 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QInputDialog, QMainWindow, 
 
 from ... import config
 from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
+from ...compositor.diagnostics import EvaluationDiagnostic, format_diagnostic
 from ...compositor.document import CompositorDocument
-from ...compositor.evaluate import evaluate_all, recipe, to_display_rgba8
+from ...compositor.evaluate import GraphEvaluator, evaluate_all, recipe, to_display_rgba8  # noqa: F401 - re-exported for callers/tests
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
 from ...compositor.io import (delete_preset, load_display_transform, load_graph, load_presets, save_display_transform,
@@ -64,6 +65,8 @@ class CompositorWindow(QMainWindow):
         self.image: LoadedImage | None = None
         self.composite = None
         self._composites: dict = {}                        # the last evaluated image of every Output
+        self.diagnostics: list[EvaluationDiagnostic] = []
+        self.failed_nodes: set[str] = set()
         self.document = CompositorDocument(CompositorGraph.default())
         self.canvas = GraphCanvas(self.document, self)
         self.panel = FactsPanel(self)
@@ -244,6 +247,8 @@ class CompositorWindow(QMainWindow):
         self._timer.stop()
         self.canvas.clear_viewer_images()
         self._composites = {}
+        self.diagnostics = []
+        self.failed_nodes = set()
         self._source_error = ""
         try:
             self.image = load_image(self._source_path)
@@ -282,21 +287,37 @@ class CompositorWindow(QMainWindow):
         self._timer.start()
 
     def _evaluate(self) -> None:
-        """Run the graph once (GUI thread, debounced) and paint every Output node."""
-        self.panel.set_problems(self.document.graph.validate())
+        """Run the graph once (GUI thread, debounced) and paint every Output node.
+
+        Evaluation is isolated per node: a failing branch records a structured diagnostic and falls
+        back to shape-correct transparent defaults, so unrelated Output nodes still render.
+        """
+        graph = self.document.graph
+        viewers = graph.viewer_nodes()
+        self.panel.set_problems(graph.validate())
         if self.image is None:
             self.composite = None
+            self._composites = {}
+            self.diagnostics = []
+            self.failed_nodes = set()
             self.canvas.clear_viewer_images()
             self._show_facts()
             self._refresh_actions()
             return
+        evaluator = GraphEvaluator(graph, self.image.pixels, self._source_path, isolate=True)
         images: dict = {}
         try:
-            images = evaluate_all(self.document.graph, self.image.pixels, self._source_path)
+            for viewer in viewers:
+                images[viewer.id] = evaluator.viewer_image(viewer.id)
         except Exception as exc:  # noqa: BLE001 - a broken graph must not take the window down
-            images = {}
-            self.statusBar().showMessage(f"Could not evaluate the graph: {exc}", 8000)
-        viewers = self.document.graph.viewer_nodes()
+            diagnostic = EvaluationDiagnostic(
+                severity="error", node_id="", kind="evaluation", title="Evaluation failed",
+                message=str(exc), detail=f"{type(exc).__name__}: {exc}", fatal=True)
+            self.diagnostics = [diagnostic]
+            self.failed_nodes = set()
+        else:
+            self.diagnostics = list(evaluator.diagnostics)
+            self.failed_nodes = set(evaluator.failed_nodes)
         self.canvas.prune_viewer_images({viewer.id for viewer in viewers})
         for viewer in viewers:
             image = images.get(viewer.id)
@@ -307,7 +328,11 @@ class CompositorWindow(QMainWindow):
         self.composite = images.get(active.id) if active is not None else None
         self._show_facts()
         self._refresh_actions()
-        if self.composite is not None:
+        messages = [format_diagnostic(item) for item in self.diagnostics
+                    if item.severity in ("error", "warning")]
+        if messages:
+            self.statusBar().showMessage("; ".join(messages), 8000)
+        elif self.composite is not None:
             height, width = self.composite.shape[:2]
             self.statusBar().showMessage(f"Composite {width} × {height}", 4000)
 
@@ -377,6 +402,8 @@ class CompositorWindow(QMainWindow):
             height, width = self.composite.shape[:2]
             self.panel.set_composite(f"{width} × {height}", viewers=len(viewers), active=label)
         self.panel.set_problems(self.document.graph.validate())
+        self.panel.set_diagnostics(self.diagnostics)
+        self.properties.set_diagnostics(self.diagnostics)
 
     def _refresh_actions(self) -> None:
         self.undo_action.setEnabled(self.document.can_undo)
@@ -460,6 +487,10 @@ class CompositorWindow(QMainWindow):
         self._active_viewer_id = None
         self._composites = {}
         self.composite = None
+        self.diagnostics = []
+        self.failed_nodes = set()
+        self.panel.set_diagnostics([])
+        self.properties.set_diagnostics([])
         self.properties.set_node(None)
         if self.document.replace_graph(graph):
             self.statusBar().showMessage(f"Loaded preset {name}", 5000)
