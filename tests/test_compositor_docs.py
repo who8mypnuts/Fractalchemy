@@ -120,3 +120,73 @@ def test_wp2_task_state_log_and_suite():
          "tests/test_compositor_typed.py"],
         cwd=ROOT, capture_output=True, text=True, check=False, env=env)
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_wp3_docs_document_domain_policies_and_dimension_nodes():
+    docs = _read("docs/compositor.md")
+    lowered = docs.lower()
+
+    missing = _has_all(docs, ["inherit", "generator", "explicit", "combine", "data"])
+    assert not missing, f"docs/compositor.md is missing domain policy names {missing}"
+    assert "domainpolicy" in lowered or "domain_policies" in lowered
+    assert "domain_input" in lowered and "primary input socket" in lowered
+    assert "fit_aux_inputs" in lowered
+
+    explicit = ["crop", "resize", "reformat", "rotate90", "tile", "border_extend"]
+    missing = _has_all(docs, explicit)
+    assert not missing, f"docs/compositor.md is missing explicit geometry kinds {missing}"
+    assert "8192" in lowered and "max_image_dimension" in lowered
+    for formula in ("(2*w*x)", "(w*x)", "x0 = min(w-1", "x1 = min(w"):
+        assert formula in lowered, f"docs/compositor.md is missing explicit dimension formula {formula!r}"
+    for default in ("width=1920", "height=1080", "x=2", "y=2", "left=right=top=bottom=16", "turns=0°"):
+        assert default in lowered, f"docs/compositor.md is missing explicit geometry default {default!r}"
+
+    # Generators always use source/reference resolution and do not inherit a resized canvas.
+    assert "source/reference resolution" in lowered
+    assert "generators do not inherit" in lowered
+    assert "unrelated resize" in lowered
+
+    # Combine table names every domain socket and the primary-socket rule.
+    for socket in ("`bg`", "`b`", "`a`", "`image_a`", "`r`", "`h`", "`input`", "`input1`"):
+        assert socket in lowered, f"docs/compositor.md combine table is missing {socket}"
+    for kind in ("mix", "merge", "mask_combine", "z_combine", "combine_rgba", "combine_hsva",
+                 "copy_alpha", "switch", "math"):
+        assert f"`{kind}`" in lowered, f"docs/compositor.md combine table is missing {kind}"
+
+    # The migration note calls out the intentional appearance / dimension change.
+    assert "intentional dimension/appearance change" in lowered
+    assert "old graphs" in lowered and "implicit stretching" in lowered
+    assert "explicit `resize` or `reformat`" in lowered
+
+    # Shape-failure reporting is documented via the WP3-7 diagnostic contract.
+    for token in ("evaluationdiagnostic", "evaluationerror", "shape failure", "shape-failure",
+                  "graphevaluator", "diagnostics"):
+        assert token in lowered, f"docs/compositor.md is missing diagnostic token {token!r}"
+
+    # No stale claim that arbitrary outputs are always stretched back to source resolution.
+    for stale in (
+        r"\boutputs?\s+(?:is|are)\s+always\s+(?:stretched|resized|rescaled)\s+to\s+(?:the\s+)?source",
+        r"\bevaluation\s+(?:always\s+)?(?:stretches|resizes|rescales)\s+(?:every|all)\s+outputs?",
+        r"\bevery\s+output\s+is\s+stretched\s+back\s+to\s+(?:the\s+)?source",
+    ):
+        assert re.search(stale, lowered) is None, f"stale dimension claim in docs/compositor.md: {stale}"
+
+
+def test_wp3_task_state_log_and_verification_command():
+    state = _read("TASK_STATE.md")
+    sections = [section for section in state.split("\n## ")[1:]
+                if "wp3" in section.splitlines()[0].lower()]
+    assert sections, "TASK_STATE.md has no WP3 section heading"
+    section = "\n".join(sections)
+    title = sections[0].splitlines()[0].lower()
+    lowered = section.lower()
+    assert "complete" in title and "in progress" not in title
+    for task in ("wp3-1", "wp3-2", "wp3-3", "wp3-4", "wp3-5", "wp3-6", "wp3-7", "wp3-8"):
+        assert task in lowered, f"TASK_STATE.md WP3 log is missing {task}"
+    assert "pytest" in lowered and "passed" in lowered
+    assert "tests/test_compositor_domain.py" in section
+    for suite in ("tests/test_compositor.py", "tests/test_compositor_alpha.py",
+                  "tests/test_compositor_typed.py", "tests/test_compositor_docs.py"):
+        assert suite in section, f"TASK_STATE.md WP3 verification is missing {suite}"
+    assert "QT_QPA_PLATFORM=offscreen" in section
+    assert "exit" in lowered and "domain" in lowered

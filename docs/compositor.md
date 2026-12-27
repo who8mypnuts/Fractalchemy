@@ -93,36 +93,49 @@ Generators (Ramp, Checker, Noise, Shape …) use the source / project resolution
 generator feeding an Output is the size of the render.
 
 Raster domains are explicit (WP3-2): every value keeps its own `(H, W)` through the node conversions — a crop or
-resize output stays at its own dimensions downstream instead of being stretched back to the source canvas. The
-conversion helpers (`nodes.to_image` / `to_mask` / `to_scalar` / `to_vector`) take an optional `domain=(height,
-width)` and resample only on an explicit `fit=True`; `resolve_domain` implements the per-kind precedence (generators
-and the Output node use the context resolution, explicit geometry supplies its own output shape, combine nodes follow
-their declared domain socket, recording a diagnostic when it is missing); `process_node` never coerces outputs back to
-the context, validates image / mask output shapes and channels, and records a diagnostic on the context when a
-required primary input is absent.
+resize output stays at its own dimensions downstream instead of being stretched back to the source canvas. Every
+node kind has a `DomainPolicy(policy, domain_input, fit_aux_inputs)` declaration in `nodes.DOMAIN_POLICIES`
+(checked for full coverage by `domain_coverage_problems`); the five policies are:
+
+| Policy | Output domain / resolution rule |
+|---|---|
+| `inherit` | Keep the primary input socket's domain (the first spatial input; the declared `domain_input` when a kind names one). Grades, pointwise filters, spatial filters, masks and channel utilities use this. |
+| `generator` | Always use the source / reference resolution `(context.height, context.width)`. Generators do not inherit an upstream image and are not resized by an unrelated Resize elsewhere in the graph. |
+| `explicit` | The processor chooses its output dimensions from its own parameters (`crop`, `resize`, `reformat`, `rotate90`, `tile`, `border_extend`). |
+| `combine` | The declared `domain_input` socket owns the output domain; when it is missing or carries no spatial array, fall back to the context resolution and record a diagnostic. |
+| `data` | Boundary-only nodes with no spatial image output (`viewer`). |
+
+The conversion helpers (`nodes.to_image` / `to_mask` / `to_scalar` / `to_vector`) take an optional `domain=(height,
+width)` and resample only on an explicit `fit=True`; `resolve_domain` implements the per-kind precedence above and
+`process_node` never coerces outputs back to the context. It validates output shapes and channels, and records a
+diagnostic on the context when a required primary input is absent.
 
 Explicit geometry owns its output raster and validates dimensions before allocating (WP3-3): `nodes.MAX_IMAGE_DIMENSION`
 is **8192**, and `resize`, `reformat`, `rotate90`, `crop`, `tile` and `border_extend` raise `ValueError` naming the
 offending dimension (`width`, `height`, `tile` or `border`) for non-positive, negative or over-limit sizes instead of
-clamping. Crop uses the pinned clamped bounds (`x0 = min(W-1, max(0, round(x*(W-1))))`,
-`x1 = min(W, max(x0+1, round((x+w)*W)))`, likewise for y) and always keeps at least one pixel; feather preserves the
-cropped dimensions and multiplies alpha by a cropped-shape smoothstep matte (centre alpha preserved, border fading to
-0, unsafe RGB cleared). Resize resamples to exact `(width, height)` through the shared premultiplied sampler with
-`Nearest`, `Bilinear` (default) or `Bicubic`, so transparent pixels land as RGB 0 and hidden RGB never bleeds into a
-visible pixel; Reformat implements `Stretch`, aspect-preserving `Fit` with centred transparent letterbox/pillarbox
-padding, and aspect-preserving `Fill` with a centred crop on an explicit canvas. Rotate90 swaps dimensions for
-90°/270° as a lossless contiguous copy; Tile replicates by `x`/`y` counts (counts below 1 are rejected) and with
-`mirror=True` tiles a 2×2 mirrored block; Border Extend validates non-negative pads and performs lossless straight
-`np.pad` (`edge` / `wrap` / transparent zeros), so hidden RGB under alpha 0 is copied with its pixel while alpha stays
-0. The dimension-changing explicit nodes intentionally no longer stretch outputs back to the source context; the other
-geometry kinds preserve input dimensions and the same alpha-safe resampling contract.
+clamping. Formulas and defaults:
+
+| Node | Output dimensions (from input `W × H`) | Defaults and notes |
+|---|---|---|
+| `crop` | `x0 = min(W-1, max(0, round(x*(W-1))))`, `x1 = min(W, max(x0+1, round((x+w)*W)))`, likewise for y; size `(x1-x0) × (y1-y0)`, always at least one pixel | `x=0`, `y=0`, `width=1`, `height=1`, `feather=0`; feather preserves the cropped dimensions and multiplies alpha by a cropped-shape smoothstep matte (centre alpha preserved, border fading to 0, unsafe RGB cleared) |
+| `resize` | exact `(width, height)` | `width=1920`, `height=1080`, `filter=Bilinear` (`Nearest`, `Bilinear`, `Bicubic`); shared premultiplied sampler, transparent pixels land as RGB 0 and hidden RGB never bleeds into a visible pixel |
+| `reformat` | `(width, height)` | `width=1920`, `height=1080`, `fit=Stretch`; `Fit` adds centred transparent letterbox/pillarbox padding, `Fill` aspect-preservingly scales then centres a crop on the explicit canvas (intermediate scaled size also validated) |
+| `rotate90` | swaps `W`/`H` for `90°`/`270°`, unchanged for `0°`/`180°` | `turns=0°`; lossless contiguous copy |
+| `tile` | `(W*x) × (H*y)`; with `mirror=True`, `(2*W*x) × (2*H*y)` | `x=2`, `y=2`, `mirror=False`; counts below 1 rejected, mirrored tiles form a 2×2 mirrored block |
+| `border_extend` | `(W+left+right) × (H+top+bottom)` | `left=right=top=bottom=16`, `mode=Edge` (`Edge`, `Wrap`, `Transparent`); non-negative pads, lossless straight `np.pad` so hidden RGB under alpha 0 is copied with its pixel while alpha stays 0 |
+
+This is an intentional dimension/appearance change for old graphs that relied on implicit stretching back to the
+source canvas: outputs of these explicit geometry nodes keep their own dimensions, and nothing is automatically
+stretched back to source resolution. To restore the old framing, insert an explicit `resize` or `reformat` after the
+geometry node. The other geometry kinds preserve input dimensions and use the same alpha-safe resampling contract.
 
 Generators and source / constant nodes own only the reference domain (WP3-4): `input`, `color`, `gradient`,
 `checker`, `grid`, `noise`, `voronoi`, `wave`, `bricks`, `shape`, `read_image`, `constant_mask`, `noise_mask`, `time`,
 `rectangle_mask`, `ellipse_mask` and `value` build their outputs from the evaluation `context.height` /
-`context.width` and never inspect an upstream image shape, so an unrelated Resize elsewhere in the graph cannot
-change their raster or pattern grid. Image outputs are `(context.height, context.width, 4)` float32; mask / scalar /
-value / time outputs (including `shape`'s `matte` and `noise` / `voronoi` / `wave`'s `value`) are 2-D
+`context.width` and never inspect an upstream image shape. Generators always default to source/reference resolution:
+their outputs are not inherited from or resized by an upstream canvas, so an unrelated Resize elsewhere in the graph
+cannot change their raster or pattern grid. Image outputs are `(context.height, context.width, 4)` float32; mask /
+scalar / value / time outputs (including `shape`'s `matte` and `noise` / `voronoi` / `wave`'s `value`) are 2-D
 `(context.height, context.width)` float32. Mask generators (`rectangle_mask`, `ellipse_mask`) and patterns
 (`gradient`, `checker`, `grid`, `bricks`) evaluate on the context grid; `noise` / `noise_mask` stay deterministic per
 seed and resolution. `read_image` caches the raw source pixels by resolved path in the per-evaluation
@@ -132,22 +145,30 @@ changing context dimensions never returns a stale cached raster. `color_ramp` fi
 domain; `matte_from_depth` remains an inherit kind, following the supplied depth field's shape and falling back to
 the context domain when absent.
 
-Combine and multi-input nodes resolve their output raster from the declared domain socket (WP3-5): `mix`,
-`alpha_over`, `alpha_under`, `porter_duff`, `key_mix`, `light_wrap` and `premultiplied_merge` follow `bg`; `merge`,
-`dissolve` and `difference` follow `b`; `mask_combine` follows `a`; `combine_rgba` / `combine_rgb` / `combine_pass`
-follow `r` and `combine_hsva` follows `h`; `z_combine` / `depth_merge` follow `image_a`; `copy_alpha`, `copy_rgb`,
-`set_alpha`, `displace`, `stmap`, `defocus`, `channel_boolean`, the key / matte / mask nodes (`chroma_key`,
-`difference_key`, `despill`, `edge_extend`, `holdout`, `mask_mix`, `stroke`, `drop_shadow`, `texture_overlay`) follow
-`input`; `math`, `scalar_mix` and `compare` follow `input`; and `switch` / `switch_data` select only the clamped
-`input{min(4, max(1, index))}` socket at runtime (`input1` is their metadata default). When the declared domain
-socket is missing or carries no spatial array, the node falls back to the evaluation context resolution and records a
-diagnostic. Auxiliary spatial inputs of the fitting combine kinds are resampled to the resolved domain — images
-through the shared **alpha-safe** premultiplied sampler, masks / scalars / depths / vectors bilinearly — so hidden
-RGB never bleeds and the context never overrides the output shape. Scalar-only utilities (`math`, `scalar_mix`,
-`compare`) broadcast constants only and ignore mismatched spatial fields with a diagnostic instead of resampling;
-`switch` / `switch_data` never fall back to another wired branch, returning a transparent / zero default at the
-context resolution with a diagnostic when the selected socket is missing. Same-size graphs keep their exact values;
-masks remain 2-D (no trailing channel axis).
+Combine and multi-input nodes resolve their output raster from the declared `domain_input` socket (WP3-5); this is
+the combine socket/domain table (the primary socket rule is that `domain_input` names the one input whose array
+shape owns the output domain):
+
+| `domain_input` | Node kinds following that socket |
+|---|---|
+| `bg` | `mix`, `alpha_over`, `alpha_under`, `porter_duff`, `key_mix`, `light_wrap`, `premultiplied_merge` |
+| `b` | `merge`, `dissolve`, `difference` |
+| `a` | `mask_combine` |
+| `image_a` | `z_combine`, `depth_merge` |
+| `r` | `combine_rgba`, `combine_rgb`, `combine_pass` |
+| `h` | `combine_hsva` |
+| `input` | `copy_alpha`, `copy_rgb`, `set_alpha`, `displace`, `stmap`, `defocus`, `channel_boolean`, `chroma_key`, `difference_key`, `despill`, `edge_extend`, `holdout`, `mask_mix`, `stroke`, `drop_shadow`, `texture_overlay`, `math`, `scalar_mix`, `compare` |
+| `input1` | `switch`, `switch_data` (select only the clamped `input{min(4, max(1, index))}` socket at runtime; `input1` is their metadata default) |
+
+When the declared domain socket is missing or carries no spatial array, the node falls back to the evaluation
+context resolution and records a diagnostic. Auxiliary spatial inputs of the fitting combine kinds
+(`fit_aux_inputs=True`, every combine kind except the five non-fitting utilities) are resampled to the resolved
+domain — images through the shared **alpha-safe** premultiplied sampler, masks / scalars / depths / vectors
+bilinearly — so hidden RGB never bleeds and the context never overrides the output shape. Scalar-only utilities
+(`math`, `scalar_mix`, `compare`) broadcast constants only and ignore mismatched spatial fields with a diagnostic
+instead of resampling; `switch` / `switch_data` never fall back to another wired branch, returning a transparent /
+zero default at the context resolution with a diagnostic when the selected socket is missing. Same-size graphs keep
+their exact values; masks remain 2-D (no trailing channel axis).
 
 The evaluator, viewers, facts and save honour actual output dimensions (WP3-6): `evaluate`, `evaluate_all` and
 `GraphEvaluator.viewer_image` return each Output's upstream array at its own `(H, W, 4)` shape without coercing it to
@@ -159,13 +180,14 @@ EXR files carry the evaluated dimensions. The recipe text format is unchanged an
 claim. Canvas QImage creation handles non-contiguous arrays, extreme aspect ratios and empty arrays safely (empty
 returns a null QImage and paints as "No input").
 
-Evaluation failures are structured records (WP3-7). `fractalchemy/compositor/diagnostics.py` is the single Qt-free
-definition of `EvaluationDiagnostic(severity, node_id, kind, title, message, detail="", fatal=False)` and
-`EvaluationError(diagnostic)`; `evaluate` and the node registry import that shared model rather than defining a second
-one. `GraphEvaluator(graph, image, source_path="", frame=0, *, isolate=False, diagnostics=None)` is strict by default:
-processor exceptions, non-positive/over-limit explicit dimensions, malformed or missing output arrays, wrong output
-channel/type counts and shape incompatibilities raise `EvaluationError` carrying the node identity, title, message and
-original exception detail, and `evaluate`/`evaluate_all` preserve that strict behaviour and their return signatures.
+Evaluation failures and shape failures are structured diagnostics (WP3-7). `fractalchemy/compositor/diagnostics.py`
+is the single Qt-free definition of `EvaluationDiagnostic(severity, node_id, kind, title, message, detail="",
+fatal=False)` and `EvaluationError(diagnostic)`; `evaluate` and the node registry import that shared model rather than
+defining a second one. `GraphEvaluator(graph, image, source_path="", frame=0, *, isolate=False, diagnostics=None)` is
+strict by default: processor exceptions, non-positive/over-limit explicit dimensions, malformed or missing output
+arrays, wrong output channel/type counts and shape incompatibilities (shape-failure reporting) raise `EvaluationError`
+carrying the node identity, title, message and original exception detail, and `evaluate`/`evaluate_all` preserve that
+strict behaviour and their return signatures.
 With `isolate=True` the evaluator catches each failing node once per pass, records one diagnostic, adds the node to
 `failed_nodes` and substitutes typed context-domain safe defaults (transparent `(H, W, 4)` images, zero masks /
 scalars / depths / vectors / colours), so downstream nodes and unrelated Output nodes keep evaluating and rendering.
