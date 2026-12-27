@@ -1189,4 +1189,52 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-Next task: **WP3-7** — own the structured diagnostic model and shape-failure contract.
+* **WP3-7 (`67b6492`) — structured diagnostic model and shape-failure contract** — new Qt-free
+  `fractalchemy/compositor/diagnostics.py` defines the single frozen `EvaluationDiagnostic(severity,
+  node_id, kind, title, message, detail="", fatal=False)` record and `EvaluationError(diagnostic)`
+  (its string includes severity, title, node id, message and original detail). `evaluate` and `nodes`
+  import that shared model; no duplicate definitions exist. `GraphEvaluator(graph, image, source_path="",
+  frame=0, *, isolate=False, diagnostics=None)` now accepts a diagnostics list/callable sink, records
+  structured warnings from `EvalContext.record_diagnostic` (stamped with the current node id/title),
+  and is strict by default: processor exceptions, non-positive/over-limit explicit dimensions,
+  malformed/missing/wrong-channel/wrong-type outputs and shape failures raise `EvaluationError` with
+  node identity and preserved exception detail. Legacy `evaluate`/`evaluate_all` signatures stay strict
+  and unchanged. With `isolate=True`, each failing node emits one diagnostic per evaluation, adds its id
+  to `failed_nodes`, and returns typed context-domain safe defaults (transparent `(H, W, 4)` image, zero
+  masks/scalars/depths/vectors/colours), keeping downstream nodes, other branches and viewers alive;
+  memoisation guarantees a shared failing node with multiple viewers emits one diagnostic and runs once.
+  `process_node` validates every declared output key, `Value` type, channel count/rank and non-empty
+  shape, while `Graph.validate()` stays a separate list of structural strings. The window now evaluates
+  through `GraphEvaluator(..., isolate=True)` instead of blanking every viewer on any error, shows
+  diagnostic node title/id/message in status and facts, and lists Validation and Diagnostics as separate
+  labelled Facts groups; `PropertiesPanel.set_diagnostics` / `diagnostics_text()` / `diagnostic_label`
+  surface the selected node's diagnostics. `docs/compositor.md` documents the diagnostic and
+  shape-failure contract and lists the new module.
+
+Tests: `tests/test_compositor_domain.py` gains the eight WP3-7 functions
+(`test_diagnostics_module_is_qt_free_single_model`,
+`test_strict_evaluate_raises_evaluation_error_for_processor_failure`,
+`test_strict_evaluate_raises_for_invalid_resize_and_malformed_shape`,
+`test_isolated_evaluation_records_diagnostic_and_keeps_other_viewers`,
+`test_isolated_safe_default_preserves_domain_and_downstream_shape`,
+`test_clean_graph_has_no_diagnostics`, `test_validation_problems_stay_separate_from_records`,
+`test_duplicate_failure_for_same_node_not_emitted_twice_in_one_evaluation`);
+`tests/test_compositor_window.py` gains
+`test_window_shows_diagnostic_and_keeps_unaffected_viewer_previewable` (status/facts/properties
+diagnostic display, unaffected viewer exact pixels, separate Validation/Diagnostics groups and a
+`QTimer.singleShot(0, ...)` responsiveness check). `tzero-mcp` `audit_code_quality` on
+`diagnostics.py` and `evaluate.py` initially flagged new missing docstrings; after adding them both
+files report T-001/T-002/T-003/T-004 clean with 0 smells.
+
+### Verification (WP3-7)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py               # 68 passed (60 prior + 8 WP3-7 functions)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 453 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/pytest -q tests/test_compositor_docs.py tests/test_compositor_domain.py   # 72 passed
+.venv/bin/ruff check .                                            # All checks passed!
+```
+
+Next task: **WP3-8** — document domain policies and verify WP3.
