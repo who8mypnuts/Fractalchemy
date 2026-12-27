@@ -1026,4 +1026,49 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/    # 2994 passed, 6 skipped
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-Next task: **WP3-3** — migrate explicit geometry processors and validate their dimensions.
+* **WP3-3 (`2bb0ba6`) — migrate explicit geometry processors and validate their dimensions** —
+  `nodes.py` adds `MAX_IMAGE_DIMENSION = 8192` (exported from `nodes.__all__` and
+  `fractalchemy.compositor`), `_require_dimension` / `_require_output_shape` validation (positive
+  integers ≤ 8192, messages naming `width` / `height` / `tile` / `border`) and `_resample_image`
+  (endpoint-mapped coordinates through the shared premultiplied `sample_premultiplied` sampler; a
+  same-size resample still clears hidden RGB under unsafe alpha). Explicit processors resolve their input
+  at its own shape and validate before allocation: `crop` uses the pinned clamped half-to-even bounds
+  (`(0.25,0.25,0.5,0.5)` on `(9,11)` → `(5,6,4)` etc.) guaranteeing ≥1 pixel and a cropped-shape
+  smoothstep feather matte that preserves centre alpha, fades edges, and clears unsafe RGB; `resize`
+  targets exact `(height, width, 4)` with `Nearest` / `Bilinear` / `Bicubic` orders 0/1/3; `reformat`
+  implements Stretch, aspect-preserving centered Fit with transparent letterbox/pillarbox, and Fill with
+  centered crop on an explicit canvas (intermediate scaled dimensions guarded too); `rotate90` swaps
+  dimensions for 90°/270° as a lossless contiguous copy; `tile` rejects counts <1 instead of clamping,
+  builds the 2×2 mirrored block before tiling when `mirror=True`, and guards output dimensions;
+  `border_extend` rejects negative pads and over-limit output, using lossless straight `np.pad`
+  (`edge` / `wrap` / transparent zeros), so hidden RGB under alpha 0 travels with its pixel while alpha
+  stays 0. The shape-preserving geometry audit (`corner_pin`, `mirror`, `offset_wrap`, `shear`,
+  `transform`, `polar`, `kaleidoscope`, `twirl`, `ripple`, `displace`, `stmap`, `lens_distortion`,
+  `pixelate`) verifies input dims/dtype/no-fringe plus exact identity (transform snaps sub-epsilon edge
+  overshoot so identity has no sliver). `docs/compositor.md` documents the WP3-3 dimension and geometry
+  semantics; node parameter names/defaults/serialisation are unchanged.
+
+Test/fixture updates: `tests/test_compositor_domain.py` gains the nine pinned WP3-3 test functions
+(`test_crop_dimensions_odd_sizes_and_clamped_bounds`, parametrised
+`test_resize_exact_dimensions_all_filters_and_alpha_safe`,
+`test_reformat_stretch_fit_fill_canvas_and_letterbox`,
+`test_rotate90_all_turns_swap_dimensions_losslessly`,
+`test_tile_and_mirror_dims_and_exact_replication`, `test_border_extend_modes_and_dimensions`,
+parametrised `test_preserve_dimension_geometry_contracts` plus identity assertions,
+parametrised `test_explicit_geometry_rejects_invalid_dimensions_before_allocating`, and
+`test_explicit_geometry_graph_pipeline_through_evaluate`). `tests/test_compositor_alpha.py` updates the
+two border-extend expectations deliberately (pinned WP3-3 straight-pad contract): border integer padding
+is lossless straight copy preserving hidden RGB under alpha 0, which must never become visible or leak
+into foreground.
+
+### Verification (WP3-3)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py    # 44 passed (5 WP3-1 + 8 WP3-2 + 31 WP3-3 cases)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 424 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+Next task: **WP3-4** — ensure generators and source/constant nodes use only the reference domain.
