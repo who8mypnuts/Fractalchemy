@@ -1106,4 +1106,48 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .                                   # All checks passed!
 ```
 
-Next task: **WP3-5** — implement combine policies and auxiliary-input resampling.
+* **WP3-5 (`90bd000`) — combine policies and auxiliary-input resampling** — every combine/multi-input
+processor now resolves its output raster from the declared `domain_input` socket through
+`resolve_domain(domain_policy(kind), inputs, context)` and never from the context or an auxiliary input:
+`mix` / `alpha_over` / `alpha_under` / `porter_duff` / `key_mix` / `light_wrap` / `premultiplied_merge`
+use `bg`; `merge` / `dissolve` / `difference` use `b`; `mask_combine` uses `a`; `combine_rgba` /
+`combine_rgb` / `combine_pass` use `r`; `combine_hsva` uses `h`; `z_combine` / `depth_merge` use `image_a`;
+the key/matte/mask, channel and utility families (`copy_alpha`, `copy_rgb`, `set_alpha`, `displace`,
+`stmap`, `defocus`, `channel_boolean`, `chroma_key`, `difference_key`, `despill`, `edge_extend`,
+`holdout`, `mask_mix`, `stroke`, `drop_shadow`, `texture_overlay`, `math`, `scalar_mix`, `compare`) use
+`input`. A missing domain socket falls back to the context domain with a recorded diagnostic. Fitting
+combine kinds fit **all** spatial auxiliaries to the resolved domain through one shared path
+(`to_image` / `to_mask` / `to_scalar` / `to_vector` with `fit=True`); `to_image(..., fit=True)` resamples
+mismatched images through the shared **alpha-safe** `_resample_image`/premultiplied sampler (and image →
+scalar luma also resamples alpha-safely), so hidden RGB under alpha 0 never bleeds into visible pixels,
+while masks stay 2-D and same-size values remain exact. `math` / `scalar_mix` / `compare` keep
+`fit_aux_inputs=False`: constants broadcast to the resolved domain, same-shape spatial fields pass
+through, and mismatched spatial fields (including `scalar_mix.mask`) are ignored with a diagnostic
+(default used) rather than resampled or used to resize the output. `switch` / `switch_data` clamp
+`index` to `min(4, max(1, index))` and use only that selected socket's array shape/type; there is no
+fallback to another wired branch, and a missing selection emits a transparent / zero default at the
+context domain with a diagnostic. Legacy `mix`/`merge` socket aliases (`fg`/`bg` vs `a`/`b`) still work
+with the declared background socket winning. `docs/compositor.md` documents the combine socket table,
+auxiliary resampling, scalar-utility rejection and switch selection rules; specs/defaults/serialisation
+are unchanged.
+
+Tests: `tests/test_compositor_domain.py` gains the seven pinned WP3-5 test functions
+(`test_every_combine_kind_outputs_declared_domain_shape`, `test_combine_socket_wins_for_key_families`,
+`test_combine_aux_resample_value_and_hidden_rgb_safety`,
+`test_combine_missing_domain_socket_falls_back_to_context_with_diagnostic`,
+`test_switch_output_follows_selected_socket_shape`,
+`test_mask_combine_and_channel_combine_align_masks_2d`,
+`test_same_size_combine_values_unchanged_by_domain_refactor`). `tzero-mcp` `audit_code_quality` on
+`nodes.py` reported T-001/T-002 PASS, T-003 verified, and only pre-existing T-004 style smells.
+
+### Verification (WP3-5)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py    # 57 passed (50 prior + 7 WP3-5 functions)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 437 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+Next task: **WP3-6** — make evaluator, viewers, facts, and save honour actual output dimensions.

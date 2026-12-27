@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8 and WP3-1–WP3-4 are complete, tested and pushed on branch `compositor`; WP3-5 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8 and WP3-1–WP3-5 are complete, tested and pushed on branch `compositor`; WP3-6 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -29,7 +29,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP3-2 — domain-aware conversions and removal of implicit stretching | Completed | `fdf76e1` |
 | WP3-3 — migrate explicit geometry processors and validate dimensions | Completed | `2bb0ba6` |
 | WP3-4 — ensure generators and source/constant nodes use only the reference domain | Completed | `3535b65` |
-| Remaining tasks (WP3-5 onward) | Pending | — |
+| WP3-5 — implement combine policies and auxiliary-input resampling | Completed | `90bd000` |
+| Remaining tasks (WP3-6 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
