@@ -1150,4 +1150,43 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-Next task: **WP3-6** — make evaluator, viewers, facts, and save honour actual output dimensions.
+* **WP3-6 (`f0728d8`) — evaluator, viewers, facts and save honour actual output dimensions** —
+`GraphEvaluator.viewer_image` no longer coerces a viewer's input through `to_image(value, context)`:
+`evaluate.py` now has a shape-preserving `_viewer_rgba` conversion (with no `to_image` import or call
+in the module) so explicit Crop / Resize / Reformat / Rotate90 / Tile / BorderExtend outputs keep their
+actual `(H, W, 4)` rasters through `evaluate`, `evaluate_all` and `GraphEvaluator.viewer_image`, and an
+unwired Output still returns `None`. Multiple Outputs may have different dimensions in one graph; each
+keeps its own evaluated array in the window cache. The window status bar now reports the active
+composite's actual `width × height` (previously the source `image.size_text`), while the Composite
+facts panel already reports the active composite's dimensions and viewer count; selecting another
+Output switches facts, canvas preview, and Save to that viewer's own raw composite. `_write` passes
+that raw array untouched to `save_composite`, so PNG/EXR files decode at the evaluated composite size.
+The recipe schema is unchanged and makes no single-source-dimension claim. `widgets.images.rgba_to_qimage`
+now materialises non-contiguous views and returns a null QImage for empty arrays, keeping canvas node
+previews safe for extreme aspect ratios (`1×1000`, `1000×1`) and empty composites; `docs/compositor.md`
+documents the actual-dimension viewer/facts/status/save behaviour.
+
+Tests: `tests/test_compositor_domain.py` gains the three WP3-6 core functions
+(`test_evaluate_and_evaluate_all_preserve_explicit_dimensions`,
+`test_multiple_viewers_may_have_different_dimensions`,
+`test_recipe_and_evaluate_all_keep_actual_shapes`); `tests/test_compositor_window.py` gains
+`test_window_canvas_facts_status_and_save_use_composite_dimensions`,
+`test_multiple_viewers_facts_and_canvas_report_each_active_viewer_dimensions`,
+`test_save_uses_active_viewer_composite_not_other_viewer` and
+`test_canvas_thumbnail_handles_extreme_aspect_and_empty_safely`. `tzero-mcp` `audit_code_quality` on
+`evaluate.py` reported T-001/T-002 PASS, T-003 verified, and one pre-existing T-004 NoDocstring on
+`_compute`.
+
+### Verification (WP3-6)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py    # 60 passed (57 prior + 3 WP3-6 core functions)
+.venv/bin/pytest -q tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_window.py                     # 142 passed, 1 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 444 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+Next task: **WP3-7** — own the structured diagnostic model and shape-failure contract.
