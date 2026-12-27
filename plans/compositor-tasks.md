@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8 and WP3-1–WP3-7 are complete, tested and pushed on branch `compositor`; WP3-8 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8 and WP3-1–WP3-8 are complete, tested and pushed on branch `compositor`; WP4-1 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -32,7 +32,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP3-5 — implement combine policies and auxiliary-input resampling | Completed | `90bd000` |
 | WP3-6 — make evaluator, viewers, facts, and save honour actual output dimensions | Completed | `f0728d8` |
 | WP3-7 — own the structured diagnostic model and shape-failure contract | Completed | `67b6492` |
-| Remaining tasks (WP3-8 onward) | Pending | — |
+| WP3-8 — document domain policies and verify WP3 | Completed | `6c0f98c` |
+| Remaining tasks (WP4-1 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).

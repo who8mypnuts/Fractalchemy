@@ -943,7 +943,7 @@ duplicate-premultiply checks pass.
 
 Next task: **WP3-1** — declare domain-policy metadata for every node kind.
 
-## Compositor WP3 — real raster domains for dimension-changing nodes (in progress)
+## Compositor WP3 — real raster domains for dimension-changing nodes (complete)
 
 Branch `compositor`, tasks from `plans/compositor-tasks.md` against the pinned contract in
 `plans/compositor-tests.md`. Every value array owns its shape; `EvalContext.width/height` is only the
@@ -1237,4 +1237,36 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .                                            # All checks passed!
 ```
 
-Next task: **WP3-8** — document domain policies and verify WP3.
+* **WP3-8 (`6c0f98c`) — document domain policies and verify WP3** — `docs/compositor.md` now documents the five
+  raster policies (`inherit`, `generator`, `explicit`, `combine`, `data`) and their resolution rules; adds
+  an explicit-geometry formula/default table for `crop`, `resize`, `reformat`, `rotate90`, `tile` and
+  `border_extend` (`MAX_IMAGE_DIMENSION` 8192, clamped crop bounds, exact resize/reformat sizes, mirror
+  tile formula, border pads); states the generator reference-resolution rule (source/reference resolution,
+  never inheriting or being resized by an unrelated Resize); provides the compact combine
+  `domain_input`/socket table (`bg`, `b`, `a`, `image_a`, `r`, `h`, `input`, `input1`) plus the primary
+  input socket rule and `fit_aux_inputs` behaviour; records the intentional dimension/appearance change
+  and migration note for old graphs relying on implicit stretching; and describes structured diagnostic
+  and shape-failure reporting. `tests/test_compositor_docs.py` gains the two pinned WP3-8 tests
+  (`test_wp3_docs_document_domain_policies_and_dimension_nodes`,
+  `test_wp3_task_state_log_and_verification_command`), which also validate explicit dimension formulas,
+  defaults, the combine table and absence of stale output-stretching claims.
+
+### Verification (WP3-8 / WP3 exit)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py    # 68 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_domain.py tests/test_compositor_alpha.py tests/test_compositor_typed.py
+# 273 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 455 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/pytest -q tests/test_compositor_docs.py tests/test_compositor_domain.py   # 74 passed
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP3 exit criteria verified: explicit geometry preserves output dimensions through evaluation, viewers
+and save; inherit nodes preserve input dimensions; generators use the source/reference domain and never
+inherit a resized canvas; combine domain sockets are documented and tested; shape failures and other
+evaluation problems are reported as structured diagnostics, separate from `validate()` strings.
+
+Next task: **WP4-1** — decode colour parameters from sRGB display to linear at consumption.
