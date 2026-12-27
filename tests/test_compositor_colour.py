@@ -17,7 +17,8 @@ from fractalchemy.compositor.colour import (apply_display_transform, decode_colo
                                              display_transform_ids, display_transform_label, linear_to_srgb,
                                              register_display_transform, srgb_to_linear, to_display_rgba8,
                                              to_display_uint16, unregister_display_transform)
-from fractalchemy.compositor.nodes import EvalContext, image_value, process_node
+from fractalchemy.compositor.nodes import (EvalContext, colour_value, default_params, image_value, mask_value,
+                                             parse_colour, process_node, scalar_value, to_colour)
 
 evaluate = importlib.import_module("fractalchemy.compositor.evaluate")
 
@@ -54,6 +55,13 @@ def eval_image(kind: str, image: np.ndarray, params: dict[str, object] | None = 
     context = EvalContext(image.shape[1], image.shape[0])
     outputs = process_node(kind, {"input": image_value(image)}, params or {}, context)
     return outputs["output"].array
+
+
+def eval_processor(kind: str, inputs: dict, params: dict[str, object] | None = None,
+                   context: EvalContext | None = None) -> dict[str, np.ndarray]:
+    """Run one processor with arbitrary typed inputs and return its outputs as plain arrays."""
+    outputs = process_node(kind, inputs, params or {}, context or EvalContext(1, 1))
+    return {key: value.array for key, value in outputs.items()}
 
 
 def test_srgb_transfer_endpoints_and_midpoint():
@@ -218,3 +226,195 @@ def test_color_space_is_explicit_and_does_not_double_decode_colour_params():
     # Decoding a colour parameter and explicitly converting it back restores the display-coded value once.
     restored = eval_image("color_space", grey.reshape(1, 1, 4), {"mode": "Linear → sRGB"})
     assert restored[0, 0, 0] == pytest.approx(128 / 255.0, abs=1e-5)
+
+
+# --- WP4-1: decode display-coded colour parameters to linear at consumption -----------------------------------
+def test_colour_node_and_ramp_linearise_display_hex():
+    linear_grey = decode_colour_param("#808080")[:3]
+    np.testing.assert_allclose(linear_grey, 0.2158605, atol=1e-5)
+
+    grey = eval_processor("color", {}, {"color": "#808080", "alpha": 1.0})["output"]
+    np.testing.assert_allclose(grey[..., :3], 0.2158605, atol=1e-5)
+    np.testing.assert_array_equal(grey[..., 3], 1.0)
+
+    for hex_value, expected in (("#000000", 0.0), ("#ffffff", 1.0)):
+        out = eval_processor("color", {}, {"color": hex_value, "alpha": 1.0})["output"]
+        np.testing.assert_array_equal(out[..., :3], expected)
+        np.testing.assert_array_equal(out[..., 3], 1.0)
+
+    expected_rgb = reference_eotf(np.array([0x11, 0x22, 0x33]) / 255.0)
+    with_alpha = eval_processor("color", {}, {"color": "#11223344"})["output"]
+    np.testing.assert_allclose(with_alpha[..., :3], expected_rgb.reshape(1, 1, 3), atol=1e-6)
+    assert with_alpha[0, 0, 3] == pytest.approx(0x44 / 255.0, abs=1e-6)
+    # An explicit hex alpha is preserved even when the separate default alpha parameter is present.
+    with_alpha_param = eval_processor("color", {}, {"color": "#11223344", "alpha": 1.0})["output"]
+    np.testing.assert_allclose(with_alpha_param[..., :3], expected_rgb.reshape(1, 1, 3), atol=1e-6)
+    assert with_alpha_param[0, 0, 3] == pytest.approx(0x44 / 255.0, abs=1e-6)
+
+    stops = {"color1": "#000000", "color2": "#808080"}
+    for scalar, expected in ((0.0, 0.0), (1.0, linear_grey), (0.5, linear_grey * 0.5)):
+        ramp = eval_processor("color_ramp",
+                              {"input": scalar_value(np.array([[scalar]], dtype=np.float32))},
+                              stops)["output"]
+        np.testing.assert_allclose(ramp[..., :3], np.broadcast_to(expected, (1, 1, 3)), atol=1e-5)
+        np.testing.assert_array_equal(ramp[..., 3], 1.0)
+
+
+def test_all_colour_param_consumers_use_linear_decode():
+    linear_grey = decode_colour_param("#808080")[:3]
+    np.testing.assert_allclose(linear_grey, 0.2158605, atol=1e-5)
+
+    tinted = eval_image("tint", pixels(0.5, 0.5, 0.5, 0.75), {"color": "#808080", "amount": 0.5})
+    np.testing.assert_allclose(tinted[..., :3], (0.5 * 0.5 + linear_grey * 0.5).reshape(1, 1, 3), atol=1e-4)
+    assert tinted[0, 0, 3] == pytest.approx(0.75, abs=1e-6)
+
+    mapped = eval_image("gradient_map", pixels(1.0, 1.0, 1.0, 1.0),
+                        {"color1": "#000000", "color2": "#808080", "amount": 1.0})
+    np.testing.assert_allclose(mapped[..., :3], linear_grey.reshape(1, 1, 3), atol=1e-4)
+    assert mapped[0, 0, 3] == pytest.approx(1.0, abs=1e-6)
+
+    toned = eval_image("split_toning", pixels(0.25, 0.25, 0.25, 1.0),
+                       {"shadow": "#808080", "highlight": "#808080", "balance": 0.5, "amount": 1.0})
+    expected_toned = 0.25 + (linear_grey - 0.5) * 0.5
+    np.testing.assert_allclose(toned[..., :3], expected_toned.reshape(1, 1, 3), atol=1e-6)
+    assert np.all(toned[..., :3] < 0.4)
+
+    stroke_mask = np.zeros((5, 5), dtype=np.float32)
+    stroke_mask[2, 2] = 1.0
+    stroked = eval_processor("stroke",
+                             {"input": image_value(np.zeros((5, 5, 4), dtype=np.float32)),
+                              "mask": mask_value(stroke_mask)},
+                             {"width": 1, "color": "#808080"}, EvalContext(5, 5))["output"]
+    np.testing.assert_allclose(stroked[2, 1, :3], linear_grey, atol=1e-4)
+    assert stroked[2, 1, 3] == pytest.approx(1.0, abs=1e-5)
+    np.testing.assert_array_equal(stroked[0, 0], 0.0)
+
+    shadow_input = np.zeros((7, 7, 4), dtype=np.float32)
+    shadow_input[2, 2] = (1.0, 0.0, 0.0, 1.0)
+    shadow_input[5, 5] = (0.0, 50.0, 0.0, 0.0)
+    shadowed = eval_image("drop_shadow", shadow_input,
+                          {"offset_x": 3.0, "offset_y": 3.0, "blur": 0.0, "opacity": 0.8,
+                           "color": "#808080"})
+    np.testing.assert_allclose(shadowed[5, 5, :3], linear_grey, atol=1e-4)
+    assert np.isfinite(shadowed[5, 5, 3]) and shadowed[5, 5, 3] == pytest.approx(0.8, abs=1e-3)
+    np.testing.assert_allclose(shadowed[2, 2, :3], [1.0, 0.0, 0.0], atol=1e-5)
+    hidden = shadowed[..., 3] <= 1e-8
+    if hidden.any():
+        np.testing.assert_array_equal(shadowed[..., :3][hidden], 0.0)
+
+    gradient = eval_processor("gradient", {},
+                              {"type": "Linear", "angle": 0.0, "color1": "#000000", "color2": "#808080"},
+                              EvalContext(5, 1))["output"]
+    np.testing.assert_allclose(gradient[0, 0, :3], 0.0, atol=1e-7)
+    np.testing.assert_allclose(gradient[0, -1, :3], linear_grey, atol=1e-5)
+
+    checker = eval_processor("checker", {},
+                             {"size": 2, "color1": "#808080", "color2": "#ffffff"},
+                             EvalContext(4, 4))["output"]
+    np.testing.assert_allclose(checker[0, 0, :3], linear_grey, atol=1e-5)
+    np.testing.assert_array_equal(checker[0, 2, :3], 1.0)
+
+    grid = eval_processor("grid", {},
+                          {"size": 3, "thickness": 1, "color1": "#808080", "color2": "#ffffff"},
+                          EvalContext(6, 6))["output"]
+    np.testing.assert_allclose(grid[1, 1, :3], linear_grey, atol=1e-5)
+    np.testing.assert_array_equal(grid[0, 0, :3], 1.0)
+
+    bricks = eval_processor("bricks", {},
+                            {"size": 6, "mortar": 1, "color1": "#808080", "color2": "#ffffff"},
+                            EvalContext(12, 12))["output"]
+    np.testing.assert_allclose(bricks[1, 1, :3], linear_grey, atol=1e-5)
+    np.testing.assert_array_equal(bricks[0, 0, :3], 1.0)
+
+    shape = eval_processor("shape", {},
+                           {"shape": "Rectangle", "width": 0.6, "height": 0.6, "center_x": 0.5,
+                            "center_y": 0.5, "feather": 0.0, "color": "#808080"},
+                           EvalContext(9, 9))["output"]
+    np.testing.assert_allclose(shape[4, 4, :3], linear_grey, atol=1e-5)
+    assert shape[4, 4, 3] == pytest.approx(1.0, abs=1e-5)
+    np.testing.assert_array_equal(shape[0, 0, 3], 0.0)
+    np.testing.assert_array_equal(shape[0, 0, :3], 0.0)
+
+    key_params = {"key": "#808080", "tolerance": 0.001, "softness": 0.0001, "despill": 0.0}
+    matching = eval_image("chroma_key", pixels(float(linear_grey[0]), float(linear_grey[1]),
+                                               float(linear_grey[2]), 1.0), key_params)
+    assert matching[0, 0, 3] == pytest.approx(0.0, abs=1e-6)
+    display_coded = eval_image("chroma_key", pixels(128 / 255.0, 128 / 255.0, 128 / 255.0, 1.0), key_params)
+    assert display_coded[0, 0, 3] == pytest.approx(1.0, abs=1e-5)
+    np.testing.assert_allclose(display_coded[0, 0, :3], 128 / 255.0, atol=1e-5)
+
+    luma_params = {"low": 0.2, "high": 0.8, "softness": 0.1}
+    white_key = eval_image("luma_key", pixels(1.0, 1.0, 1.0, 1.0), luma_params)
+    black_key = eval_image("luma_key", pixels(0.0, 0.0, 0.0, 1.0), luma_params)
+    assert white_key[0, 0, 3] == pytest.approx(1.0, abs=1e-6)
+    np.testing.assert_allclose(white_key[0, 0, :3], 1.0, atol=1e-6)
+    assert black_key[0, 0, 3] == pytest.approx(0.0, abs=1e-6)
+    np.testing.assert_array_equal(black_key[0, 0, :3], 0.0)
+
+
+def test_colour_consumers_do_not_double_decode_or_display_lookup():
+    colour_source = inspect.getsource(nodes._colour)
+    assert "decode_colour_param" in colour_source
+    assert "/ 255" not in colour_source and "/255" not in colour_source
+    assert nodes.decode_colour_param is colour.decode_colour_param
+    node_source = inspect.getsource(nodes)
+    assert "decode_colour_param" in node_source
+    assert "def _srgb_to_linear" not in node_source and "def _linear_to_srgb" not in node_source
+
+    colour_image = eval_processor("color", {}, {"color": "#808080", "alpha": 0.4})["output"]
+    tinted = eval_processor("tint", {"input": image_value(colour_image)},
+                            {"color": "#000000", "amount": 1.0})["output"]
+    np.testing.assert_allclose(tinted[..., :3], 0.0, atol=1e-7)
+    assert tinted[0, 0, 3] == pytest.approx(0.4, abs=1e-6)
+    source = pixels(0.2, 0.4, 0.6, 0.5)
+    untouched = eval_image("tint", source, {"color": "#ffffff", "amount": 0.0})
+    np.testing.assert_array_equal(untouched, source)
+
+    converted = to_colour(colour_value((0.25, 0.5, 0.75, 1.0)))
+    assert converted.dtype == np.float32 and converted.shape == (4,)
+    np.testing.assert_array_equal(converted, np.array([0.25, 0.5, 0.75, 1.0], dtype=np.float32))
+    assert compositor.to_colour is to_colour
+
+    linear = eval_image("color_space", pixels(0.5, 0.5, 0.5, 1.0), {"mode": "sRGB → linear"})
+    np.testing.assert_allclose(linear[..., :3], 0.2140411, atol=1e-5)
+    assert linear[0, 0, 3] == 1.0
+    back = eval_image("color_space", pixels(0.2140411, 0.2140411, 0.2140411, 1.0),
+                      {"mode": "Linear → sRGB"})
+    np.testing.assert_allclose(back[..., :3], 0.5, atol=1e-5)
+
+    colour_only = eval_processor("color", {}, {"color": "#808080", "alpha": 1.0})["output"]
+    np.testing.assert_allclose(colour_only[..., :3], 0.2158605, atol=1e-5)
+    assert colour_only[0, 0, 0] != pytest.approx(0.5, abs=0.05)
+    assert colour_only[0, 0, 0] != pytest.approx(0.038, abs=0.01)
+
+
+def test_colour_defaults_and_validation_preserved():
+    assert parse_colour("#808080") == "#808080"
+    assert parse_colour("#abc") == "#aabbcc"
+    assert parse_colour("#11223344") == "#11223344"
+    assert parse_colour("bogus", "#ffffff") == "#ffffff"
+    assert int(parse_colour("#808080")[1:3], 16) == 128
+    np.testing.assert_allclose(decode_colour_param(parse_colour("#808080"))[:3], 0.2158605, atol=1e-5)
+
+    graph = compositor.CompositorGraph.default()
+    shape = graph.add_node("shape", 100, 100)
+    assert graph.set_param(shape.id, "color", "#808080")
+    assert graph.nodes[shape.id].params["color"] == "#808080"
+    assert graph.set_param(shape.id, "color", "#11223344")
+    assert graph.nodes[shape.id].params["color"] == "#11223344"
+    assert not graph.set_param(shape.id, "color", "bogus")
+    assert graph.nodes[shape.id].params["color"] == "#11223344"
+
+    params = default_params("color")
+    assert params["color"] == "#808080"
+    assert params["alpha"] == 1
+    for hex_value, expected in (("#000000", 0.0), ("#ffffff", 1.0)):
+        out = eval_processor("color", {}, {"color": hex_value, "alpha": 1.0})["output"]
+        np.testing.assert_array_equal(out[..., :3], expected)
+        np.testing.assert_array_equal(out[..., 3], 1.0)
+
+    stored = compositor.CompositorGraph.default()
+    color_node = stored.add_node("color", 220, 220, {"color": "#11223344", "alpha": 0.5})
+    loaded = compositor.CompositorGraph.from_dict(stored.to_dict())
+    assert loaded.nodes[color_node.id].params["color"] == "#11223344"
+    assert loaded.nodes[color_node.id].params["alpha"] == pytest.approx(0.5)

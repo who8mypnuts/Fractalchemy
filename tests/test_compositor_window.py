@@ -1316,6 +1316,28 @@ def test_the_properties_panel_refreshes_its_colour_editor_after_undo(compositor)
     assert line.text() == "#ffffff"                                # the panel followed the undo, not the other way
 
 
+def test_colour_editor_round_trips_display_hex(compositor):
+    window, _settings = compositor
+    node = window.document.add_node("color", 240, 360)
+    window.canvas.select(node.id)
+    line = window.properties._editors["color"].findChild(QLineEdit)
+    assert line.text() == "#808080"
+    assert window.document.graph.nodes[node.id].params["color"] == "#808080"
+
+    line.setText("#ff000080")
+    line.editingFinished.emit()
+    params = window.document.graph.nodes[node.id].params
+    assert params["color"] == "#ff000080"
+    output = node_module.process_node("color", {}, params, node_module.EvalContext(1, 1))["output"].array
+    np.testing.assert_allclose(output[0, 0, :3], [1.0, 0.0, 0.0], atol=1e-6)
+    assert output[0, 0, 3] == pytest.approx(0x80 / 255.0, abs=1e-6)
+    assert line.text() == "#ff000080"
+
+    window.document.undo()
+    assert window.document.graph.nodes[node.id].params["color"] == "#808080"
+    assert line.text() == "#808080"
+
+
 def test_the_properties_panel_shows_every_parameter_including_the_hidden_ones(compositor):
     window, _settings = compositor
     window.canvas.select(window.document.add_node("shape", 200, 300).id)

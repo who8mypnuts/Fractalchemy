@@ -588,7 +588,8 @@ _DEFINITIONS: tuple[NodeKind, ...] = (
                 SocketSpec("mask", "Mask", SocketType.MASK, False))),
     _image_node("drop_shadow", "Drop Shadow", "Composite", (
         _f("offset_x", "Offset X", -500, 500, 20, step=1), _f("offset_y", "Offset Y", -500, 500, 20, step=1),
-        _f("blur", "Blur", 0, 100, 12, step=0.25), _f("opacity", "Opacity", 0, 1, 0.6)),
+        _f("blur", "Blur", 0, 100, 12, step=0.25), _f("opacity", "Opacity", 0, 1, 0.6),
+        _c("color", "Colour", "#000000")),
         inputs=(IMAGE_IN, SocketSpec("mask", "Mask", SocketType.MASK, False))),
     _image_node("stroke", "Stroke", "Composite", (
         _i("width", "Width", 0, 100, 4), _c("color", "Colour", "#ffffff")),
@@ -701,11 +702,14 @@ def parse_colour(value: Any, fallback: str = "#000000") -> str:
 
 
 def _colour(value: Any, fallback: str = "#000000") -> np.ndarray:
-    """A hex / sequence colour as a float32 RGBA vector."""
-    text = _normalise_colour(value, fallback)[1:]
-    if len(text) == 6:
-        text += "ff"
-    return np.array([int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4, 6)], dtype=np.float32)
+    """A display-coded hex / sequence colour decoded once to a linear float32 RGBA vector.
+
+    Colour parameters stay stored and displayed as ``#rrggbb`` / ``#rrggbbaa`` sRGB hex; every pixel
+    processor consumes them through this helper, which delegates to the shared `decode_colour_param`
+    (RGB gets the sRGB EOTF, alpha is left untouched).  A colour value arriving on a socket is already
+    linear and must go through `to_colour` instead, never through this decoder.
+    """
+    return decode_colour_param(value, fallback)
 
 
 NODE_KINDS: dict[str, NodeKind] = {kind.key: kind for kind in _DEFINITIONS}
@@ -966,6 +970,21 @@ def vector_value(array: np.ndarray) -> Value:
 def colour_value(rgba: np.ndarray) -> Value:
     """A constant-colour value."""
     return Value(SocketType.COLOR, np.asarray(rgba, dtype=np.float32))
+
+
+def to_colour(value: Value | None, default: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)) -> np.ndarray:
+    """Coerce a colour value into a linear float32 RGBA vector without re-applying any transfer.
+
+    A colour-typed socket already carries linear RGBA components.  Unlike `_colour`, which decodes a
+    stored display-coded parameter, this conversion leaves the components untouched so a socket value
+    is never double-decoded; a raw length-4 sequence is likewise treated as already-linear components.
+    """
+    if value is None:
+        return np.asarray(default, dtype=np.float32).copy()
+    array = np.asarray(value.array if isinstance(value, Value) else value, dtype=np.float32)
+    if array.shape != (4,):
+        array = np.asarray(default, dtype=np.float32) if array.size != 4 else array.reshape(4)
+    return array.astype(np.float32, copy=True)
 
 
 Processor = Callable[[dict[str, Any], dict[str, Any], EvalContext], dict[str, Value]]
@@ -2921,6 +2940,7 @@ def _light_wrap(inputs, params, context):
 
 @_processor("drop_shadow")
 def _drop_shadow(inputs, params, context):
+    """Composite the image over a shadow filled with the linearised shadow colour (default black)."""
     domain = resolve_domain("drop_shadow", inputs, context)
     image = to_image(inputs.get("input"), context, domain, fit=True)
     if inputs.get("mask") is not None:
@@ -2930,7 +2950,8 @@ def _drop_shadow(inputs, params, context):
     dx, dy = float(params.get("offset_x", 20.0)), float(params.get("offset_y", 20.0))
     shadow_alpha = _blur_plane(_shift(matte, dx, dy, order=1), max(1e-4, float(params.get("blur", 12.0)) / 3.0))
     shadow_alpha = np.clip(shadow_alpha, 0.0, 1.0) * float(params.get("opacity", 0.6))
-    shadow = np.zeros_like(image)
+    shadow = np.empty_like(image)
+    shadow[..., :3] = _colour(params.get("color", "#000000"))[:3]
     shadow[..., 3] = shadow_alpha
     return {"output": image_value(_over(image, shadow))}
 
@@ -2951,7 +2972,7 @@ def _stroke(inputs, params, context):
         matte = image[..., 3]
     width = max(1, int(params.get("width", 4)))
     ring = np.clip(ndimage.maximum_filter(matte, size=2 * width + 1, mode="nearest") - matte, 0.0, 1.0)
-    colour = decode_colour_param(params.get("color", "#ffffff"))[:3]
+    colour = _colour(params.get("color", "#ffffff"))[:3]
     ring_image = np.empty_like(image)
     ring_image[..., :3] = colour
     ring_image[..., 3] = ring
@@ -3170,8 +3191,11 @@ def _solid(context: EvalContext, colour: np.ndarray) -> np.ndarray:
 
 @_processor("color")
 def _color(inputs, params, context):
-    colour = _colour(params.get("color", "#808080"))
-    colour[3] = float(params.get("alpha", 1.0))
+    """A constant linear colour; an explicit ``#rrggbbaa`` alpha overrides the separate alpha parameter."""
+    raw = params.get("color", "#808080")
+    colour = _colour(raw)
+    if len(_normalise_colour(raw, "#808080")) == 7:
+        colour[3] = float(params.get("alpha", 1.0))
     return {"output": image_value(_solid(context, colour))}
 
 
@@ -3586,5 +3610,5 @@ __all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "MAX_IMAGE_DIMENSION"
            "domain_policy", "domain_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
            "Value", "EvalContext", "default_params", "process", "process_node", "resolve_domain", "image_value",
            "mask_value",
-           "scalar_value", "depth_value", "vector_value", "colour_value", "to_image", "to_mask", "to_scalar",
-           "to_vector", "parse_colour", "REC709", "BLEND_MODES"]
+           "scalar_value", "depth_value", "vector_value", "colour_value", "to_colour", "to_image", "to_mask",
+           "to_scalar", "to_vector", "parse_colour", "REC709", "BLEND_MODES"]

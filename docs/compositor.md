@@ -81,6 +81,16 @@ edges:
 | Display | linear → display through the display-transform registry (`colour.py`, initial `"srgb"` / *Standard sRGB*), quantised to 8-bit for the viewer only |
 | Save EXR | scene-linear float via `save_linear_image` (32-bit float by default, explicit 16-bit half), associated alpha when transparent; HDR preserved |
 | Save LDR | linear → display uint16 through the display-transform registry, then the renderer's shared `save_image` writer |
+| Colour parameters | stored and displayed as display-coded `#rrggbb` / `#rrggbbaa` sRGB hex; decoded once to linear at consumption through the shared sRGB EOTF (`colour.decode_colour_param`, RGB linearised, alpha untouched) |
+
+Colour parameters keep their human-readable hex storage and editor round-trip. Every colour-consuming processor
+decodes the hex once with the shared sRGB transfer function, so `#808080` becomes linear RGB `≈0.2158605`
+(`#000000` stays 0 and `#ffffff` stays 1; `#rrggbbaa` alpha is preserved by the colour node). Existing graphs
+therefore intentionally render darker for display-coded mid-tones; white and black endpoints are unchanged.
+Colour socket values already carry linear RGBA components and `to_colour` returns them without another transfer
+(`colour_value` / `to_colour` are not decoded a second time). `color_space` remains an explicit `sRGB → linear` /
+`Linear → sRGB` image conversion using the same shared helpers — it is never inserted automatically and is not
+double-applied to colour parameters.
 
 The graph itself (`CompositorGraph`) is plain Python: nodes with positions and parameters, **typed** links carrying a
 source socket and a target socket key, validation (exactly one Input, at least one Output, every required input
@@ -247,7 +257,8 @@ order is preserved), `key_mix`, `texture_overlay`, `light_wrap`, `drop_shadow`, 
 the ring as source over the image; `dissolve` interpolates premultiplied RGBA and safely unpremultiplies;
 `difference` keeps its absolute straight channel difference × gain with the first input's alpha and zeroes unsafe
 RGB; `light_wrap` adds the shared premultiplied blurred background weighted by inverse foreground alpha;
-`drop_shadow` composites the image over a black shadow whose alpha is the shifted/blurred matte × opacity;
+`drop_shadow` composites the image over a shadow filled with its linearised `color` parameter (default
+`#000000` black) whose alpha is the shifted/blurred matte × opacity;
 `premultiplied_merge` remains the explicit pointwise premultiply operation (`RGB × alpha`, alpha unchanged — no
 double premultiply; its declared background socket and `factor` stay for graph compatibility), and the pointwise
 `premultiply` / `unpremultiply` nodes call the shared helpers directly.

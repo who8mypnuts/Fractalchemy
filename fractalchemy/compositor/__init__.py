@@ -21,8 +21,8 @@ from .images import ImageLoadError, LoadedImage, load_image
 from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEND_MODES, DOMAIN_POLICIES,
                     DOMAIN_POLICY_KINDS, MAX_IMAGE_DIMENSION, DomainPolicy, EvalContext, NODE_KINDS, NodeKind,
                     ParamSpec, SocketSpec,
-                    SocketType, Value, alpha_category, alpha_coverage_problems, default_params,
-                    domain_coverage_problems, domain_policy, process, process_node, resolve_domain)
+                    SocketType, Value, alpha_category, alpha_coverage_problems, colour_value, default_params,
+                    domain_coverage_problems, domain_policy, process, process_node, resolve_domain, to_colour)
 
 __all__ = [
     "CompositorDocument",
@@ -62,6 +62,8 @@ __all__ = [
     "SocketSpec",
     "SocketType",
     "Value",
+    "colour_value",
+    "to_colour",
     "default_params",
     "process",
     "process_node",
