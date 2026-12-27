@@ -34,8 +34,9 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   per side keep the socket centred, so simple graphs look exactly as before.
 * **Output** — one or more per graph. *Add Viewer* adds another Output (connected to the selected node when it has
   an image output); the last remaining one cannot be deleted. Every Output is evaluated in one pass and draws its
-  own composite fitted to its cell; the selected Output is the **active viewer**, named in the facts panel and
-  written by *Save*. An unwired Output shows nothing.
+  own composite at its actual dimensions, scaled only to fit its cell; the selected Output is the **active viewer**,
+  whose actual `W × H` the facts panel and status bar report and whose raw composite *Save* writes. Different
+  Outputs may legitimately have different dimensions. An unwired Output shows nothing.
 * **Adding** — `Shift+A`, *Add ▾*, double-click empty canvas and right-click → *Add node…* all open the same
   searchable popup at the pointer. With an empty query it is grouped under its categories in a Blender-style order
   (Source, Colour, Filter, Transform, Channels, Mask, Composite, Utility), alphabetical inside each group; the bold
@@ -147,6 +148,16 @@ RGB never bleeds and the context never overrides the output shape. Scalar-only u
 `switch` / `switch_data` never fall back to another wired branch, returning a transparent / zero default at the
 context resolution with a diagnostic when the selected socket is missing. Same-size graphs keep their exact values;
 masks remain 2-D (no trailing channel axis).
+
+The evaluator, viewers, facts and save honour actual output dimensions (WP3-6): `evaluate`, `evaluate_all` and
+`GraphEvaluator.viewer_image` return each Output's upstream array at its own `(H, W, 4)` shape without coercing it to
+the source context, so `crop`, `resize`, `reformat`, `rotate90`, `tile` and `border_extend` dimensions survive through
+evaluation; separate Outputs may have different sizes in one graph, and an unwired Output still yields `None`. The
+window paints each viewer at its own dimensions (preview scaling only to fit the node cell), shows the active
+viewer's actual `W × H` in the Composite facts and status bar, and saves that active viewer's raw composite so PNG and
+EXR files carry the evaluated dimensions. The recipe text format is unchanged and makes no single-source-dimension
+claim. Canvas QImage creation handles non-contiguous arrays, extreme aspect ratios and empty arrays safely (empty
+returns a null QImage and paints as "No input").
 
 ## Image contract and alpha
 

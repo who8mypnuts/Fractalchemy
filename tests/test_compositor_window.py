@@ -1,5 +1,6 @@
 """The Compositor's Qt side: the painted graph, the window, saving, persistence and the render-window buttons."""
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -40,6 +41,7 @@ from fractalchemy.ui.three_d.document import Scene3DDocument
 from fractalchemy.ui.three_d.render_window import SolidOutcome, SolidRenderWindow
 from fractalchemy.scene3d.model import Scene3D
 from fractalchemy.themes import catalog
+from fractalchemy.widgets.images import rgba_to_qimage
 from fractalchemy.widgets.theming import theme_color, theme_manager
 from tests.conftest import mouse_drag, mouse_move, mouse_press, mouse_release, spin
 from tests.test_compositor_colour import old_to_display_uint16
@@ -1445,3 +1447,132 @@ def _right_drag(canvas, start, end, modifiers=None) -> None:
     mouse_move(canvas, start + (end - start) * 0.5, button, modifiers)
     mouse_move(canvas, end, button, modifiers)
     mouse_release(canvas, end, button, modifiers)
+
+
+# --- WP3-6: evaluator, viewers, facts and save honour actual output dimensions ---------------------------------
+def test_window_canvas_facts_status_and_save_use_composite_dimensions(compositor, monkeypatch, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    input_node = graph.input_node()
+    resize = window.document.add_node("resize", 220, 100, {"width": 16, "height": 6, "filter": "Bilinear"})
+    window.document.connect(input_node.id, resize.id, "output", "input")
+    window.document.connect(resize.id, graph.viewer_node().id, "output", "input")
+    _evaluate_now(window)
+
+    assert window.composite is not None and window.composite.shape == (6, 16, 4)
+    active = window.active_viewer()
+    preview = window.canvas.viewer_image(active.id)
+    assert preview is not None and not preview.isNull()
+    assert (preview.width(), preview.height()) == (16, 6)
+    facts = window.panel.composite_facts.text()
+    assert re.search(r"16\s*[×x]\s*6", facts)
+    assert re.search(r"12\s*[×x]\s*8", facts) is None
+    status = window.statusBar().currentMessage()
+    assert re.search(r"16\s*[×x]\s*6", status)
+
+    for name in ("resized.png", "resized.exr"):
+        target = tmp_path / name
+        monkeypatch.setattr(window_module, "CompositorSaveDialog",
+                            lambda _default, _parent=None, t=target:
+                            _StubSaveDialog(t, SaveOptions(depth=16)))
+        window.save_as()
+        assert target.exists() and target.stat().st_size > 0
+    assert read_png16(tmp_path / "resized.png").shape[:2] == (6, 16)
+    planes = read_exr_planes(tmp_path / "resized.exr")
+    assert planes and all(plane.shape == (6, 16) for plane in planes.values())
+
+
+def test_multiple_viewers_facts_and_canvas_report_each_active_viewer_dimensions(compositor, tmp_path):
+    window, _settings = compositor
+    window.open_with_path(_png8(tmp_path / "source.png", (90, 120, 150, 255), size=(12, 8)))
+    graph = window.document.graph
+    input_node = graph.input_node()
+    direct = graph.viewer_node()
+    resize = window.document.add_node("resize", 220, 100, {"width": 6, "height": 4, "filter": "Bilinear"})
+    resized = window.document.add_node("viewer", 520, 260)
+    window.document.connect(input_node.id, resize.id, "output", "input")
+    window.document.connect(resize.id, resized.id, "output", "input")
+    _evaluate_now(window)
+
+    assert window._composites[direct.id].shape == (8, 12, 4)
+    assert window._composites[resized.id].shape == (4, 6, 4)
+    window.canvas.select(direct.id)
+    facts_direct = window.panel.composite_facts.text()
+    assert re.search(r"12\s*[×x]\s*8", facts_direct)
+    direct_preview = window.canvas.viewer_image(direct.id)
+    assert (direct_preview.width(), direct_preview.height()) == (12, 8)
+
+    window.canvas.select(resized.id)
+    facts_resized = window.panel.composite_facts.text()
+    assert re.search(r"6\s*[×x]\s*4", facts_resized)
+    assert re.search(r"12\s*[×x]\s*8", facts_resized) is None
+    assert "2 viewers" in facts_resized
+    resized_preview = window.canvas.viewer_image(resized.id)
+    assert (resized_preview.width(), resized_preview.height()) == (6, 4)
+
+
+def test_save_uses_active_viewer_composite_not_other_viewer(compositor, monkeypatch, tmp_path):
+    window, _settings = compositor
+    window.open_with_path(_png8(tmp_path / "source.png", (70, 140, 210, 255), size=(12, 8)))
+    graph = window.document.graph
+    input_node = graph.input_node()
+    primary = graph.viewer_node()
+    resize = window.document.add_node("resize", 220, 100, {"width": 6, "height": 4, "filter": "Bilinear"})
+    other = window.document.add_node("viewer", 520, 260)
+    window.document.connect(input_node.id, resize.id, "output", "input")
+    window.document.connect(resize.id, other.id, "output", "input")
+    _evaluate_now(window)
+    assert window._composites[primary.id].shape == (8, 12, 4)
+    assert window._composites[other.id].shape == (4, 6, 4)
+
+    real_save = window_module.save_composite
+    composites: list[np.ndarray] = []
+
+    def recording_save(composite, path, fmt, options, text, display_transform="srgb"):
+        composites.append(composite)
+        return real_save(composite, path, fmt, options, text, display_transform)
+
+    monkeypatch.setattr(window_module, "save_composite", recording_save)
+    window.canvas.select(primary.id)
+    assert window.composite is window._composites[primary.id]
+    first = tmp_path / "primary.png"
+    window._write(first, format_for_path(first), SaveOptions(depth=16))
+    assert composites[-1] is window._composites[primary.id]
+    assert read_png16(first).shape[:2] == (8, 12)
+
+    window.canvas.select(other.id)
+    assert window.composite is window._composites[other.id]
+    second = tmp_path / "other.png"
+    window._write(second, format_for_path(second), SaveOptions(depth=16))
+    assert composites[-1] is window._composites[other.id]
+    assert read_png16(second).shape[:2] == (4, 6)
+
+
+def test_canvas_thumbnail_handles_extreme_aspect_and_empty_safely(compositor):
+    window, _settings = compositor
+    wide = np.zeros((1, 1000, 4), dtype=np.uint8)
+    wide[..., :3] = (255, 0, 0)
+    tall = np.zeros((1000, 1, 4), dtype=np.uint8)
+    tall[..., :3] = (0, 255, 0)
+    wide_image = rgba_to_qimage(wide)
+    tall_image = rgba_to_qimage(tall)
+    assert not wide_image.isNull() and (wide_image.width(), wide_image.height()) == (1000, 1)
+    assert not tall_image.isNull() and (tall_image.width(), tall_image.height()) == (1, 1000)
+
+    base = np.zeros((4, 10, 4), dtype=np.uint8)
+    base[..., 3] = 255
+    non_contiguous = base[:, ::2, :]
+    assert not non_contiguous.flags["C_CONTIGUOUS"]
+    sliced = rgba_to_qimage(non_contiguous)
+    assert not sliced.isNull() and (sliced.width(), sliced.height()) == (5, 4)
+
+    empty = rgba_to_qimage(np.zeros((0, 0, 4), dtype=np.uint8))
+    assert empty.isNull()
+
+    viewer = window.document.graph.viewer_node()
+    for image in (wide_image, tall_image, empty):
+        window.canvas.set_viewer_image(image, viewer.id)
+        grabbed = window.canvas.grab()
+        assert grabbed is not None and not grabbed.isNull()

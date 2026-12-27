@@ -9,6 +9,8 @@ context.  WP3-3..WP3-7 build on these seams to remove implicit stretching to the
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -18,7 +20,7 @@ import fractalchemy.compositor as compositor
 from fractalchemy.compositor import images as compositor_images
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.alpha import premultiply, unpremultiply
-from fractalchemy.compositor.evaluate import GraphEvaluator, evaluate_all
+from fractalchemy.compositor.evaluate import GraphEvaluator, evaluate, evaluate_all, recipe
 from fractalchemy.compositor.graph import CompositorGraph
 from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, MAX_IMAGE_DIMENSION, NODE_KINDS, DomainPolicy,
                                            EvalContext, SocketType, _fit_shape, _resized, colour_value,
@@ -1363,3 +1365,124 @@ def test_same_size_combine_values_unchanged_by_domain_refactor():
     over = eval_processor("alpha_over", {"fg": image_value(fg), "bg": image_value(bg)}, {"factor": 1.0}, context)["output"]
     expected_over = _solid_rgba((0.5, 0.0, 0.5), 1.0, shape)
     np.testing.assert_allclose(over, expected_over, rtol=1e-5, atol=1e-6)
+
+
+# --- WP3-6: evaluator, viewers, facts and save honour actual output dimensions ---------------------------------
+def _resize_graph(width: int, height: int, source_shape=(8, 12)):
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    viewer = graph.viewer_node()
+    resize = graph.add_node("resize", 220, 100, {"width": width, "height": height, "filter": "Bilinear"})
+    graph.connect(input_node.id, resize.id, "output", "input")
+    graph.connect(resize.id, viewer.id, "output", "input")
+    return graph, input_node, resize, viewer
+
+
+def test_evaluate_and_evaluate_all_preserve_explicit_dimensions():
+    source = _unique_source(8, 12)
+    resize_graph, _input_node, resize, viewer = _resize_graph(16, 12)
+    expected_resize = eval_processor("resize", {"input": image_value(source)},
+                                     {"width": 16, "height": 12, "filter": "Bilinear"})["output"]
+
+    resized = evaluate(resize_graph, source)
+    assert resized is not None and resized.shape == (12, 16, 4) and resized.dtype == np.float32
+    np.testing.assert_allclose(resized, expected_resize, rtol=1e-5, atol=1e-5)
+    all_resized = evaluate_all(resize_graph, source)
+    assert set(all_resized) == {viewer.id}
+    assert all_resized[viewer.id].shape == (12, 16, 4)
+    np.testing.assert_array_equal(all_resized[viewer.id], resized)
+    evaluator = GraphEvaluator(resize_graph, source)
+    assert evaluator.node_outputs(resize.id)["output"].array.shape == (12, 16, 4)
+    assert evaluator.viewer_image(viewer.id).shape == (12, 16, 4)
+    np.testing.assert_array_equal(evaluator.viewer_image(viewer.id), resized)
+
+    crop_graph = CompositorGraph.default()
+    input_node = crop_graph.input_node()
+    crop_viewer = crop_graph.viewer_node()
+    crop = crop_graph.add_node("crop", 220, 100, {"x": 0.5, "width": 0.5})
+    crop_graph.connect(input_node.id, crop.id, "output", "input")
+    crop_graph.connect(crop.id, crop_viewer.id, "output", "input")
+    expected_crop = eval_processor("crop", {"input": image_value(source)}, {"x": 0.5, "width": 0.5})["output"]
+    assert expected_crop.shape == (8, 6, 4)
+    cropped = evaluate(crop_graph, source)
+    assert cropped.shape == (8, 6, 4) and cropped.dtype == np.float32
+    np.testing.assert_allclose(cropped, expected_crop, rtol=1e-5, atol=1e-5)
+    all_cropped = evaluate_all(crop_graph, source)
+    assert all_cropped[crop_viewer.id].shape == (8, 6, 4)
+    np.testing.assert_array_equal(all_cropped[crop_viewer.id], cropped)
+    crop_evaluator = GraphEvaluator(crop_graph, source)
+    assert crop_evaluator.viewer_image(crop_viewer.id).shape == (8, 6, 4)
+
+    # An unwired Output still returns None through every evaluation entry point.
+    unwired = crop_graph.add_node("viewer", 520, 260)
+    unwired_evaluator = GraphEvaluator(crop_graph, source)
+    assert unwired_evaluator.viewer_image(unwired.id) is None
+    assert evaluate_all(crop_graph, source)[unwired.id] is None
+
+
+def test_multiple_viewers_may_have_different_dimensions():
+    source = _unique_source(8, 12)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    direct_viewer = graph.viewer_node()                      # wired straight to the input: (8, 12, 4)
+    resize = graph.add_node("resize", 220, 100, {"width": 6, "height": 4, "filter": "Bilinear"})
+    resized_viewer = graph.add_node("viewer", 520, 260)
+    graph.connect(input_node.id, resize.id, "output", "input")
+    graph.connect(resize.id, resized_viewer.id, "output", "input")
+
+    images = evaluate_all(graph, source)
+    assert set(images) == {direct_viewer.id, resized_viewer.id}
+    assert images[direct_viewer.id].shape == (8, 12, 4)
+    np.testing.assert_array_equal(images[direct_viewer.id], source)
+    assert images[resized_viewer.id].shape == (4, 6, 4)
+    expected_resize = eval_processor("resize", {"input": image_value(source)},
+                                     {"width": 6, "height": 4, "filter": "Bilinear"})["output"]
+    np.testing.assert_allclose(images[resized_viewer.id], expected_resize, rtol=1e-5, atol=1e-5)
+
+    evaluator = GraphEvaluator(graph, source)
+    assert evaluator.viewer_image(direct_viewer.id).shape == (8, 12, 4)
+    assert evaluator.viewer_image(resized_viewer.id).shape == (4, 6, 4)
+    np.testing.assert_array_equal(evaluator.viewer_image(direct_viewer.id), source)
+    np.testing.assert_allclose(evaluator.viewer_image(resized_viewer.id), expected_resize, rtol=1e-5, atol=1e-5)
+
+    # The recipe format stays unchanged: it counts viewers and never claims one source raster for all.
+    text = recipe(graph, "/renders/source.png")
+    assert text.startswith("Fractalchemy compositor recipe\n")
+    assert "source: /renders/source.png" in text
+    assert "viewers: 2" in text
+    assert "Resize" in text and "width=6" in text and "height=4" in text
+    assert "12 × 8" not in text and "12x8" not in text and "source dimension" not in text.lower()
+
+
+def test_recipe_and_evaluate_all_keep_actual_shapes(monkeypatch):
+    source = _unique_source(8, 12)
+    graph, _input_node, _resize, viewer = _resize_graph(16, 6)
+    images = evaluate_all(graph, source)
+    assert images[viewer.id].shape == (6, 16, 4)
+
+    # Recipe text contains node parameters only; it has no single source-dimension claim.
+    text = recipe(graph)
+    assert "source:" not in text
+    assert "Resize" in text and "width=16" in text and "height=6" in text
+    assert "8 × 12" not in text and "12 × 8" not in text
+
+    # evaluate.py never coerces a viewer image back to the source context resolution.
+    evaluate_source = Path(node_module.__file__).with_name("evaluate.py").read_text(encoding="utf-8")
+    assert "to_image(value, self.context)" not in evaluate_source
+    assert "to_image(" not in evaluate_source
+
+    # A direct input -> viewer fetch must not call nodes.to_image with just (value, context).
+    calls = []
+    real_to_image = node_module.to_image
+
+    def spy_to_image(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_to_image(*args, **kwargs)
+
+    monkeypatch.setattr(node_module, "to_image", spy_to_image)
+    direct_graph = CompositorGraph.default()
+    direct_viewer = direct_graph.viewer_node()
+    direct = GraphEvaluator(direct_graph, source).viewer_image(direct_viewer.id)
+    assert direct.shape == (8, 12, 4)
+    np.testing.assert_array_equal(direct, source)
+    assert not calls

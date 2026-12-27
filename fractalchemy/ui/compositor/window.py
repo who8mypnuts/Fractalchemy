@@ -308,7 +308,8 @@ class CompositorWindow(QMainWindow):
         self._show_facts()
         self._refresh_actions()
         if self.composite is not None:
-            self.statusBar().showMessage(f"Composite {self.image.size_text}", 4000)
+            height, width = self.composite.shape[:2]
+            self.statusBar().showMessage(f"Composite {width} × {height}", 4000)
 
     def active_viewer(self):
         """The Output node whose composite is shown and saved."""

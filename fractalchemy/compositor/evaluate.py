@@ -2,10 +2,12 @@
 
 `evaluate` runs the graph on one `(H, W, 4)` linear straight-alpha float32 image and returns the
 primary viewer's input (or `None` when it is unwired); `evaluate_all` returns every viewer's image.
-Evaluation is *pull* based: a viewer asks its upstream sockets for values, each node runs at most once
-per evaluation frame, and every port is memoised by ``(node_id, socket_key)``.  `linear_to_srgb` and
-`to_display_uint16` are the display / save edge; `recipe` produces the plain-text grading note that is
-embedded in every saved composite.
+Each viewer keeps its input's actual output dimensions (explicit Resize / Crop / Reformat / Rotate90 /
+Tile / BorderExtend results are never stretched back to the source), and different viewers may have
+different dimensions.  Evaluation is *pull* based: a viewer asks its upstream sockets for values, each
+node runs at most once per evaluation frame, and every port is memoised by ``(node_id, socket_key)``.
+`linear_to_srgb` and `to_display_uint16` are the display / save edge; `recipe` produces the plain-text
+grading note that is embedded in every saved composite.
 """
 
 from __future__ import annotations
@@ -16,7 +18,45 @@ import numpy as np
 
 from .colour import linear_to_srgb, to_display_rgba8, to_display_uint16
 from .graph import CompositorGraph
-from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node, to_image
+from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node
+
+
+def _rgba_plane(plane: np.ndarray) -> np.ndarray:
+    """A 2-D scalar field as opaque grey RGBA, keeping its own spatial shape."""
+    plane = np.ascontiguousarray(plane, dtype=np.float32)
+    if plane.ndim != 2:
+        plane = np.atleast_2d(plane)
+    return np.ascontiguousarray(np.stack([plane, plane, plane, np.ones_like(plane)], axis=-1))
+
+
+def _viewer_rgba(value: Value) -> np.ndarray:
+    """Convert a socket value to an `(H, W, 4)` image at the socket's own dimensions.
+
+    Unlike the node-input coercion, this never fits the value to the source context: an explicit
+    Resize / Crop / Reformat / Rotate90 / Tile / BorderExtend output keeps its actual rasters.
+    """
+    array = np.asarray(value.array, dtype=np.float32)
+    if value.type is SocketType.IMAGE:
+        if array.ndim == 3 and array.shape[2] == 4:
+            return np.ascontiguousarray(array)
+        if array.ndim == 3 and array.shape[2] > 4:
+            return np.ascontiguousarray(array[..., :4])
+        if array.ndim == 3 and array.shape[2] == 3:
+            alpha = np.ones(array.shape[:2], dtype=np.float32)
+            return np.ascontiguousarray(np.concatenate([array, alpha[..., None]], axis=-1))
+        if array.ndim == 3 and array.shape[2] == 1:
+            return _rgba_plane(array[..., 0])
+        return _rgba_plane(array if array.ndim <= 2 else array[..., 0])
+    if value.type is SocketType.COLOR:
+        rgba = array.reshape(4) if array.size == 4 else np.pad(array.ravel()[:3], (0, 1), constant_values=1.0)
+        return np.ascontiguousarray(np.broadcast_to(rgba, (1, 1, 4)).copy())
+    if value.type is SocketType.VECTOR and array.ndim == 3:
+        return _rgba_plane(np.sqrt(np.sum(array[..., :3] ** 2, axis=-1)).astype(np.float32))
+    if array.ndim == 3:
+        array = array[..., 0]
+    if array.ndim == 0:
+        array = np.full((1, 1), float(array.item()), dtype=np.float32)
+    return _rgba_plane(array)
 
 
 class GraphEvaluator:
@@ -70,7 +110,7 @@ class GraphEvaluator:
         value = self.output(link.source, link.source_socket)
         if value is None:
             return None
-        return to_image(value, self.context)
+        return _viewer_rgba(value)
 
     # --- internals -----------------------------------------------------------------------------------------
     def _compute(self, node) -> dict[str, Value]:
