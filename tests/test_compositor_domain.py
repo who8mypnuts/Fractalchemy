@@ -22,9 +22,9 @@ from fractalchemy.compositor.evaluate import GraphEvaluator, evaluate_all
 from fractalchemy.compositor.graph import CompositorGraph
 from fractalchemy.compositor.nodes import (DOMAIN_POLICIES, MAX_IMAGE_DIMENSION, NODE_KINDS, DomainPolicy,
                                            EvalContext, SocketType, _fit_shape, _resized, colour_value,
-                                           default_params, domain_policy, image_value, mask_value, process_node,
-                                           resolve_domain, scalar_value, to_image, to_mask, to_scalar, to_vector,
-                                           vector_value)
+                                           default_params, depth_value, domain_policy, image_value, mask_value,
+                                           process_node, resolve_domain, scalar_value, to_image, to_mask, to_scalar,
+                                           to_vector, vector_value)
 
 # The pinned family sets (plans/compositor-tests.md, WP3-1).
 GENERATOR_KINDS = frozenset({
@@ -940,3 +940,426 @@ def test_noise_determinism_unaffected_by_reference_resolution():
     mask_b = eval_processor("noise_mask", {}, mask_params, context)["output"]
     assert mask_a.shape == (8, 8) and mask_a.dtype == np.float32
     np.testing.assert_array_equal(mask_a, mask_b)
+
+
+# --- WP3-5: combine policies and auxiliary-input resampling ------------------------------------------------------
+def _solid_rgba(rgb, alpha, shape):
+    image = np.empty((shape[0], shape[1], 4), dtype=np.float32)
+    image[..., :3] = rgb
+    image[..., 3] = alpha
+    return image
+
+
+def _solid_plane(value, shape):
+    return np.full((shape[0], shape[1]), value, dtype=np.float32)
+
+
+def _combine_value(socket_type, shape, index):
+    """A deterministic typed value for one combine test socket."""
+    height, width = shape
+    if socket_type is SocketType.IMAGE:
+        colours = ((0.8, 0.2, 0.1), (0.1, 0.7, 0.3), (0.2, 0.3, 0.9), (0.7, 0.6, 0.2))
+        rgb = colours[index % len(colours)]
+        return image_value(_solid_rgba(rgb, 0.5 + 0.1 * (index % 4), shape))
+    if socket_type is SocketType.MASK:
+        return mask_value(_solid_plane(0.2 + 0.1 * (index % 5), shape))
+    if socket_type is SocketType.SCALAR:
+        return scalar_value(_solid_plane(0.15 + 0.1 * (index % 5), shape))
+    if socket_type is SocketType.DEPTH:
+        return depth_value(_solid_plane(1.0 + index, shape))
+    if socket_type is SocketType.VECTOR:
+        vector = np.empty((height, width, 2), dtype=np.float32)
+        vector[..., 0] = 0.25
+        vector[..., 1] = 0.5
+        return vector_value(vector)
+    if socket_type is SocketType.COLOR:
+        return colour_value(np.array([0.4, 0.5, 0.6, 1.0], dtype=np.float32))
+    raise AssertionError(f"unexpected combine socket type {socket_type}")
+
+
+def _combine_inputs(kind: str, domain_shape=(5, 7), aux_shape=(3, 4)):
+    spec = NODE_KINDS[kind]
+    declared = domain_policy(kind).domain_input
+    inputs = {}
+    for index, socket in enumerate(spec.inputs):
+        shape = domain_shape if socket.key == declared else aux_shape
+        if kind in ("switch", "switch_data"):
+            shape = domain_shape if socket.key == "input1" else aux_shape
+        inputs[socket.key] = _combine_value(socket.type, shape, index)
+    return inputs
+
+
+def test_every_combine_kind_outputs_declared_domain_shape():
+    """Every combine kind keeps its declared domain shape P even with auxiliaries at A and context C."""
+    domain_shape = (5, 7)
+    context_shape = (9, 11)
+    for kind in sorted(COMBINE_KINDS):
+        context = EvalContext(context_shape[1], context_shape[0])   # EvalContext(width, height)
+        inputs = _combine_inputs(kind, domain_shape=domain_shape, aux_shape=(3, 4))
+        outputs = process_node(kind, inputs, default_params(kind), context)
+        assert outputs, kind
+
+        declaration = domain_policy(kind)
+        for socket, value in outputs.items():
+            array = value.array
+            assert array.dtype == np.float32, (kind, socket)
+            if value.type is SocketType.IMAGE:
+                assert array.shape == (domain_shape[0], domain_shape[1], 4), (kind, socket, array.shape)
+            elif value.type in (SocketType.MASK, SocketType.SCALAR, SocketType.DEPTH):
+                assert array.shape == domain_shape, (kind, socket, array.shape)
+            else:
+                raise AssertionError(f"{kind}.{socket} has unexpected output type {value.type}")
+
+        if declaration.fit_aux_inputs:
+            assert not context.diagnostics, (kind, context.diagnostics)
+        elif kind in ("math", "scalar_mix", "compare"):
+            # Mismatched spatial auxiliaries are rejected with a diagnostic, never silently resampled.
+            assert context.diagnostics, kind
+            assert any("scalar utilities" in message for message in context.diagnostics)
+        else:  # switch / switch_data select only the clamped branch (input1 here) and pull no aux
+            assert not context.diagnostics, kind
+
+
+def test_combine_socket_wins_for_key_families():
+    p_shape, a_shape = (5, 7), (3, 4)
+    context = EvalContext(11, 9)
+
+    red = _solid_rgba((1.0, 0.0, 0.0), 0.5, a_shape)
+    blue = _solid_rgba((0.0, 0.0, 1.0), 1.0, p_shape)
+    expected_fg = _alpha_safe_resize_reference(red, p_shape[1], p_shape[0], 1)
+    expected_mix = eval_processor("mix", {"fg": image_value(expected_fg), "bg": image_value(blue)},
+                                  {"factor": 1.0}, context)["output"]
+    mixed = eval_processor("mix", {"fg": image_value(red), "bg": image_value(blue)},
+                           {"factor": 1.0}, context)["output"]
+    assert mixed.shape == (5, 7, 4) and mixed.dtype == np.float32
+    np.testing.assert_allclose(mixed, expected_mix, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(mixed[..., 2], 0.5, rtol=0, atol=1e-5)      # blue bg shows through at 0.5
+    np.testing.assert_allclose(mixed[..., 0], 0.5, rtol=0, atol=1e-5)      # red coverage at fg alpha 0.5
+
+    # Swapping shapes makes the declared background socket win: output follows the smaller bg.
+    red_p = _solid_rgba((1.0, 0.0, 0.0), 0.0, p_shape)     # transparent fg leaves the bg visible
+    blue_a = _solid_rgba((0.0, 0.0, 1.0), 1.0, a_shape)
+    swapped = eval_processor("mix", {"fg": image_value(red_p), "bg": image_value(blue_a)},
+                             {"factor": 1.0}, context)["output"]
+    assert swapped.shape == (3, 4, 4)
+    np.testing.assert_allclose(swapped, blue_a, rtol=1e-5, atol=1e-5)
+
+    # The same socket-wins rule drives alpha_over and Porter-Duff.
+    for kind, params in (("alpha_over", {"factor": 1.0}), ("porter_duff", {"mode": "Over"})):
+        output = eval_processor(kind, {"fg": image_value(red), "bg": image_value(blue)}, params, context)["output"]
+        assert output.shape == (5, 7, 4)
+        np.testing.assert_allclose(output, expected_mix, rtol=1e-5, atol=1e-5)
+        swapped_kind = eval_processor(kind, {"fg": image_value(red_p), "bg": image_value(blue_a)},
+                                      params, context)["output"]
+        assert swapped_kind.shape == (3, 4, 4)
+
+    # texture_overlay: input (background equivalent) owns the domain; texture is resampled alpha-safely.
+    texture = _solid_rgba((0.2, 0.3, 0.4), 0.8, a_shape)
+    base = _solid_rgba((0.5, 0.4, 0.3), 1.0, p_shape)
+    reference_texture = _alpha_safe_resize_reference(texture, p_shape[1], p_shape[0], 1)
+    expected_overlay = eval_processor("texture_overlay",
+                                      {"input": image_value(base), "texture": image_value(reference_texture)},
+                                      {"mode": "Overlay", "factor": 1.0}, context)["output"]
+    overlay = eval_processor("texture_overlay", {"input": image_value(base), "texture": image_value(texture)},
+                             {"mode": "Overlay", "factor": 1.0}, context)["output"]
+    assert overlay.shape == (5, 7, 4)
+    np.testing.assert_allclose(overlay, expected_overlay, rtol=1e-5, atol=1e-5)
+
+    # drop_shadow / stroke: input owns the domain; mask at A is aligned to P.
+    mask_a = np.linspace(0.1, 0.9, a_shape[0] * a_shape[1], dtype=np.float32).reshape(a_shape)
+    mask_p = _fit_shape(mask_a, p_shape[0], p_shape[1])
+    for kind, params in (("drop_shadow", {"offset_x": 1.0, "offset_y": 1.0, "blur": 2.0, "opacity": 0.6}),
+                         ("stroke", {"width": 1, "color": "#ff0000"})):
+        output = eval_processor(kind, {"input": image_value(base), "mask": mask_value(mask_a)}, params, context)["output"]
+        expected = eval_processor(kind, {"input": image_value(base), "mask": mask_value(mask_p)}, params, context)["output"]
+        assert output.shape == (5, 7, 4)
+        np.testing.assert_allclose(output, expected, rtol=1e-5, atol=1e-5)
+
+    # mask_combine: a owns the domain; b is fitted bilinearly and stays 2-D.
+    mask_a_dom = np.linspace(0.0, 1.0, p_shape[0] * p_shape[1], dtype=np.float32).reshape(p_shape)
+    mask_b_aux = np.linspace(1.0, 0.0, a_shape[0] * a_shape[1], dtype=np.float32).reshape(a_shape)
+    combined = eval_processor("mask_combine", {"a": mask_value(mask_a_dom), "b": mask_value(mask_b_aux)},
+                              {"operation": "Union"}, context)["output"]
+    assert combined.ndim == 2 and combined.shape == p_shape
+    np.testing.assert_allclose(combined, np.maximum(mask_a_dom, _fit_shape(mask_b_aux, *p_shape)),
+                               rtol=0, atol=1e-5)
+
+    # combine_rgba: r owns the domain; g/b/a are fitted or broadcast to P.
+    r_domain = np.linspace(0.0, 1.0, p_shape[0] * p_shape[1], dtype=np.float32).reshape(p_shape)
+    g_aux = _solid_plane(0.25, a_shape)
+    b_aux = _solid_plane(0.5, a_shape)
+    a_aux = _solid_plane(0.75, a_shape)
+    packed = eval_processor("combine_rgba", {"r": scalar_value(r_domain), "g": scalar_value(g_aux),
+                                             "b": scalar_value(b_aux), "a": scalar_value(a_aux)}, {}, context)["output"]
+    assert packed.shape == (5, 7, 4)
+    np.testing.assert_allclose(packed[..., 0], r_domain, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(packed[..., 1], 0.25, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(packed[..., 2], 0.5, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(packed[..., 3], 0.75, rtol=1e-5, atol=1e-5)
+
+    g_ramp = np.linspace(0.0, 1.0, a_shape[0] * a_shape[1], dtype=np.float32).reshape(a_shape)
+    packed_ramp = eval_processor("combine_rgb", {"r": scalar_value(r_domain), "g": scalar_value(g_ramp),
+                                                 "b": scalar_value(0.5)}, {}, context)["output"]
+    np.testing.assert_allclose(packed_ramp[..., 1], _fit_shape(g_ramp, *p_shape), rtol=0, atol=1e-5)
+
+
+def test_combine_aux_resample_value_and_hidden_rgb_safety():
+    for kind in ("mix", "alpha_over", "porter_duff"):
+        assert domain_policy(kind).fit_aux_inputs is True
+
+    fringe = _fringe_source(4, 6)                       # A = (4, 6)
+    bg = _solid_rgba((0.0, 0.0, 1.0), 1.0, (8, 12))       # P = (8, 12)
+    context = EvalContext(11, 9)
+    reference_fg = _alpha_safe_resize_reference(fringe, 12, 8, 1)
+    mask = np.linspace(0.2, 1.0, 12, dtype=np.float32).reshape(3, 4)
+    reference_mask = _fit_shape(mask, 8, 12)
+
+    cases = (
+        ("mix", {"blend": "Over", "factor": 1.0}, {"fg": image_value(fringe), "bg": image_value(bg)}),
+        ("alpha_over", {"factor": 1.0}, {"fg": image_value(fringe), "bg": image_value(bg)}),
+        ("porter_duff", {"mode": "Over"}, {"fg": image_value(fringe), "bg": image_value(bg)}),
+        ("mix", {"blend": "Over", "factor": 1.0},
+         {"fg": image_value(fringe), "bg": image_value(bg), "mask": mask_value(mask)}),
+    )
+    for kind, params, inputs in cases:
+        output = eval_processor(kind, inputs, params, context)["output"]
+        expected_inputs = {"fg": image_value(reference_fg), "bg": image_value(bg)}
+        if "mask" in inputs:
+            expected_inputs["mask"] = mask_value(reference_mask)
+        expected = eval_processor(kind, expected_inputs, params, context)["output"]
+        assert output.shape == (8, 12, 4) and output.dtype == np.float32
+        assert np.isfinite(output).all()
+        np.testing.assert_allclose(output, expected, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(output[..., 3], 1.0, rtol=0, atol=1e-5)   # opaque bg throughout
+        assert float(output[..., 1].max()) <= 1e-4                          # hidden green never bleeds
+        transparent = output[..., 3] <= 1e-8
+        if transparent.any():
+            np.testing.assert_array_equal(output[..., :3][transparent], 0.0)
+
+    # fit_aux_inputs=False: a mismatched aux never alters the primary shape and is never resampled.
+    selected = _solid_rgba((0.1, 0.2, 0.3), 1.0, (2, 3))
+    other = _solid_rgba((0.9, 0.8, 0.7), 0.5, (5, 7))
+    switched = eval_processor("switch", {"input1": image_value(selected), "input2": image_value(other)},
+                              {"index": 2}, context)["output"]
+    assert switched.shape == (5, 7, 4) and switched is not None
+    np.testing.assert_array_equal(switched, other)
+    assert not context.diagnostics
+
+    value_p = np.ones((5, 7), dtype=np.float32)
+    value_a = np.full((3, 4), 100.0, dtype=np.float32)
+    math_context = EvalContext(11, 9)
+    added = eval_processor("math", {"input": scalar_value(value_p), "b": scalar_value(value_a)},
+                           {"operation": "Add", "value": 2.0}, math_context)["output"]
+    assert added.shape == (5, 7)
+    np.testing.assert_allclose(added, 3.0, rtol=0, atol=1e-6)               # b ignored; default 2 used
+    assert math_context.diagnostics and "scalar utilities" in math_context.diagnostics[0]
+
+    constant_context = EvalContext(11, 9)
+    constant_math = eval_processor("math", {"input": scalar_value(value_p),
+                                            "b": scalar_value(np.float32(2.0))},
+                                   {"operation": "Add", "value": 1.0}, constant_context)["output"]
+    assert constant_math.shape == (5, 7)
+    np.testing.assert_allclose(constant_math, 3.0, rtol=0, atol=1e-6)
+    assert not constant_context.diagnostics
+
+    compare_context = EvalContext(11, 9)
+    compared = eval_processor("compare", {"input": scalar_value(np.ones((5, 7), np.float32)),
+                                          "b": scalar_value(np.full((3, 4), 99.0, np.float32))},
+                              {"operator": "Greater"}, compare_context)["output"]
+    assert compared.shape == (5, 7) and (compared == 1.0).all()             # b ignored -> compared to 0
+    assert compare_context.diagnostics
+
+    mix_context = EvalContext(11, 9)
+    mixed_scalar = eval_processor("scalar_mix", {"input": scalar_value(np.zeros((5, 7), np.float32)),
+                                                 "b": scalar_value(np.ones((3, 4), np.float32))},
+                                  {"factor": 1.0}, mix_context)["output"]
+    assert mixed_scalar.shape == (5, 7)
+    np.testing.assert_allclose(mixed_scalar, 0.0, rtol=0, atol=1e-6)       # mismatched b rejected
+    assert mix_context.diagnostics
+
+    data_p = np.arange(35, dtype=np.float32).reshape(5, 7)
+    data_a = np.arange(12, dtype=np.float32).reshape(3, 4) + 100.0
+    selected_data = eval_processor("switch_data", {"input1": scalar_value(data_p), "input2": scalar_value(data_a)},
+                                   {"index": 1}, context)["output"]
+    assert selected_data.shape == (5, 7)
+    np.testing.assert_array_equal(selected_data, data_p)
+
+
+def test_combine_missing_domain_socket_falls_back_to_context_with_diagnostic():
+    context = EvalContext(11, 9)                                         # context (9, 11)
+    fg = _fringe_source(5, 7)
+    outputs = eval_processor("mix", {"fg": image_value(fg)}, {"factor": 1.0}, context)
+    assert outputs["output"].shape == (9, 11, 4)
+    assert context.diagnostics and "bg" in context.diagnostics[0]
+    assert "mix" in context.diagnostics[0]
+
+    # combine_rgba missing its declared `r` domain socket also falls back to the context.
+    channel_context = EvalContext(11, 9)
+    packed = eval_processor("combine_rgba", {"g": scalar_value(np.ones((3, 4), np.float32))},
+                            {}, channel_context)["output"]
+    assert packed.shape == (9, 11, 4)
+    assert channel_context.diagnostics and "r" in channel_context.diagnostics[0]
+
+    # switch missing the selected socket never falls back to a wired branch.
+    switch_context = EvalContext(11, 9)
+    wired = _solid_rgba((1.0, 0.0, 0.0), 1.0, (2, 3))
+    switched = eval_processor("switch", {"input1": image_value(wired)}, {"index": 2}, switch_context)["output"]
+    assert switched.shape == (9, 11, 4)
+    np.testing.assert_array_equal(switched, 0.0)
+    assert switch_context.diagnostics and "input2" in switch_context.diagnostics[0]
+
+    data_context = EvalContext(11, 9)
+    switched_data = eval_processor("switch_data", {"input1": scalar_value(np.ones((2, 3), np.float32))},
+                                   {"index": 3}, data_context)["output"]
+    assert switched_data.shape == (9, 11)
+    np.testing.assert_array_equal(switched_data, 0.0)
+    assert data_context.diagnostics and "input3" in data_context.diagnostics[0]
+
+
+def test_switch_output_follows_selected_socket_shape():
+    context = EvalContext(11, 9)
+    input1 = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4) / 10.0
+    input2 = np.arange(5 * 7 * 4, dtype=np.float32).reshape(5, 7, 4) / 100.0
+    input4 = np.arange(4 * 6 * 4, dtype=np.float32).reshape(4, 6, 4) / 100.0
+    inputs = {"input1": image_value(input1), "input2": image_value(input2), "input4": image_value(input4)}
+
+    first = eval_processor("switch", inputs, {"index": 1}, context)["output"]
+    assert first.shape == (2, 3, 4)
+    np.testing.assert_array_equal(first, input1)
+    second = eval_processor("switch", inputs, {"index": 2}, context)["output"]
+    assert second.shape == (5, 7, 4)
+    np.testing.assert_array_equal(second, input2)
+    clamped_low = eval_processor("switch", inputs, {"index": 0}, context)["output"]
+    assert clamped_low.shape == (2, 3, 4)
+    np.testing.assert_array_equal(clamped_low, input1)
+    clamped_high = eval_processor("switch", inputs, {"index": 99}, context)["output"]
+    assert clamped_high.shape == (4, 6, 4)
+    np.testing.assert_array_equal(clamped_high, input4)
+    # The unwired input3 is never pulled or validated when input2 is selected.
+    assert not context.diagnostics
+
+    data1 = np.arange(2 * 3, dtype=np.float32).reshape(2, 3)
+    data2 = np.arange(5 * 7, dtype=np.float32).reshape(5, 7)
+    data4 = np.arange(4 * 6, dtype=np.float32).reshape(4, 6)
+    data_inputs = {"input1": scalar_value(data1), "input2": scalar_value(data2), "input4": scalar_value(data4)}
+    assert eval_processor("switch_data", data_inputs, {"index": 1}, context)["output"].shape == (2, 3)
+    assert eval_processor("switch_data", data_inputs, {"index": 2}, context)["output"].shape == (5, 7)
+    np.testing.assert_array_equal(eval_processor("switch_data", data_inputs, {"index": 0}, context)["output"],
+                                  data1)
+    np.testing.assert_array_equal(eval_processor("switch_data", data_inputs, {"index": 99}, context)["output"],
+                                  data4)
+    assert not context.diagnostics
+
+
+def test_mask_combine_and_channel_combine_align_masks_2d():
+    context = EvalContext(11, 9)
+    p_shape, a_shape = (5, 7), (3, 4)
+    mask_a = np.linspace(0.0, 1.0, p_shape[0] * p_shape[1], dtype=np.float32).reshape(p_shape)
+    mask_b = np.linspace(0.2, 0.8, a_shape[0] * a_shape[1], dtype=np.float32).reshape(a_shape)
+    fitted_b = _fit_shape(mask_b, *p_shape)
+
+    for operation, expected in (
+        ("Union", np.maximum(mask_a, fitted_b)),
+        ("Intersect", np.minimum(mask_a, fitted_b)),
+        ("Subtract", np.clip(mask_a - fitted_b, 0.0, 1.0)),
+        ("Difference", np.abs(mask_a - fitted_b)),
+    ):
+        output = eval_processor("mask_combine", {"a": mask_value(mask_a), "b": mask_value(mask_b)},
+                                {"operation": operation}, context)["output"]
+        assert output.ndim == 2 and output.shape == p_shape and output.dtype == np.float32
+        np.testing.assert_allclose(output, expected, rtol=0, atol=1e-5)
+
+    r = np.linspace(0.0, 1.0, p_shape[0] * p_shape[1], dtype=np.float32).reshape(p_shape)
+    g = np.linspace(1.0, 0.0, a_shape[0] * a_shape[1], dtype=np.float32).reshape(a_shape)
+    b = _solid_plane(0.4, a_shape)
+    a = _solid_plane(0.75, a_shape)
+    packed = eval_processor("combine_rgba", {"r": scalar_value(r), "g": scalar_value(g),
+                                             "b": scalar_value(b), "a": scalar_value(a)}, {}, context)["output"]
+    assert packed.shape == (5, 7, 4)
+    assert packed[..., 0].ndim == 2 and packed[..., 1].shape == p_shape
+    np.testing.assert_allclose(packed[..., 0], r, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(packed[..., 1], _fit_shape(g, *p_shape), rtol=0, atol=1e-5)
+    np.testing.assert_allclose(packed[..., 2], 0.4, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(packed[..., 3], 0.75, rtol=0, atol=1e-5)
+
+    # separate_rgba -> combine_rgba round-trips exact channel data (safe alpha).
+    source = _unique_source(4, 6)
+    separated = eval_processor("separate_rgba", {"input": image_value(source)}, {}, context)
+    rebuilt = eval_processor("combine_rgba", {key: scalar_value(separated[key]) for key in ("r", "g", "b", "a")},
+                             {}, context)["output"]
+    assert rebuilt.shape == source.shape
+    np.testing.assert_allclose(rebuilt, source, rtol=1e-6, atol=1e-6)
+
+
+def test_same_size_combine_values_unchanged_by_domain_refactor():
+    context = EvalContext(6, 4)
+    shape = (4, 6)
+    source = _unique_source(*shape)
+
+    # combine_rgba / combine_rgb keep the exact pointwise channel packing.
+    r = np.linspace(0.0, 1.0, 24, dtype=np.float32).reshape(shape)
+    g = np.linspace(0.2, 0.8, 24, dtype=np.float32).reshape(shape)
+    b = np.full(shape, 0.3, dtype=np.float32)
+    a = np.full(shape, 0.6, dtype=np.float32)
+    packed = eval_processor("combine_rgba", {"r": scalar_value(r), "g": scalar_value(g),
+                                             "b": scalar_value(b), "a": scalar_value(a)}, {}, context)["output"]
+    np.testing.assert_allclose(packed, np.stack([r, g, b, a], axis=-1), rtol=1e-6, atol=1e-6)
+    rgb = eval_processor("combine_rgb", {"r": scalar_value(r), "g": scalar_value(g), "b": scalar_value(b)},
+                         {}, context)["output"]
+    expected_rgb = np.stack([r, g, b, np.ones(shape, np.float32)], axis=-1)
+    np.testing.assert_allclose(rgb, expected_rgb, rtol=1e-6, atol=1e-6)
+
+    # mask_combine stays a 2-D maximum/minimum.
+    other = np.linspace(1.0, 0.0, 24, dtype=np.float32).reshape(shape)
+    union = eval_processor("mask_combine", {"a": mask_value(r), "b": mask_value(other)}, {}, context)["output"]
+    np.testing.assert_allclose(union, np.maximum(r, other), rtol=0, atol=1e-6)
+    assert union.ndim == 2
+
+    # set_alpha / copy_alpha / copy_rgb remain pointwise.
+    set_out = eval_processor("set_alpha", {"input": image_value(source), "mask": mask_value(a)}, {}, context)["output"]
+    expected_set = source.copy()
+    expected_set[..., 3] = a
+    np.testing.assert_allclose(set_out, expected_set, rtol=1e-6, atol=1e-6)
+
+    copied_alpha = eval_processor("copy_alpha", {"input": image_value(source), "source": image_value(a[..., None].repeat(4, axis=-1))}, {}, context)["output"]
+    expected_alpha = source.copy()
+    expected_alpha[..., 3] = a
+    np.testing.assert_allclose(copied_alpha, expected_alpha, rtol=1e-6, atol=1e-6)
+
+    donor = _solid_rgba((0.9, 0.1, 0.2), 0.4, shape)
+    copied_rgb = eval_processor("copy_rgb", {"input": image_value(source), "source": image_value(donor)}, {}, context)["output"]
+    expected_rgb_copy = source.copy()
+    expected_rgb_copy[..., :3] = donor[..., :3]
+    np.testing.assert_allclose(copied_rgb, expected_rgb_copy, rtol=1e-6, atol=1e-6)
+
+    # difference uses the first input alpha and zeroes unsafe RGB.
+    diff_b = _solid_rgba((0.2, 0.2, 0.2), 1.0, shape)
+    diff = eval_processor("difference", {"a": image_value(source), "b": image_value(diff_b)}, {"gain": 1.5}, context)["output"]
+    expected_diff = source.copy()
+    expected_diff[..., :3] = np.abs(source[..., :3] - diff_b[..., :3]) * np.float32(1.5)
+    np.testing.assert_allclose(diff, expected_diff, rtol=1e-5, atol=1e-6)
+
+    # z_combine picks the nearer depth and emits the minimum depth plane.
+    depth_a = np.full(shape, 1.0, dtype=np.float32)
+    depth_b = np.full(shape, 2.0, dtype=np.float32)
+    z_out = eval_processor("z_combine", {"image_a": image_value(source), "depth_a": depth_value(depth_a),
+                                         "image_b": image_value(diff_b), "depth_b": depth_value(depth_b)},
+                           {}, context)
+    np.testing.assert_allclose(z_out["output"], source, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(z_out["depth"], depth_a, rtol=0, atol=1e-6)
+
+    # dissolve interpolates in premultiplied space and safely unpremultiplies.
+    dissolve_a = _solid_rgba((0.8, 0.2, 0.1), 0.5, shape)
+    dissolve_b = _solid_rgba((0.1, 0.2, 0.8), 0.7, shape)
+    factor = 0.25
+    dissolved = eval_processor("dissolve", {"a": image_value(dissolve_a), "b": image_value(dissolve_b)},
+                               {"factor": factor}, context)["output"]
+    prem = premultiply(dissolve_a) * (1.0 - factor) + premultiply(dissolve_b) * factor
+    np.testing.assert_allclose(dissolved, unpremultiply(prem), rtol=1e-5, atol=1e-6)
+
+    # alpha_over same-size still follows the source-over reference (already covered by WP2, pinned here).
+    fg = _solid_rgba((1.0, 0.0, 0.0), 0.5, shape)
+    bg = _solid_rgba((0.0, 0.0, 1.0), 1.0, shape)
+    over = eval_processor("alpha_over", {"fg": image_value(fg), "bg": image_value(bg)}, {"factor": 1.0}, context)["output"]
+    expected_over = _solid_rgba((0.5, 0.0, 0.5), 1.0, shape)
+    np.testing.assert_allclose(over, expected_over, rtol=1e-5, atol=1e-6)

@@ -1046,6 +1046,10 @@ def to_image(value: Value | None, context: EvalContext, domain: tuple[int, int] 
         array = np.asarray(value.array, dtype=np.float32)
         if array.ndim == 3 and array.shape == (height, width, 4):
             return array
+        # Auxiliary image resampling goes through the shared alpha-safe sampler (WP3-5); straight
+        # per-channel resizing would let hidden RGB under alpha 0 bleed into visible pixels.
+        if fit and array.ndim == 3 and array.shape[2] == 4:
+            return _resample_image(array, width, height)
         return _fit_channels(array, height, width, 4)
     if value.type is SocketType.COLOR:
         return np.broadcast_to(np.asarray(value.array, np.float32).reshape(1, 1, 4), (height, width, 4)).copy()
@@ -1089,6 +1093,10 @@ def to_scalar(value: Value | None, context: EvalContext, domain: tuple[int, int]
         return np.zeros((height, width), dtype=np.float32)
     array = np.asarray(value.array, dtype=np.float32)
     if value.type is SocketType.IMAGE:
+        if fit and array.ndim == 3 and array.shape[2] >= 4 and array.shape[:2] != (height, width):
+            # Resample the image alpha-safely before taking luma so hidden RGB never bleeds into a scalar.
+            array = _resample_image(array[..., :4], width, height)
+            return np.sum(array[..., :3] * REC709, axis=-1).astype(np.float32)
         return _fit_shape(np.sum(array[..., :3] * REC709, axis=-1), height, width)
     if value.type is SocketType.COLOR:
         return np.full((height, width), float(np.dot(array[:3], REC709)), dtype=np.float32)
@@ -1806,19 +1814,22 @@ def _separate_rgb(inputs, params, context):
 
 @_processor("combine_rgba")
 def _combine_rgba(inputs, params, context):
-    # Transition (WP3-2): the channel planes keep their own shapes, so they are explicitly fitted to the
-    # context here exactly as before; WP3-5 resolves the declared domain ("r") and fits aux inputs to it.
-    channels = [to_scalar(inputs.get(key), context, fit=True) for key in ("r", "g", "b")]
-    alpha = to_scalar(inputs.get("a"), context, fit=True) if inputs.get("a") is not None else np.ones(
-        (context.height, context.width), np.float32)
+    """Pack channel planes into RGBA at the declared `r` domain, fitting auxiliary planes to it."""
+    domain = resolve_domain("combine_rgba", inputs, context)
+    channels = [to_scalar(inputs.get(key), context, domain, fit=True) for key in ("r", "g", "b")]
+    if inputs.get("a") is not None:
+        alpha = to_scalar(inputs.get("a"), context, domain, fit=True)
+    else:
+        alpha = np.ones(domain, np.float32)
     return {"output": image_value(_zero_unsafe_rgb(np.stack([*channels, alpha], axis=-1)))}
 
 
 @_processor("combine_rgb")
 def _combine_rgb(inputs, params, context):
-    # Transition (WP3-2): as `_combine_rgba`; WP3-5 resolves the declared domain ("r").
-    channels = [to_scalar(inputs.get(key), context, fit=True) for key in ("r", "g", "b")]
-    alpha = np.ones((context.height, context.width), np.float32)
+    """Pack RGB channel planes at the declared `r` domain with opaque alpha."""
+    domain = resolve_domain("combine_rgb", inputs, context)
+    channels = [to_scalar(inputs.get(key), context, domain, fit=True) for key in ("r", "g", "b")]
+    alpha = np.ones(domain, np.float32)
     return {"output": image_value(_zero_unsafe_rgb(np.stack([*channels, alpha], axis=-1)))}
 
 
@@ -1832,11 +1843,13 @@ def _separate_hsva(inputs, params, context):
 
 @_processor("combine_hsva")
 def _combine_hsva(inputs, params, context):
-    # Transition (WP3-2): as `_combine_rgba`; WP3-5 resolves the declared domain ("h").
-    hsv = np.stack([to_scalar(inputs.get("h"), context, fit=True), to_scalar(inputs.get("s"), context, fit=True),
-                    to_scalar(inputs.get("v"), context, fit=True)], axis=-1)
-    alpha = to_scalar(inputs.get("a"), context, fit=True) if inputs.get("a") is not None else np.ones(
-        (context.height, context.width), np.float32)
+    """Pack HSV channel planes at the declared `h` domain, fitting auxiliaries to it."""
+    domain = resolve_domain("combine_hsva", inputs, context)
+    hsv = np.stack([to_scalar(inputs.get(key), context, domain, fit=True) for key in ("h", "s", "v")], axis=-1)
+    if inputs.get("a") is not None:
+        alpha = to_scalar(inputs.get("a"), context, domain, fit=True)
+    else:
+        alpha = np.ones(domain, np.float32)
     return {"output": image_value(_zero_unsafe_rgb(
         np.concatenate([_hsv_to_rgb(hsv), alpha[..., None]], axis=-1)))}
 
@@ -1854,12 +1867,11 @@ def _shuffle(inputs, params, context):
 
 @_processor("set_alpha")
 def _set_alpha(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    alpha = to_mask(inputs.get("mask"), context)
-    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain (this kind's
-    # declared `domain_input`), never to the context; WP3-5 routes it through the combine policy.
+    domain = resolve_domain("set_alpha", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    alpha = to_mask(inputs.get("mask"), context, domain, fit=True)
     out = image.copy()
-    out[..., 3] = _fit_shape(alpha, out.shape[0], out.shape[1])
+    out[..., 3] = alpha
     return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
@@ -1896,29 +1908,31 @@ def _unpremultiply(inputs, params, context):
 
 @_processor("copy_alpha")
 def _copy_alpha(inputs, params, context):
-    # The source plane is aligned to the primary image's own domain (this kind's declared `domain_input`),
-    # never to the context: the node copies alpha, it does not change resolution.
-    image = to_image(inputs.get("input"), context)
-    source = to_image(inputs.get("source"), context)
+    """Copy the source alpha plane onto the primary image at the declared `input` domain."""
+    domain = resolve_domain("copy_alpha", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    source = to_image(inputs.get("source"), context, domain, fit=True)
     out = image.copy()
-    out[..., 3] = _fit_shape(source[..., 3], out.shape[0], out.shape[1])
+    out[..., 3] = source[..., 3]
     return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("copy_rgb")
 def _copy_rgb(inputs, params, context):
-    # As `_copy_alpha`: the source channels are aligned to the primary image's own domain.
-    image = to_image(inputs.get("input"), context)
-    source = to_image(inputs.get("source"), context)
+    """Copy the source RGB channels onto the primary image at the declared `input` domain."""
+    domain = resolve_domain("copy_rgb", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    source = to_image(inputs.get("source"), context, domain, fit=True)
     out = image.copy()
-    out[..., :3] = _fit_channels(source[..., :3], out.shape[0], out.shape[1], 3)
+    out[..., :3] = source[..., :3]
     return {"output": image_value(_zero_unsafe_rgb(out))}
 
 
 @_processor("channel_boolean")
 def _channel_boolean(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    other = to_image(inputs.get("b"), context)
+    domain = resolve_domain("channel_boolean", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    other = to_image(inputs.get("b"), context, domain, fit=True)
     operation = str(params.get("operation", "Add"))
     value = float(params.get("value", 1.0))
     a = image[..., :3]
@@ -1963,8 +1977,9 @@ def _extract_pass(inputs, params, context):
 
 @_processor("combine_pass")
 def _combine_pass(inputs, params, context):
-    channels = [to_scalar(inputs.get(key), context) for key in ("r", "g", "b")]
-    return {"output": image_value(np.stack([*channels, np.ones_like(channels[0])], axis=-1))}
+    domain = resolve_domain("combine_pass", inputs, context)
+    channels = [to_scalar(inputs.get(key), context, domain, fit=True) for key in ("r", "g", "b")]
+    return {"output": image_value(np.stack([*channels, np.ones(domain, np.float32)], axis=-1))}
 
 
 @_processor("alpha_threshold")
@@ -2316,11 +2331,10 @@ def _ripple(inputs, params, context):
 
 @_processor("displace")
 def _displace(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
+    domain = resolve_domain("displace", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
     height, width = image.shape[:2]
-    # Transition (WP3-2): the vector field is aligned to the primary image's own domain (this kind's
-    # declared `domain_input`), never to the context; WP3-5 routes it through the combine policy.
-    vectors = to_vector(inputs.get("vector"), context, 2, (height, width), fit=True)
+    vectors = to_vector(inputs.get("vector"), context, 2, domain, fit=True)
     amount = float(params.get("amount", 20.0))
     y, x = np.mgrid[0:height, 0:width].astype(np.float32)
     sx = x + vectors[..., 0] * amount
@@ -2330,10 +2344,10 @@ def _displace(inputs, params, context):
 
 @_processor("stmap")
 def _stmap(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
+    domain = resolve_domain("stmap", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
     height, width = image.shape[:2]
-    # Transition (WP3-2): as `_displace`; WP3-5 routes the vector field through the combine policy.
-    uv = to_vector(inputs.get("vector"), context, 2, (height, width), fit=True)
+    uv = to_vector(inputs.get("vector"), context, 2, domain, fit=True)
     sx = np.clip(uv[..., 0], 0.0, 1.0) * (width - 1.0)
     sy = np.clip(uv[..., 1], 0.0, 1.0) * (height - 1.0)
     return {"output": image_value(_sample(image, sx.astype(np.float32), sy.astype(np.float32), 1))}
@@ -2412,7 +2426,8 @@ def _bilateral(inputs, params, context):
 
 @_processor("defocus")
 def _defocus(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
+    domain = resolve_domain("defocus", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
     radius = float(params.get("radius", 8.0))
     if radius <= 0.0:
         return {"output": image_value(image)}
@@ -2420,7 +2435,7 @@ def _defocus(inputs, params, context):
     depth_input = inputs.get("depth")
     if depth_input is None:
         return {"output": image_value(_blur_image(image, sigma))}
-    depth = to_scalar(depth_input, context)
+    depth = to_scalar(depth_input, context, domain, fit=True)
     focus = float(params.get("focus", 10.0))
     depth_range = max(1e-4, float(params.get("range", 5.0)))
     weight = np.clip(1.0 - np.abs(depth - focus) / depth_range, 0.0, 1.0)[..., None]
@@ -2687,27 +2702,61 @@ def _diffusion(inputs, params, context):
 
 
 # --- composite processors -------------------------------------------------------------------------------------
-@_processor("mix", "merge")
+def _composite_inputs(kind: str, inputs: dict, context: EvalContext, fg_key: str, bg_key: str):
+    """Resolve a composite kind's domain and fit both images (and the optional mask) to it.
+
+    The declared `domain_input` socket always owns the output shape; the other image socket is
+    resampled through `to_image(..., fit=True)` (the shared alpha-safe sampler) and masks through
+    `to_mask(..., fit=True)` so mismatched graphs never resize the output or let hidden RGB bleed.
+    """
+    domain = resolve_domain(kind, inputs, context)
+    fg = to_image(inputs.get(fg_key), context, domain, fit=True)
+    bg = to_image(inputs.get(bg_key), context, domain, fit=True)
+    mask = to_mask(inputs.get("mask"), context, domain, fit=True) if inputs.get("mask") is not None else None
+    return fg, bg, mask
+
+
+@_processor("mix")
 def _mix(inputs, params, context):
-    fg = to_image(inputs.get("fg") if "fg" in inputs else inputs.get("a"), context)
-    bg = to_image(inputs.get("bg") if "bg" in inputs else inputs.get("b"), context)
+    return _mix_impl("mix", inputs, params, context)
+
+
+@_processor("merge")
+def _merge(inputs, params, context):
+    return _mix_impl("merge", inputs, params, context)
+
+
+def _mix_impl(kind: str, inputs, params, context):
+    # Both the canonical sockets (`fg`/`bg` for mix, `a`/`b` for merge) and the legacy aliases remain valid;
+    # the effective declared domain socket (bg / b) wins once either spelling is supplied.
+    effective = dict(inputs)
+    if kind == "mix":
+        if effective.get("fg") is None and effective.get("a") is not None:
+            effective["fg"] = effective.pop("a")
+        if effective.get("bg") is None and effective.get("b") is not None:
+            effective["bg"] = effective.pop("b")
+        fg_key, bg_key = "fg", "bg"
+    else:
+        if effective.get("a") is None and effective.get("fg") is not None:
+            effective["a"] = effective.pop("fg")
+        if effective.get("b") is None and effective.get("bg") is not None:
+            effective["b"] = effective.pop("bg")
+        fg_key, bg_key = "a", "b"
+    fg, bg, mask = _composite_inputs(kind, effective, context, fg_key, bg_key)
     mode = str(params.get("blend", params.get("operation", "Over")))
     factor = float(params.get("factor", params.get("mix", 1.0)))
-    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
     return {"output": image_value(_mix_images(fg, bg, factor, mode, mask))}
 
 
 @_processor("alpha_over")
 def _alpha_over(inputs, params, context):
-    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
-    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    fg, bg, mask = _composite_inputs("alpha_over", inputs, context, "fg", "bg")
     return {"output": image_value(_mix_images(fg, bg, float(params.get("factor", 1.0)), "Over", mask))}
 
 
 @_processor("alpha_under")
 def _alpha_under(inputs, params, context):
-    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
-    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    fg, bg, mask = _composite_inputs("alpha_under", inputs, context, "fg", "bg")
     return {"output": image_value(_mix_images(bg, fg, float(params.get("factor", 1.0)), "Over", mask))}
 
 
@@ -2721,7 +2770,7 @@ def _porter_duff(inputs, params, context):
     `unpremultiply` helper and `safe_alpha` (RGB exactly 0 where the output alpha is unsafe).  Output
     alpha alone is clipped to 0..1.  Unknown modes are rejected rather than silently falling back.
     """
-    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    fg, bg, _ = _composite_inputs("porter_duff", inputs, context, "fg", "bg")
     mode = str(params.get("mode", "Over"))
     if mode == "Over":
         return {"output": image_value(_over(fg, bg))}
@@ -2758,37 +2807,66 @@ def _porter_duff(inputs, params, context):
     return {"output": image_value(out)}
 
 
+def _switch_index(params: dict) -> int:
+    """The clamped 1..4 socket index of a switch node."""
+    try:
+        index = int(params.get("index", 1))
+    except (TypeError, ValueError):
+        index = 1
+    return min(4, max(1, index))
+
+
+def _missing_switch_diagnostic(kind: str, index: int, context: EvalContext) -> None:
+    context.record_diagnostic(f"node '{kind}': selected input 'input{index}' is missing; no other branch is "
+                              "used and the output defaults to the context domain")
+
+
 @_processor("switch")
 def _switch(inputs, params, context):
-    index = max(1, int(params.get("index", 1)))
+    """Output only the clamped selected socket; a missing selection is transparent at the context domain."""
+    index = _switch_index(params)
     chosen = inputs.get(f"input{index}")
     if chosen is None:
-        chosen = next((value for value in inputs.values() if value is not None), None)
+        _missing_switch_diagnostic("switch", index, context)
+        return {"output": image_value(np.zeros((context.height, context.width, 4), dtype=np.float32))}
     return {"output": image_value(to_image(chosen, context))}
 
 
 @_processor("key_mix")
 def _key_mix(inputs, params, context):
-    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
-    mask = to_mask(inputs.get("mask"), context)
+    domain = resolve_domain("key_mix", inputs, context)
+    fg = to_image(inputs.get("fg"), context, domain, fit=True)
+    bg = to_image(inputs.get("bg"), context, domain, fit=True)
+    mask = to_mask(inputs.get("mask"), context, domain, fit=True)
     return {"output": image_value(_mix_images(fg, bg, 1.0, "Over", mask))}
 
 
-@_processor("z_combine", "depth_merge")
-def _z_combine(inputs, params, context):
-    image_a, image_b = to_image(inputs.get("image_a"), context), to_image(inputs.get("image_b"), context)
-    depth_a = to_scalar(inputs.get("depth_a"), context)
-    depth_b = to_scalar(inputs.get("depth_b"), context)
+def _z_combine_impl(kind: str, inputs, params, context):
+    domain = resolve_domain(kind, inputs, context)
+    image_a = to_image(inputs.get("image_a"), context, domain, fit=True)
+    image_b = to_image(inputs.get("image_b"), context, domain, fit=True)
+    depth_a = to_scalar(inputs.get("depth_a"), context, domain, fit=True)
+    depth_b = to_scalar(inputs.get("depth_b"), context, domain, fit=True)
     choose_a = depth_a <= depth_b
     weight = np.where(choose_a, 1.0, 0.0)[..., None]
     image = _zero_unsafe_rgb(image_a * weight + image_b * (1.0 - weight))
     return {"output": image_value(image), "depth": depth_value(np.minimum(depth_a, depth_b))}
 
 
+@_processor("z_combine")
+def _z_combine(inputs, params, context):
+    return _z_combine_impl("z_combine", inputs, params, context)
+
+
+@_processor("depth_merge")
+def _depth_merge(inputs, params, context):
+    return _z_combine_impl("depth_merge", inputs, params, context)
+
+
 @_processor("dissolve")
 def _dissolve(inputs, params, context):
     """Interpolate two straight-alpha images in premultiplied space, then safely unpremultiply once."""
-    a, b = to_image(inputs.get("a"), context), to_image(inputs.get("b"), context)
+    a, b, _ = _composite_inputs("dissolve", inputs, context, "a", "b")
     factor = float(params.get("factor", 0.5))
     premultiplied = premultiply(a) * (1.0 - factor) + premultiply(b) * factor
     return {"output": image_value(unpremultiply(premultiplied))}
@@ -2797,7 +2875,7 @@ def _dissolve(inputs, params, context):
 @_processor("difference")
 def _difference(inputs, params, context):
     """Absolute RGB channel difference × gain using the first input's alpha (hidden RGB zeroed)."""
-    a, b = to_image(inputs.get("a"), context), to_image(inputs.get("b"), context)
+    a, b, _ = _composite_inputs("difference", inputs, context, "a", "b")
     gain = float(params.get("gain", 1.0))
     out = a.copy()
     out[..., :3] = np.abs(a[..., :3] - b[..., :3]) * gain
@@ -2812,10 +2890,9 @@ def _light_wrap(inputs, params, context):
     `(1 - fg.a) * (1 - mask) * intensity`; the result keeps the foreground alpha and zeroes RGB wherever
     that alpha is unsafe.
     """
-    fg, bg = to_image(inputs.get("fg"), context), to_image(inputs.get("bg"), context)
+    fg, bg, mask = _composite_inputs("light_wrap", inputs, context, "fg", "bg")
     radius = max(0.1, float(params.get("radius", 30.0)) / 3.0)
     intensity = float(params.get("intensity", 0.6))
-    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
     wrap = _blur_image(bg, radius)
     edge = (1.0 - np.clip(fg[..., 3], 0.0, 1.0))[..., None]
     if mask is not None:
@@ -2827,8 +2904,12 @@ def _light_wrap(inputs, params, context):
 
 @_processor("drop_shadow")
 def _drop_shadow(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    matte = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else image[..., 3]
+    domain = resolve_domain("drop_shadow", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    if inputs.get("mask") is not None:
+        matte = to_mask(inputs.get("mask"), context, domain, fit=True)
+    else:
+        matte = image[..., 3]
     dx, dy = float(params.get("offset_x", 20.0)), float(params.get("offset_y", 20.0))
     shadow_alpha = _blur_plane(_shift(matte, dx, dy, order=1), max(1e-4, float(params.get("blur", 12.0)) / 3.0))
     shadow_alpha = np.clip(shadow_alpha, 0.0, 1.0) * float(params.get("opacity", 0.6))
@@ -2845,8 +2926,12 @@ def _stroke(inputs, params, context):
     matte is the growth of the input alpha/mask beyond its edge, and it is composited as the source of a
     source-over operation so hidden RGB under transparent pixels cannot fringe through the ring.
     """
-    image = to_image(inputs.get("input"), context)
-    matte = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else image[..., 3]
+    domain = resolve_domain("stroke", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    if inputs.get("mask") is not None:
+        matte = to_mask(inputs.get("mask"), context, domain, fit=True)
+    else:
+        matte = image[..., 3]
     width = max(1, int(params.get("width", 4)))
     ring = np.clip(ndimage.maximum_filter(matte, size=2 * width + 1, mode="nearest") - matte, 0.0, 1.0)
     colour = decode_colour_param(params.get("color", "#ffffff"))[:3]
@@ -2858,9 +2943,7 @@ def _stroke(inputs, params, context):
 
 @_processor("texture_overlay")
 def _texture_overlay(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    texture = to_image(inputs.get("texture"), context)
-    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else None
+    texture, image, mask = _composite_inputs("texture_overlay", inputs, context, "texture", "input")
     mode = str(params.get("mode", "Overlay"))
     return {"output": image_value(_mix_images(texture, image, float(params.get("factor", 1.0)), mode, mask))}
 
@@ -2870,15 +2953,16 @@ def _premultiplied_merge(inputs, params, context):
     """Explicit pointwise premultiply node: RGB × alpha with alpha unchanged (no composite double step).
 
     The foreground (or legacy `input`, falling back to `bg` when only the backdrop socket is wired) is
-    passed through the shared `premultiply` helper; the declared background socket and `factor` parameter
-    remain for graph compatibility and do not pre-composite or rescale again.
+    fitted to the declared `bg` domain through the shared alpha-safe sampler and passed through the shared
+    `premultiply` helper; `factor` remains for graph compatibility and does not rescale again.
     """
+    domain = resolve_domain("premultiplied_merge", inputs, context)
     value = inputs.get("fg")
     if value is None:
         value = inputs.get("input")
     if value is None:
         value = inputs.get("bg")
-    return {"output": image_value(premultiply(to_image(value, context)))}
+    return {"output": image_value(premultiply(to_image(value, context, domain, fit=True)))}
 
 
 # --- mask / keying processors ---------------------------------------------------------------------------------
@@ -2900,7 +2984,10 @@ def _ellipse_mask(inputs, params, context):
 
 @_processor("mask_combine")
 def _mask_combine(inputs, params, context):
-    a, b = to_mask(inputs.get("a"), context), to_mask(inputs.get("b"), context)
+    """Union / Intersect / Subtract / Difference two mattes on the declared `a` domain."""
+    domain = resolve_domain("mask_combine", inputs, context)
+    a = to_mask(inputs.get("a"), context, domain, fit=True)
+    b = to_mask(inputs.get("b"), context, domain, fit=True)
     operation = str(params.get("operation", "Union"))
     if operation == "Intersect":
         out = np.minimum(a, b)
@@ -2944,7 +3031,8 @@ def _luma_key(inputs, params, context):
 
 @_processor("chroma_key")
 def _chroma_key(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
+    domain = resolve_domain("chroma_key", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
     key = _colour(params.get("key", "#00ff00"))[:3]
     tolerance = max(1e-4, float(params.get("tolerance", 0.15)))
     softness = max(1e-4, float(params.get("softness", 0.05)))
@@ -2964,28 +3052,38 @@ def _chroma_key(inputs, params, context):
 
 @_processor("difference_key")
 def _difference_key(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    clean = to_image(inputs.get("clean"), context)
+    domain = resolve_domain("difference_key", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    clean = to_image(inputs.get("clean"), context, domain, fit=True)
     difference = np.abs(_luma(image) - _luma(clean))
     tolerance = max(1e-4, float(params.get("tolerance", 0.1)))
     matte = _smoothstep(tolerance, 1.0, difference)
     return {"output": mask_value(matte)}
 
 
-@_processor("despill", "spill_suppress")
-def _despill(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
+def _despill_impl(kind: str, inputs, params, context):
+    domain = resolve_domain(kind, inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
     strength = float(params.get("strength", 0.5))
-    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else np.ones(
-        (context.height, context.width), np.float32)
-    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
-    # context; WP3-5 routes it through the combine policy.
-    mask = _fit_shape(mask, image.shape[0], image.shape[1])
+    if inputs.get("mask") is not None:
+        mask = to_mask(inputs.get("mask"), context, domain, fit=True)
+    else:
+        mask = np.ones(domain, np.float32)
     out = image.copy()
     green_dominance = out[..., 1] - np.maximum(out[..., 0], out[..., 2])
     reduction = np.clip(green_dominance, 0.0, None) * strength * mask
     out[..., 1] -= reduction
     return {"output": image_value(_zero_unsafe_rgb(out))}
+
+
+@_processor("despill")
+def _despill(inputs, params, context):
+    return _despill_impl("despill", inputs, params, context)
+
+
+@_processor("spill_suppress")
+def _spill_suppress(inputs, params, context):
+    return _despill_impl("spill_suppress", inputs, params, context)
 
 
 @_processor("matte_cleanup")
@@ -3003,10 +3101,9 @@ def _matte_cleanup(inputs, params, context):
 
 @_processor("edge_extend")
 def _edge_extend(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
-    # context; WP3-5 routes it through the combine policy.
-    matte = _fit_shape(to_mask(inputs.get("mask"), context), image.shape[0], image.shape[1])
+    domain = resolve_domain("edge_extend", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    matte = to_mask(inputs.get("mask"), context, domain, fit=True)
     blurred = _blur_image(image, max(0.1, float(params.get("radius", 4.0)) / 3.0))
     blend = np.clip(matte, 0.0, 1.0)[..., None]
     out = image * blend + blurred * (1.0 - blend)
@@ -3016,10 +3113,9 @@ def _edge_extend(inputs, params, context):
 
 @_processor("holdout")
 def _holdout(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
-    # context; WP3-5 routes it through the combine policy.
-    matte = _fit_shape(to_mask(inputs.get("mask"), context), image.shape[0], image.shape[1])
+    domain = resolve_domain("holdout", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    matte = to_mask(inputs.get("mask"), context, domain, fit=True)
     out = image.copy()
     out[..., 3] *= (1.0 - matte)
     return {"output": image_value(_zero_unsafe_rgb(out))}
@@ -3032,10 +3128,9 @@ def _alpha_matte(inputs, params, context):
 
 @_processor("mask_mix")
 def _mask_mix(inputs, params, context):
-    image = to_image(inputs.get("input"), context)
-    # Transition (WP3-2): the optional matte is aligned to the primary image's own domain, never to the
-    # context; WP3-5 routes it through the combine policy.
-    matte = _fit_shape(to_mask(inputs.get("mask"), context), image.shape[0], image.shape[1])
+    domain = resolve_domain("mask_mix", inputs, context)
+    image = to_image(inputs.get("input"), context, domain, fit=True)
+    matte = to_mask(inputs.get("mask"), context, domain, fit=True)
     out = image.copy()
     out[..., 3] *= matte
     return {"output": image_value(_zero_unsafe_rgb(out))}
@@ -3247,22 +3342,62 @@ def _value(inputs, params, context):
 
 
 # --- utility processors ---------------------------------------------------------------------------------------
-def _scalar_input(inputs, key: str, context: EvalContext, default: float = 0.0) -> np.ndarray:
-    """One scalar utility input; an absent socket broadcasts at the context (reference) shape.
+def _scalar_input(inputs, key: str, context: EvalContext, default: float = 0.0,
+                  domain: tuple[int, int] | None = None) -> np.ndarray:
+    """One scalar utility input at `domain` (the context when no domain is supplied).
 
-    A supplied spatial value keeps its own shape here — the combine domain policy fits it to the resolved
-    domain in WP3-5.
+    A constant broadcasts to the target shape; a supplied spatial value keeps its own shape.  Inherit
+    kinds (``map_range``, ``scalar_clamp``) use the value's own shape as before.
+    """
+    target = domain if domain is not None else (context.height, context.width)
+    value = inputs.get(key)
+    if value is None:
+        return np.full(target, float(default), dtype=np.float32)
+    return to_scalar(value, context, domain, fit=False)
+
+
+def _utility_scalar_input(kind: str, inputs: dict, key: str, context: EvalContext,
+                          domain: tuple[int, int], default: float = 0.0) -> np.ndarray:
+    """A scalar-utility socket that broadcasts constants only and rejects mismatched spatial fields.
+
+    ``fit_aux_inputs`` is false for ``math`` / ``scalar_mix`` / ``compare``: a spatial aux may only match
+    the resolved domain exactly.  A mismatched field is never resampled — it is ignored with a diagnostic
+    and the socket's default is used, keeping the output shape at the primary domain.
     """
     value = inputs.get(key)
     if value is None:
-        return np.full((context.height, context.width), float(default), dtype=np.float32)
-    return to_scalar(value, context)
+        return np.full(domain, float(default), dtype=np.float32)
+    shape = _spatial_shape(value)
+    if shape is not None and shape != domain:
+        context.record_diagnostic(
+            f"node '{kind}': spatial input '{key}' shape {shape[0]}x{shape[1]} does not match the resolved "
+            f"domain {domain[0]}x{domain[1]}; scalar utilities broadcast constants only and do not resample "
+            f"mismatched spatial inputs, so '{key}' is ignored")
+        return np.full(domain, float(default), dtype=np.float32)
+    return to_scalar(value, context, domain, fit=False)
+
+
+def _utility_mask_input(kind: str, inputs: dict, key: str, context: EvalContext,
+                        domain: tuple[int, int], default: float) -> np.ndarray:
+    """A 2-D utility matte that broadcasts constants / same-domain masks and rejects mismatched fields."""
+    value = inputs.get(key)
+    if value is None:
+        return np.full(domain, float(default), dtype=np.float32)
+    shape = _spatial_shape(value)
+    if shape is not None and shape != domain:
+        context.record_diagnostic(
+            f"node '{kind}': spatial input '{key}' shape {shape[0]}x{shape[1]} does not match the resolved "
+            f"domain {domain[0]}x{domain[1]}; scalar utilities broadcast constants only and do not resample "
+            f"mismatched spatial inputs, so '{key}' is ignored")
+        return np.full(domain, float(default), dtype=np.float32)
+    return to_mask(value, context, domain, fit=False)
 
 
 @_processor("math")
 def _math(inputs, params, context):
-    a = _scalar_input(inputs, "input", context)
-    b = _scalar_input(inputs, "b", context, float(params.get("value", 1.0)))
+    domain = resolve_domain("math", inputs, context)
+    a = _utility_scalar_input("math", inputs, "input", context, domain)
+    b = _utility_scalar_input("math", inputs, "b", context, domain, float(params.get("value", 1.0)))
     operation = str(params.get("operation", "Add"))
     if operation == "Subtract":
         out = a - b
@@ -3301,18 +3436,20 @@ def _scalar_clamp(inputs, params, context):
 
 @_processor("scalar_mix")
 def _scalar_mix(inputs, params, context):
-    a = _scalar_input(inputs, "input", context)
-    b = _scalar_input(inputs, "b", context)
+    domain = resolve_domain("scalar_mix", inputs, context)
+    a = _utility_scalar_input("scalar_mix", inputs, "input", context, domain)
+    b = _utility_scalar_input("scalar_mix", inputs, "b", context, domain)
     factor = float(params.get("factor", 0.5))
-    mask = to_mask(inputs.get("mask"), context) if inputs.get("mask") is not None else np.ones_like(a)
+    mask = _utility_mask_input("scalar_mix", inputs, "mask", context, domain, 1.0)
     weight = factor * np.clip(mask, 0.0, 1.0)
     return {"output": scalar_value(a * (1.0 - weight) + b * weight)}
 
 
 @_processor("compare")
 def _compare(inputs, params, context):
-    a = _scalar_input(inputs, "input", context)
-    b = _scalar_input(inputs, "b", context)
+    domain = resolve_domain("compare", inputs, context)
+    a = _utility_scalar_input("compare", inputs, "input", context, domain)
+    b = _utility_scalar_input("compare", inputs, "b", context, domain)
     operation = str(params.get("operator", "Greater"))
     threshold = float(params.get("threshold", 0.0))
     if operation == "Less":
@@ -3328,11 +3465,10 @@ def _compare(inputs, params, context):
 
 @_processor("switch_data")
 def _switch_data(inputs, params, context):
-    index = max(1, int(params.get("index", 1)))
+    index = _switch_index(params)
     chosen = inputs.get(f"input{index}")
     if chosen is None:
-        chosen = next((value for value in inputs.values() if value is not None), None)
-    if chosen is None:
+        _missing_switch_diagnostic("switch_data", index, context)
         return {"output": scalar_value(np.zeros((context.height, context.width), np.float32))}
     return {"output": scalar_value(to_scalar(chosen, context))}
 
@@ -3363,6 +3499,10 @@ def process_node(kind: str, inputs: dict[str, Value], params: dict[str, Any],
 
 def _record_missing_primary(kind: str, inputs: dict[str, Value], context: EvalContext) -> None:
     """Record a non-fatal diagnostic when a kind's required first input socket was not supplied."""
+    # Switch nodes only require/pull the selected branch; their processor records the selected-missing
+    # diagnostic itself (never a generic primary-socket message, and never a fallback to another branch).
+    if kind in ("switch", "switch_data"):
+        return
     spec = NODE_KINDS.get(kind)
     if spec is None or not spec.inputs:
         return

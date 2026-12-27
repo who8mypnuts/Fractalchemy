@@ -131,6 +131,23 @@ changing context dimensions never returns a stale cached raster. `color_ramp` fi
 domain; `matte_from_depth` remains an inherit kind, following the supplied depth field's shape and falling back to
 the context domain when absent.
 
+Combine and multi-input nodes resolve their output raster from the declared domain socket (WP3-5): `mix`,
+`alpha_over`, `alpha_under`, `porter_duff`, `key_mix`, `light_wrap` and `premultiplied_merge` follow `bg`; `merge`,
+`dissolve` and `difference` follow `b`; `mask_combine` follows `a`; `combine_rgba` / `combine_rgb` / `combine_pass`
+follow `r` and `combine_hsva` follows `h`; `z_combine` / `depth_merge` follow `image_a`; `copy_alpha`, `copy_rgb`,
+`set_alpha`, `displace`, `stmap`, `defocus`, `channel_boolean`, the key / matte / mask nodes (`chroma_key`,
+`difference_key`, `despill`, `edge_extend`, `holdout`, `mask_mix`, `stroke`, `drop_shadow`, `texture_overlay`) follow
+`input`; `math`, `scalar_mix` and `compare` follow `input`; and `switch` / `switch_data` select only the clamped
+`input{min(4, max(1, index))}` socket at runtime (`input1` is their metadata default). When the declared domain
+socket is missing or carries no spatial array, the node falls back to the evaluation context resolution and records a
+diagnostic. Auxiliary spatial inputs of the fitting combine kinds are resampled to the resolved domain — images
+through the shared **alpha-safe** premultiplied sampler, masks / scalars / depths / vectors bilinearly — so hidden
+RGB never bleeds and the context never overrides the output shape. Scalar-only utilities (`math`, `scalar_mix`,
+`compare`) broadcast constants only and ignore mismatched spatial fields with a diagnostic instead of resampling;
+`switch` / `switch_data` never fall back to another wired branch, returning a transparent / zero default at the
+context resolution with a diagnostic when the selected socket is missing. Same-size graphs keep their exact values;
+masks remain 2-D (no trailing channel axis).
+
 ## Image contract and alpha
 
 Every `Value` travelling between processors is a **linear, straight-alpha `(H, W, 4)` float32 image** (or a typed
