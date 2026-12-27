@@ -1071,4 +1071,39 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-Next task: **WP3-4** — ensure generators and source/constant nodes use only the reference domain.
+* **WP3-4 (`3535b65`) — generators and source/constant nodes use only the reference domain** — audit of every
+generator / source / constant processor (`color`, `gradient`, `checker`, `grid`, `noise`, `voronoi`,
+`wave`, `bricks`, `shape`, `read_image`, `constant_mask`, `noise_mask`, `time`, `rectangle_mask`, `ellipse_mask`,
+`value`; plus `color_ramp` and the `_scalar_input` default) confirms they build from `context.height` /
+`context.width` only and never read upstream shapes: image outputs are `(H, W, 4)` float32, mask / scalar / value /
+time outputs (including `shape`'s `matte` and `noise` / `voronoi` / `wave`'s `value`) are `(H, W)` float32. The single
+behaviour change is `_read_image`: it caches the raw source pixels by resolved path under `context.images` and
+resamples each call into the current context through the shared alpha-safe `_resample_image` helper. Repeating the
+same context hits the cache without rereading the file; a different context sharing the cache resamples the raw
+source instead of returning a stale raster; premultiplied sampling keeps hidden RGB under transparent pixels from
+bleeding into visible pixels. `color_ramp` continues to fit its scalar input to the context; `_scalar_input` keeps
+its context-shaped default and preserves a supplied spatial shape until WP3-5 combine-domain fitting; the
+`matte_from_depth` classification audit confirms it remains an `inherit` kind (follows the supplied depth field's
+shape, context when absent). `docs/compositor.md` documents the WP3-4 reference-domain and Read Image cache
+semantics; node parameter names, defaults and serialisation are unchanged.
+
+Tests: `tests/test_compositor_domain.py` gains the six pinned WP3-4 test functions
+(`test_every_generator_uses_context_dimensions`, `test_generators_ignore_resized_upstream_graph_domain`,
+`test_generator_pattern_values_use_context_grid_not_resized`,
+`test_read_image_resamples_to_context_domain_and_caches`, `test_masks_and_scalar_constants_context_shapes`,
+`test_noise_determinism_unaffected_by_reference_resolution`). `tzero-mcp` `audit_code_quality` on `nodes.py`
+reported T-001/T-002 PASS, T-003 verified, and only pre-existing T-004 style smells; its domain symbol search was
+used during the audit.
+
+### Verification (WP3-4)
+```
+.venv/bin/pytest -q tests/test_compositor_domain.py    # 50 passed (5 WP3-1 + 8 WP3-2 + 31 WP3-3 + 6 WP3-4 cases)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 430 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/pytest -q tests/test_compositor_docs.py       # 4 passed
+.venv/bin/ruff check .                                   # All checks passed!
+```
+
+Next task: **WP3-5** — implement combine policies and auxiliary-input resampling.
