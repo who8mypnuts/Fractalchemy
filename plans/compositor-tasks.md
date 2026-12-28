@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-3 are complete, tested and pushed on branch `compositor`; WP4-4 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-4 are complete, tested and pushed on branch `compositor`; WP4-5 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -36,7 +36,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP4-1 — decode colour parameters from sRGB display to linear at consumption | Completed | `732eff1` |
 | WP4-2 — resolve Read Image paths relative to the source and surface load diagnostics | Completed | `a499dea` |
 | WP4-3 — wire diagnostics through the evaluator and window UI | Completed | `94fea65` |
-| Remaining tasks (WP4-4 onward) | Pending | — |
+| WP4-4 — make Time nodes use evaluation frame + stored offset | Completed | `aeb6154` |
+| Remaining tasks (WP4-5 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
@@ -713,4 +714,37 @@ selected node shows only its own diagnostics; validation problems stay a separat
 status update without crashing (and clear on a clean evaluation); theme recolour preserves both groups; and
 the unaffected viewer keeps its exact preview in isolated mode.
 
-Next task: **WP4-4** — make Time nodes use the evaluation frame plus the stored offset (migration-compatible).
+* **WP4-4 (`aeb6154`) — make Time nodes use evaluation frame + stored offset (migration-compatible)** —
+  `time` now emits `context.frame + offset`: the stored `"frame"` parameter is an offset (missing means 0)
+  added to the evaluation frame, removing the old `context.frame or 1` fallback and the
+  stored-param-overrides-context quirk. The new-node ParamSpec keeps the serialised key `"frame"` (so saved
+  values remain offsets and are never rewritten) with label "Offset", default `0`, step `1`, integer type
+  and the unchanged `[0, 100000]` bounds; `NodeKind.param(key)` is a new additive accessor mirroring
+  `input`/`output`. Processor arithmetic stays unrestricted (any numeric offset/frame, e.g. `-3` at frame 2
+  → `-1.0`); the ParamSpec clamps UI controls only. The recipe renders the retained key (`- Time: frame=0`,
+  `- Time: frame=5`, `- Time: frame=7`), `GraphEvaluator` already defaulted the context frame to 0, and
+  `evaluate` / `evaluate_all` thread `frame` unchanged. `docs/compositor.md` records the offset semantics.
+
+Tests: `tests/test_compositor.py` gains `test_time_default_params_and_label_are_offset_zero`,
+`test_time_emits_context_frame_plus_stored_offset`, `test_time_drives_downstream_output_with_evaluation_frame`,
+`test_recipe_shows_time_offset_not_frame_default` and `test_time_domain_shape_follows_context`;
+`tests/test_compositor_typed.py` gains `test_saved_v1_v2_graph_frame_key_is_offset` (v1/v2/v3 load keeps
+`{"frame": 7}` as an offset, title/extra fields tolerated, serialisation round-trips the key, evaluation at
+frame 3 emits 10).
+
+### Verification (WP4-4)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 479 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-4 acceptance verified: offset 5 with frame 10 emits 15; a default node at frame 0 emits 0 (not 1);
+negative/non-integer direct arithmetic matches the pinned cases; saved `{"frame": 7}` graphs emit
+`evaluation_frame + 7` across v1/v2/v3 with the key never rewritten; recipe lines are exact; the scalar field
+follows the context domain even with a resized branch elsewhere; and downstream frame changes respond
+through `evaluate` and `evaluate_all`.
+
+Next task: **WP4-5** — add the current-frame control to the window and thread it through evaluation.

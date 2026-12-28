@@ -1400,4 +1400,44 @@ the selected node shows only its own diagnostics; validation problems stay a sep
 and status update without crashing and clear on a clean evaluation; theme recolour preserves both groups;
 and the unaffected viewer keeps its exact preview in isolated mode.
 
-Next task: **WP4-4** — make Time nodes use the evaluation frame plus the stored offset (migration-compatible).
+* **WP4-4 (`aeb6154`) — make Time nodes use evaluation frame + stored offset (migration-compatible)** —
+  `time` now emits `context.frame + offset` (`fractalchemy/compositor/nodes.py::_time`): the stored
+  `"frame"` parameter is an offset (missing means 0) added to the evaluation frame, removing the old
+  `context.frame or 1` fallback and the stored-param-overrides-context quirk. The new-node ParamSpec keeps
+  the serialised key `"frame"` — saved values remain offsets and are never rewritten — with label
+  "Offset", default `0`, step `1`, integer type and the unchanged `[0, 100000]` bounds that clamp UI
+  controls only; processor arithmetic itself stays unrestricted (any numeric offset/frame). A new additive
+  `NodeKind.param(key)` accessor mirrors `input`/`output`. The recipe renders the retained key
+  (`- Time: frame=0` / `- Time: frame=5` / `- Time: frame=7`), `GraphEvaluator` already defaulted the
+  context frame to 0, and `evaluate` / `evaluate_all` thread `frame` unchanged. `docs/compositor.md`
+  records the offset semantics.
+
+Tests: `tests/test_compositor.py` gains `test_time_default_params_and_label_are_offset_zero`
+(`default_params("time") == {"frame": 0}`; ParamSpec key/label/default/step/type/bounds; fresh node at
+frame 0 emits 0, not 1), `test_time_emits_context_frame_plus_stored_offset` (offset 5 at frame 10 → 15;
+offset 0 at frames 0/7 → 0/7; direct `-3` at frame 2 → `-1.0`; fractional 2.5 at frame 4 → 6.5; the stored
+param adds to rather than overrides the context frame), `test_time_drives_downstream_output_with_evaluation_frame`
+(time → colour ramp #000000/#ffffff → viewer: frame 0 black, frames 1/10 white, offset 5 at frame 2 white,
+through both `evaluate` and `evaluate_all`), `test_recipe_shows_time_offset_not_frame_default` (exact
+`- Time: frame=<offset>` lines; the stale default 1 never appears) and `test_time_domain_shape_follows_context`
+(the scalar field keeps the context `(6, 8)` domain even with a resized branch elsewhere);
+`tests/test_compositor_typed.py` gains `test_saved_v1_v2_graph_frame_key_is_offset` (v1/v2/v3 loads keep
+`{"frame": 7}` as an offset, titles and unknown extra fields tolerated, serialisation round-trips the key
+unchanged, evaluation at frame 3 emits 10).
+
+### Verification (WP4-4)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 479 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-4 exit criteria verified: offset 5 with frame 10 emits 15; a default node at frame 0 emits 0 (not the
+old 1); negative/non-integer direct arithmetic matches the pinned cases; saved `{"frame": 7}` graphs emit
+`evaluation_frame + 7` across v1/v2/v3 with the key never rewritten; recipe lines are exact; the scalar
+field follows the context domain even with a resized branch elsewhere; and downstream frame changes respond
+through `evaluate` and `evaluate_all`.
+
+Next task: **WP4-5** — add the current-frame control to the window and thread it through evaluation.
