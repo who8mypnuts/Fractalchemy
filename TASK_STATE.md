@@ -1479,4 +1479,49 @@ frame re-evaluates and changes Time-dependent output; the frame is passed to the
 new source resets the frame to 0 before evaluating while same-path refresh preserves it; no source and close
 are clean (timer stopped); and the frame is session-only with no QSettings frame key.
 
-Next task: **WP4-6** — clear undo/redo history when the source image switches.
+* **WP4-6 (`b8ac29d`) — clear undo/redo history when the source image switches** — the contradiction is
+  resolved in favour of the D8/plan decision: `fractalchemy/compositor/document.py::set_source_path`
+  keeps the current graph (and the window persists it under the new path as before) but now clears
+  `_undo` / `_redo` and any pending/active gesture state (`_gesture` / `_gesture_recorded`), notifying
+  listeners once so the Undo / Redo actions refresh disabled. Switching to the same path stays an
+  exact-string early-return no-op that keeps the history; a switch during an open gesture closes it
+  safely and later edits record fresh steps. `set_graph` already resets history (verified consistent);
+  `replace_graph` keeps its pinned one-undo-step semantics (a preset load stays undoable, per the
+  existing `test_replacing_the_graph_is_one_undo_step`). The misleading "the same graph, and its undo
+  history, stays" comment and the `open_with_path` docstring in `fractalchemy/ui/compositor/window.py`
+  are corrected. `docs/compositor.md` records the new session semantics and the toolbar frame control.
+
+Pinned tests updated in place (names retained, docstrings reference the ledger):
+`tests/test_compositor.py::test_setting_a_new_source_keeps_the_graph_and_its_history` (asserts the graph
+is kept but `can_undo`/`can_redo` are false) and
+`tests/test_compositor_window.py::test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path`
+(the old `can_undo` assertion replaced by the cleared-history assertion).
+New tests: `tests/test_compositor.py` gains `test_set_source_path_keeps_graph_and_clears_undo_redo_and_notifies`
+(graph kept, history cleared, exactly one notification, undo/redo False, fresh history works),
+`test_set_source_path_same_path_is_noop_keeps_history` (no listener call, history intact; a non-identical
+string is a real switch — exact comparison), `test_set_source_path_closes_pending_gesture_safely`
+(gesture state cleared, `end_gesture` safe, fresh steps record normally) and
+`test_replace_graph_and_set_graph_also_clear_history`; `tests/test_compositor_window.py` gains
+`test_window_source_switch_keeps_setup_disables_undo_and_cannot_restore_old_edits` (setup kept and
+persisted under the new path, undo/redo actions disabled, old edits unrestorable, old path's stored graph
+neither deleted nor clobbered) and `test_fresh_open_without_keep_graph_still_resets_graph_and_history`
+(B's stored graph wins over a fresh default, history cleared, frame/spin reset to 0, A's stored setup
+untouched).
+
+### Verification (WP4-6)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 491 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-6 exit criteria verified: after editing on source A then switching to B with keep_graph, the node setup
+remains and persists to B while `can_undo`/`can_redo` are false and undo cannot restore A's edits; the
+listener fires exactly once; a same-path switch is an early-return no-op preserving history; a pending
+gesture closes safely; `open_with_path(B, keep_graph=False)` loads B's stored graph (or a fresh default),
+clears history and resets the frame, leaving A's stored graph unchanged; both pinned test names are
+retained with updated assertions and docstring ledger notes.
+
+Next task: **WP4-7** — update Facts/Properties UI for diagnostics, frames, and honest save wording.
