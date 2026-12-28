@@ -827,7 +827,7 @@ Next task: **WP4-8** — document colour/frame/source changes and migration note
   panel now names the source path in the source block (`set_source` gains a `path` parameter; the load error still
   replaces the whole block), the active Output is always named (`showing <b>Output</b>` even with one viewer), the
   current frame is shown (`Frame N`) and the honest save wording (scene-linear float OpenEXR / display-referred 16-bit
-  LDR) is asserted absent of the old "saved as display-referred 16-bit" claim. `set_composite` gains a `frame`
+  LDR) is asserted absent of the old stale 16-bit-display save claim. `set_composite` gains a `frame`
   parameter. Selecting another Output refreshes the facts and the status bar (new `_refresh_status` seam, called from
   `_on_selection_changed` and after evaluation) without any evaluation call. Validation and diagnostics remain in
   separate labelled groups. `docs/compositor.md` records the new facts content.

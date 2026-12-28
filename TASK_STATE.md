@@ -1531,7 +1531,7 @@ Next task: **WP4-8** — document colour/frame/source changes and migration note
   parameter; a load error still replaces the whole block), always names the active Output
   (`showing <b>Output</b>` even with a single viewer), shows the current evaluation frame (`Frame N`;
   `set_composite` gains a `frame` parameter) and keeps the honest save wording (scene-linear float
-  OpenEXR; display-referred 16-bit for LDR) with no stale "saved as display-referred 16-bit" claim.
+  OpenEXR; display-referred 16-bit for LDR) with no stale 16-bit-display save claim.
   Selecting another Output refreshes the facts and the status bar through a new `_refresh_status`
   seam (called from `_on_selection_changed` and after each evaluation) without any evaluation pass.
   Validation and diagnostics stay in separate labelled groups; `docs/compositor.md` records the new
