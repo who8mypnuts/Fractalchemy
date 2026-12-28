@@ -209,9 +209,12 @@ With `isolate=True` the evaluator catches each failing node once per pass, recor
 scalars / depths / vectors / colours), so downstream nodes and unrelated Output nodes keep evaluating and rendering.
 Recoverable conditions (missing primary or combine domain sockets, mismatched scalar fields) are structured warning
 records attached to their node. `CompositorGraph.validate()` stays a separate list of plain structural problem strings;
-the window evaluates in isolated mode, shows a concise diagnostic in the status bar and lists evaluation diagnostics
-separately from validation problems in the Facts panel, with the selected node's diagnostics in Properties, so one
-failing branch never blanks unrelated viewers.
+the window evaluates in isolated mode and shows a concise status — a "1 diagnostic" / "N diagnostics" count followed by
+each message (without its detail line), cleared when a clean evaluation leaves nothing to report — then lists evaluation
+diagnostics in their own "Diagnostics" group, separate from the "Validation" group (never merged), with the selected
+node's diagnostics in Properties (WP4-3), so one failing branch never blanks unrelated viewers. Read Image load
+failures, domain/shape failures and processor failures all travel through the one shared `EvaluationDiagnostic`
+record.
 
 ## Image contract and alpha
 

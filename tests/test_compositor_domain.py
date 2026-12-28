@@ -1744,3 +1744,58 @@ def test_duplicate_failure_for_same_node_not_emitted_twice_in_one_evaluation(mon
     assert len(evaluator.diagnostics) == 1
     assert evaluator.diagnostics[0].node_id == exposure.id
     assert evaluator.failed_nodes == {exposure.id}
+
+
+# --- WP4-3: diagnostics transport -----------------------------------------------------------------------------------
+def test_evaluator_transports_diagnostics_for_read_image_invalid_size_and_runtime_exception(tmp_path, monkeypatch):
+    # One isolated job carrying three failing branches — a missing Read Image (kind "read_image"),
+    # an invalid resize dimension (kind "shape") and a monkeypatched processor exception (kind
+    # "processor").  Every record is the one shared EvaluationDiagnostic type, every viewer still
+    # gets a transparent default, and strict evaluation still raises for each fatal case.
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    source = ref / "source.png"
+    pixels = np.zeros((4, 6, 4), np.float32)
+    pixels[..., 3] = 1.0
+    graph = CompositorGraph()
+    graph.add_node("input", 0, 0)
+    read = graph.add_node("read_image", 160, 0, {"path": "missing.png"})
+    viewer_read = graph.add_node("viewer", 320, 0)
+    resize = graph.add_node("resize", 160, 160)
+    resize.params["width"] = 0                      # the UI clamps; a stored non-positive dimension must fail
+    viewer_resize = graph.add_node("viewer", 320, 160)
+    exposure = graph.add_node("exposure", 160, 320)
+    viewer_exposure = graph.add_node("viewer", 320, 320)
+    graph.connect(read.id, viewer_read.id)
+    graph.connect(graph.input_node().id, resize.id)
+    graph.connect(resize.id, viewer_resize.id)
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, viewer_exposure.id)
+
+    def explode(_inputs, _params, _context):
+        raise RuntimeError("boom processor")
+
+    monkeypatch.setitem(node_module._PROCESSORS, "exposure", explode)
+    diagnostics: list[EvaluationDiagnostic] = []
+    evaluator = GraphEvaluator(graph, pixels, str(source), isolate=True, diagnostics=diagnostics)
+    for viewer in (viewer_read, viewer_resize, viewer_exposure):
+        image = evaluator.viewer_image(viewer.id)
+        assert image is not None and image.shape == (4, 6, 4) and not image.any()
+
+    assert len(diagnostics) == 3
+    assert all(type(item) is EvaluationDiagnostic for item in diagnostics)  # one record class, no second model
+    by_node = {item.node_id: item for item in diagnostics}
+    assert by_node[read.id].kind == "read_image" and by_node[read.id].title == "Read Image"
+    assert by_node[resize.id].kind == "shape" and by_node[resize.id].title == "Resize"
+    assert by_node[exposure.id].kind == "processor" and by_node[exposure.id].title == "Exposure"
+    assert len({item.kind for item in diagnostics}) == 3
+    assert all(item.severity == "error" and item.fatal and item.message and item.detail for item in diagnostics)
+    assert evaluator.failed_nodes == {read.id, resize.id, exposure.id}
+
+    # Strict evaluation still raises EvaluationError for every fatal case, naming the same node.
+    for failing in (read, resize, exposure):
+        strict = GraphEvaluator(graph, pixels, str(source))
+        with pytest.raises(EvaluationError) as excinfo:
+            strict.node_outputs(failing.id)
+        assert excinfo.value.diagnostic.node_id == failing.id
+        assert excinfo.value.diagnostic.fatal

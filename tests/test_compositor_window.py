@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QDialog, QLineEdit, QWidget
 
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
+from fractalchemy.compositor.diagnostics import EvaluationDiagnostic
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.io import DISPLAY_TRANSFORM_KEY, load_display_transform, load_presets, save_display_transform
 from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS
@@ -1697,3 +1698,183 @@ def test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_
     assert window.panel.diagnostics_group.isHidden()
     assert window.properties.diagnostics_text() == ""
     assert window.composite is not None
+
+
+# --- WP4-3: diagnostics through the evaluator and window UI ---------------------------------------------------------
+def test_window_displays_validation_and_diagnostics_as_separate_groups(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id, "output", "input")
+    disconnected = window.document.add_node("gamma", 220, 420)      # a validation problem only
+    _evaluate_now(window)
+
+    assert not window.panel.problems_group.isHidden()
+    assert not window.panel.diagnostics_group.isHidden()
+    assert window.panel.problems_group.title() == "Validation"
+    assert window.panel.diagnostics_group.title() == "Diagnostics"
+    problems = window.panel.problems.text()
+    diagnostics = window.panel.diagnostics.text()
+    assert "Gamma" in problems and "Gamma" not in diagnostics
+    assert "missing.png" in diagnostics and "not found" in diagnostics
+    assert "missing.png" not in problems
+
+    # Fix the Read Image path and remove the disconnected node: both groups clear.
+    fixed = _png8(tmp_path / "fixed.png", (10, 200, 30, 255), size=(6, 4))
+    window.document.set_param(read.id, "path", str(fixed))
+    window.document.remove_node(disconnected.id)
+    _evaluate_now(window)
+    assert window.diagnostics == []
+    assert window.panel.diagnostics_group.isHidden()
+    assert window.panel.problems_group.isHidden()
+    assert window.composite is not None
+
+
+def test_window_status_concise_and_properties_show_selected_node_diagnostic(compositor, qapp, monkeypatch,
+                                                                             tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id, "output", "input")
+    _evaluate_now(window)
+
+    status = window.statusBar().currentMessage()
+    assert status.startswith("1 diagnostic")
+    facts = window.panel.diagnostics.text()
+    assert "Read Image" in facts and "missing.png" in facts
+    window.canvas.select(read.id)
+    assert "missing.png" in window.properties.diagnostics_text()
+    window.canvas.select(graph.input_node().id)
+    assert window.properties.diagnostics_text() == ""
+
+    # A second failing node makes the status plural; facts list both, properties only the selected one.
+    def explode(_inputs, _params, _context):
+        raise RuntimeError("boom processor")
+
+    monkeypatch.setitem(node_module._PROCESSORS, "exposure", explode)
+    boom = window.document.add_node("exposure", 220, 300)
+    boom_viewer = window.document.add_node("viewer", 520, 300)
+    window.document.connect(graph.input_node().id, boom.id, "output", "input")
+    window.document.connect(boom.id, boom_viewer.id, "output", "input")
+    healthy = window.document.add_node("viewer", 520, 460)
+    window.document.connect(graph.input_node().id, healthy.id, "output", "input")
+    _evaluate_now(window)
+
+    assert window.statusBar().currentMessage().startswith("2 diagnostics")
+    facts = window.panel.diagnostics.text()
+    assert "Read Image" in facts and "Exposure" in facts and "boom processor" in facts
+    window.canvas.select(boom.id)
+    assert "boom processor" in window.properties.diagnostics_text()
+    assert "missing.png" not in window.properties.diagnostics_text()
+    window.canvas.select(healthy.id)
+    assert window.properties.diagnostics_text() == ""
+
+
+def test_window_theme_recolour_preserves_diagnostics_and_validation(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id, "output", "input")
+    window.document.add_node("gamma", 220, 420)
+    _evaluate_now(window)
+    facts = window.panel.diagnostics.text()
+    problems = window.panel.problems.text()
+    assert facts and problems
+    manager = theme_manager()
+    try:
+        manager.apply("Nord", persist=False)
+        window.canvas.repaint()
+        # The recolour re-renders the HTML (theme colours) but the diagnostic and validation text survives.
+        recoloured = window.panel.diagnostics.text()
+        recoloured_problems = window.panel.problems.text()
+        assert re.sub(r"<[^>]+>", "", recoloured) == re.sub(r"<[^>]+>", "", facts)
+        assert re.sub(r"<[^>]+>", "", recoloured_problems) == re.sub(r"<[^>]+>", "", problems)
+        assert "missing.png" in recoloured and "Gamma" in recoloured_problems
+        assert not window.panel.diagnostics_group.isHidden()
+        assert not window.panel.problems_group.isHidden()
+    finally:
+        manager.apply(catalog.SYSTEM, persist=False)
+
+
+def test_unaffected_viewer_preview_remains_after_failure(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    failing_viewer = graph.viewer_node()
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, failing_viewer.id, "output", "input")
+    invert = window.document.add_node("invert", 220, 340)
+    healthy_viewer = window.document.add_node("viewer", 520, 340)
+    window.document.connect(graph.input_node().id, invert.id, "output", "input")
+    window.document.connect(invert.id, healthy_viewer.id, "output", "input")
+    _evaluate_now(window)
+
+    # The healthy viewer still shows the exact invert output.
+    preview = window.canvas.viewer_image(healthy_viewer.id)
+    assert preview is not None and not preview.isNull()
+    inverted = window.image.pixels.copy()
+    inverted[..., :3] = 1.0 - inverted[..., :3]
+    expected = rgba_to_qimage(to_display_rgba8(inverted, window.display_transform))
+    np.testing.assert_array_equal(_qimage_rgba(preview), _qimage_rgba(expected))
+
+    # The failing viewer is a transparent default — not a blanked-out window — and the failure is reported.
+    failing = window.canvas.viewer_image(failing_viewer.id)
+    assert failing is not None and not failing.isNull()
+    assert _qimage_rgba(failing)[..., 3].max() == 0
+    assert "missing.png" in window.statusBar().currentMessage()
+    assert "missing.png" in window.panel.diagnostics.text()
+
+
+def test_clean_evaluation_clears_previous_diagnostics(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id, "output", "input")
+    _evaluate_now(window)
+    assert window.diagnostics and not window.panel.diagnostics_group.isHidden()
+
+    fixed = _png8(tmp_path / "fixed.png", (10, 200, 30, 255), size=(6, 4))
+    window.document.set_param(read.id, "path", str(fixed))
+    window.canvas.select(read.id)
+    _evaluate_now(window)
+
+    assert window.diagnostics == []
+    assert window.panel.diagnostics.text() == "" and window.panel.diagnostics_group.isHidden()
+    assert "diagnostic" not in window.statusBar().currentMessage().lower()
+    assert window.properties.diagnostics_text() == ""
+    assert window.properties.diagnostic_label.text() == ""
+    assert window.composite is not None
+
+
+def test_properties_panel_exposes_diagnostics_api_compatibly(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    disconnected = window.document.add_node("gamma", 220, 420)
+    _evaluate_now(window)
+    assert window.panel.problems_group.title() == "Validation"
+    assert "Gamma" in window.panel.problems.text()
+
+    record = EvaluationDiagnostic(severity="warning", node_id=disconnected.id, kind="domain",
+                                  title="Gamma", message="a sample warning")
+    window.panel.set_diagnostics([record])
+    assert window.panel.diagnostics_group.title() == "Diagnostics"
+    assert "a sample warning" in window.panel.diagnostics.text()
+    assert "Gamma" in window.panel.problems.text()                    # set_problems is unchanged
+
+    window.panel.set_diagnostics([])
+    assert window.panel.diagnostics.text() == "" and window.panel.diagnostics_group.isHidden()
+    assert "Gamma" in window.panel.problems.text()                    # validation is untouched
+
+    window._show_facts()                                              # the window keeps both groups in sync
+    assert "Gamma" in window.panel.problems.text()
+    assert window.panel.diagnostics.text() == ""

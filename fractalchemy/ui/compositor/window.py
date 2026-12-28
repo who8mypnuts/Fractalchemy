@@ -328,13 +328,16 @@ class CompositorWindow(QMainWindow):
         self.composite = images.get(active.id) if active is not None else None
         self._show_facts()
         self._refresh_actions()
-        messages = [format_diagnostic(item) for item in self.diagnostics
+        messages = [format_diagnostic(item, include_detail=False) for item in self.diagnostics
                     if item.severity in ("error", "warning")]
         if messages:
-            self.statusBar().showMessage("; ".join(messages), 8000)
+            noun = "diagnostic" if len(messages) == 1 else "diagnostics"
+            self.statusBar().showMessage(f"{len(messages)} {noun} — " + "; ".join(messages), 8000)
         elif self.composite is not None:
             height, width = self.composite.shape[:2]
             self.statusBar().showMessage(f"Composite {width} × {height}", 4000)
+        else:
+            self.statusBar().clearMessage()
 
     def active_viewer(self):
         """The Output node whose composite is shown and saved."""
