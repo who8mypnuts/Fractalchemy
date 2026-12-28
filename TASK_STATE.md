@@ -1524,4 +1524,44 @@ gesture closes safely; `open_with_path(B, keep_graph=False)` loads B's stored gr
 clears history and resets the frame, leaving A's stored graph unchanged; both pinned test names are
 retained with updated assertions and docstring ledger notes.
 
-Next task: **WP4-7** — update Facts/Properties UI for diagnostics, frames, and honest save wording.
+Next task: **WP4-8** — document colour/frame/source changes and migration notes (WP4).
+
+* **WP4-7 (`d72fbca`) — update Facts/Properties UI for diagnostics, frames, and honest save wording** — the
+  facts panel now names the source path in the source block (`FactsPanel.set_source` gains a `path`
+  parameter; a load error still replaces the whole block), always names the active Output
+  (`showing <b>Output</b>` even with a single viewer), shows the current evaluation frame (`Frame N`;
+  `set_composite` gains a `frame` parameter) and keeps the honest save wording (scene-linear float
+  OpenEXR; display-referred 16-bit for LDR) with no stale "saved as display-referred 16-bit" claim.
+  Selecting another Output refreshes the facts and the status bar through a new `_refresh_status`
+  seam (called from `_on_selection_changed` and after each evaluation) without any evaluation pass.
+  Validation and diagnostics stay in separate labelled groups; `docs/compositor.md` records the new
+  facts content.
+
+New tests (pinned names, all in `tests/test_compositor_window.py`):
+`test_facts_panel_reports_source_path_error_actual_composite_frame_and_separate_groups` (source path in
+facts, actual composite dims, always-named viewer, Frame 0 → Frame 5 after `set_frame(5)`, honest
+wording, missing source replaces stale facts, distinct Validation/Diagnostics headings),
+`test_facts_set_diagnostics_and_properties_diagnostic_display_for_missing_read_image` (relative path,
+reason, node id and title in facts and Properties; stored param stays relative; healthy selection
+clears both), `test_theme_recolour_preserves_facts_diagnostics_and_validation` (both groups survive
+theme and direct recolour), `test_undo_redo_and_evaluate_do_not_lose_or_duplicate_diagnostics`
+(exactly one diagnostic across edit/undo/redo/evaluate; node removal clears it; healthy branch stays
+previewed) and `test_multi_viewer_active_label_and_dims_in_facts` (two viewers of different
+dimensions; facts and status follow the selection with a `_job_runner` spy proving no evaluation
+call).
+
+### Verification (WP4-7)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 496 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-7 exit criteria verified: facts report the source path, the composite's actual `W × H`, the
+always-named active viewer and the frame; a missing source replaces stale facts with the load error;
+validation problems and diagnostics appear under distinct headings; the missing Read Image diagnostic
+names path/reason/node in facts and Properties and a healthy selection clears them; recolour preserves
+both groups; undo/redo/evaluate neither lose nor duplicate diagnostics and node removal clears them;
+selection switches facts/status without an evaluation call.

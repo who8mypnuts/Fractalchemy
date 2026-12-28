@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-6 are complete, tested and pushed on branch `compositor`; WP4-7 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-7 are complete, tested and pushed on branch `compositor`; WP4-8 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -39,7 +39,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP4-4 — make Time nodes use evaluation frame + stored offset | Completed | `aeb6154` |
 | WP4-5 — add the current-frame control to the window | Completed | `de2ea95` |
 | WP4-6 — clear undo/redo history when the source image switches | Completed | `b8ac29d` |
-| Remaining tasks (WP4-7 onward) | Pending | — |
+| WP4-7 — update Facts/Properties UI for diagnostics, frames, and honest save wording | Completed | `d72fbca` |
+| Remaining tasks (WP4-8 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
@@ -820,4 +821,38 @@ gesture closes safely; `open_with_path(B, keep_graph=False)` loads B's stored gr
 clears history and resets the frame, leaving A's stored graph unchanged; both pinned test names are
 retained with updated assertions and docstring ledger notes.
 
-Next task: **WP4-7** — update Facts/Properties UI for diagnostics, frames, and honest save wording.
+Next task: **WP4-8** — document colour/frame/source changes and migration notes (WP4).
+
+* **WP4-7 (`d72fbca`) — update Facts/Properties UI for diagnostics, frames, and honest save wording** — the facts
+  panel now names the source path in the source block (`set_source` gains a `path` parameter; the load error still
+  replaces the whole block), the active Output is always named (`showing <b>Output</b>` even with one viewer), the
+  current frame is shown (`Frame N`) and the honest save wording (scene-linear float OpenEXR / display-referred 16-bit
+  LDR) is asserted absent of the old "saved as display-referred 16-bit" claim. `set_composite` gains a `frame`
+  parameter. Selecting another Output refreshes the facts and the status bar (new `_refresh_status` seam, called from
+  `_on_selection_changed` and after evaluation) without any evaluation call. Validation and diagnostics remain in
+  separate labelled groups. `docs/compositor.md` records the new facts content.
+
+New tests (pinned names, all in `tests/test_compositor_window.py`):
+`test_facts_panel_reports_source_path_error_actual_composite_frame_and_separate_groups`,
+`test_facts_set_diagnostics_and_properties_diagnostic_display_for_missing_read_image`,
+`test_theme_recolour_preserves_facts_diagnostics_and_validation`,
+`test_undo_redo_and_evaluate_do_not_lose_or_duplicate_diagnostics` and
+`test_multi_viewer_active_label_and_dims_in_facts` (the last spies on `_job_runner` to prove selection switches
+facts/status without an evaluation pass).
+
+### Verification (WP4-7)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 496 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-7 acceptance verified: facts report the source path, the composite's actual `W × H`, the always-named active
+viewer and the frame (0 then 5 after `set_frame(5)`); a missing source replaces stale facts with the load error;
+validation problems and diagnostics appear under distinct "Validation" / "Diagnostics" headings; a missing Read
+Image's diagnostic names the relative path, reason, node id and title in facts and Properties (stored param stays
+relative) and a healthy selection clears them; theme recolour preserves both groups; undo/redo/evaluate neither
+lose nor duplicate diagnostics and node removal clears them while the healthy branch stays previewed; two viewers
+of different dimensions update facts and status on selection without an evaluation call.
