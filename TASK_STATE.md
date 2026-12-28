@@ -1440,4 +1440,43 @@ old 1); negative/non-integer direct arithmetic matches the pinned cases; saved `
 field follows the context domain even with a resized branch elsewhere; and downstream frame changes respond
 through `evaluate` and `evaluate_all`.
 
-Next task: **WP4-5** — add the current-frame control to the window and thread it through evaluation.
+* **WP4-5 (`de2ea95`) — add the current-frame control to the window and thread it through evaluation** —
+  `fractalchemy/ui/compositor/window.py` gains the session frame: a compact toolbar `window.frame_spin`
+  (QSpinBox, tooltip exactly "Evaluation frame", minimum 0, maximum `config.COMPOSITOR_FRAME_MAX` = 100000
+  — new constant in `fractalchemy/config.py` — single step 1, default 0), the `window.frame` property and
+  `set_frame`. The frame is session state, never written to QSettings. Every evaluation request now flows
+  through one `_schedule_evaluation()` path arming the existing debounce timer, and `_evaluate` passes
+  `frame=self._frame` into evaluation through a new `_job_runner` seam (default `_run_job`: one isolated
+  pass returning `(images, diagnostics, failed_nodes)`, behaviour-identical to the previous inline
+  evaluator) that WP5-5 will swap for a window-owned worker. The deterministic
+  `wait_for_evaluation(timeout)` / `evaluate_sync()` seams exist under their WP5-5-owned names, so no
+  competing seam was designed. A different source path resets the frame/spin to 0 before evaluating
+  (`_reset_frame` in `open_with_path`); a same-path refresh keeps it; frame changes touch neither the graph
+  nor its undo history; `closeEvent` stops the debounce timer. `docs/compositor.md` records the control and
+  its session/reset semantics.
+
+Tests: `tests/test_compositor_window.py` gains `test_window_has_frame_control_default_zero`,
+`test_frame_change_passes_frame_to_evaluation_and_updates_time_output` (Time → colour ramp #000000/#ffffff
+→ viewer; a `_job_runner` spy records the `frame` kwarg for both `set_frame(3)` and `frame_spin.setValue(4)`;
+the composite equals standalone `evaluate(..., frame=n)` within 1e-5 — black at 0, white for n ≥ 1),
+`test_frame_change_preserves_graph_and_undo_history` (graph `to_dict` unchanged, `can_undo` intact, undo
+still reverts the earlier edit), `test_open_new_source_resets_frame_same_path_refresh_preserves` (new source
+evaluates at the reset frame 0; refresh and same-path re-open keep frame 5),
+`test_frame_control_no_source_and_close_clean` and `test_frame_is_session_only_and_not_persisted` (no QSettings
+key containing "frame"; a reopened window starts at 0).
+
+### Verification (WP4-5)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 485 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-5 exit criteria verified: the control exists/defaults 0 with the pinned tooltip/range/step; setting the
+frame re-evaluates and changes Time-dependent output; the frame is passed to the job; graph/undo unchanged;
+new source resets the frame to 0 before evaluating while same-path refresh preserves it; no source and close
+are clean (timer stopped); and the frame is session-only with no QSettings frame key.
+
+Next task: **WP4-6** — clear undo/redo history when the source image switches.
