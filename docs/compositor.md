@@ -151,7 +151,13 @@ scalar / value / time outputs (including `shape`'s `matte` and `noise` / `vorono
 seed and resolution. `read_image` caches the raw source pixels by resolved path in the per-evaluation
 `context.images` cache (no re-read on repeat calls) and resamples them through the shared alpha-safe `_resample_image`
 sampler into the current context domain on every call, so transparent hidden RGB never bleeds into visible pixels and
-changing context dimensions never returns a stale cached raster. `color_ramp` fits its scalar input to the context
+changing context dimensions never returns a stale cached raster. Read Image paths are stored and displayed exactly as
+written (WP4-2): `~` expands, absolute paths are used as-is and relative paths resolve against the source image's
+directory — or the working directory when no source is open — and the stored parameter is never rewritten. An empty
+path is transparent and never touches the file; a missing, unreadable or undecodable file records one structured
+`read_image` diagnostic naming the node, the resolved path and the reason, isolated evaluation substitutes a
+transparent output so other branches still render, and strict `evaluate` / `evaluate_all` raise `EvaluationError`.
+Failed loads are not cached, so a file created after a failure is picked up by the next evaluation. `color_ramp` fits its scalar input to the context
 domain; `matte_from_depth` remains an inherit kind, following the supplied depth field's shape and falling back to
 the context domain when absent.
 

@@ -8,11 +8,18 @@ kind actually runs.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pytest
+from PIL import Image
 
-from fractalchemy.compositor import (CompositorGraph, Link, evaluate, evaluate_all, recipe, sockets_compatible)
+from fractalchemy.compositor import (CompositorGraph, EvaluationDiagnostic, EvaluationError, GraphEvaluator, Link,
+                                     evaluate, evaluate_all, recipe, sockets_compatible)
+from fractalchemy.compositor import images as compositor_images
 from fractalchemy.compositor.graph import CompositorGraph as GraphAlias
+from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.nodes import (ADDABLE_KINDS, NODE_KINDS, EvalContext, SocketType, default_params,
                                            image_value, mask_value, process_node, scalar_value, vector_value)
 
@@ -225,13 +232,266 @@ def test_generators_use_the_project_resolution_not_the_source_pixels():
 
 
 def test_read_image_node_is_optional_and_degrades_to_transparent(tmp_path):
+    # WP4-2 / WP8-3 ledger: a missing Read Image file now records one structured `read_image`
+    # diagnostic (node id, resolved path, reason) while the node still degrades to transparent
+    # zeros at the context domain under isolated evaluation.
     graph = CompositorGraph()
     graph.add_node("input", 0, 0)
-    read = graph.add_node("read_image", 200, 0, {"path": str(tmp_path / "missing.png")})
+    missing = str(tmp_path / "missing.png")
+    read = graph.add_node("read_image", 200, 0, {"path": missing})
     viewer = graph.add_node("viewer", 400, 0)
     graph.connect(read.id, viewer.id)
-    out = evaluate(graph, _pixels(0.0))
+    diagnostics: list[EvaluationDiagnostic] = []
+    evaluator = GraphEvaluator(graph, _pixels(0.0), isolate=True, diagnostics=diagnostics)
+    out = evaluator.viewer_image(viewer.id)
     assert out is not None and out.shape == (12, 16, 4) and float(out[..., 3].max()) == 0.0
+    assert len(diagnostics) == 1
+    entry = diagnostics[0]
+    assert entry.kind == "read_image" and entry.node_id == read.id and entry.title == "Read Image"
+    assert str(Path(missing).resolve()) in entry.message and "not found" in entry.message
+    assert entry.severity == "error" and entry.fatal
+
+
+# --- WP4-2: Read Image path resolution and load diagnostics -----------------------------------------------------
+def _write_png8(path: Path, rgba: tuple[int, int, int, int], size: tuple[int, int] = (6, 4)) -> Path:
+    """A PNG filled with one exact RGBA byte value; `size` is (width, height)."""
+    width, height = size
+    Image.fromarray(np.tile(np.array(rgba, dtype=np.uint8), (height, width, 1)), "RGBA").save(path)
+    return path
+
+
+def _read_image_graph(path_param: str, with_invert_branch: bool = False):
+    """An input → Read Image → Output graph, optionally with a second input → invert → Output branch."""
+    graph = CompositorGraph()
+    graph.add_node("input", 0, 0)
+    read = graph.add_node("read_image", 200, 0, {"path": path_param})
+    viewer = graph.add_node("viewer", 400, 0)
+    graph.connect(read.id, viewer.id)
+    other = None
+    if with_invert_branch:
+        invert = graph.add_node("invert", 200, 220)
+        other = graph.add_node("viewer", 400, 220)
+        graph.connect(graph.input_node().id, invert.id)
+        graph.connect(invert.id, other.id)
+    return graph, read, viewer, other
+
+
+def test_read_image_relative_path_resolves_against_source_directory(tmp_path):
+    ref = tmp_path / "ref"
+    (ref / "sub").mkdir(parents=True)
+    source = _write_png8(ref / "source.png", (200, 100, 50, 255))
+    second = _write_png8(ref / "sub" / "second.png", (10, 20, 30, 255))
+    expected = load_image(second).pixels
+
+    graph, read, _viewer, _other = _read_image_graph("sub/second.png")
+    out = evaluate(graph, _pixels(0.0, size=(6, 4)), str(source))
+    assert out is not None and out.shape == (4, 6, 4)
+    np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+    assert read.params["path"] == "sub/second.png"                    # the stored param is never rewritten
+
+    graph, _read, _viewer, _other = _read_image_graph(str(second))    # an absolute path loads the same file
+    absolute = evaluate(graph, _pixels(0.0, size=(6, 4)), str(source))
+    assert absolute is not None
+    np.testing.assert_allclose(absolute, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_read_image_tilde_and_empty_path_behavior(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    own = _write_png8(tmp_path / "img.png", (5, 200, 90, 255))
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    _write_png8(ref / "from_source.png", (250, 5, 5, 255))
+    source = _write_png8(ref / "source.png", (0, 0, 0, 255))
+    expected = load_image(own).pixels
+
+    calls: list[str] = []
+    real_load = compositor_images.load_image
+
+    def spy(requested):
+        calls.append(str(requested))
+        return real_load(requested)
+
+    monkeypatch.setattr(compositor_images, "load_image", spy)
+
+    # "~/img.png" expands against HOME even with a source loaded.
+    tilde = {"path": "~/img.png"}
+    out = process_node("read_image", {}, tilde, EvalContext(6, 4, source_path=str(source)))["output"].array
+    np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+    assert tilde["path"] == "~/img.png"                               # stored param untouched
+
+    # A relative path resolves against the source directory, not the working directory.
+    from_source = {"path": "from_source.png"}
+    out = process_node("read_image", {}, from_source, EvalContext(6, 4, source_path=str(source)))["output"].array
+    np.testing.assert_allclose(out, load_image(ref / "from_source.png").pixels, rtol=1e-5, atol=1e-6)
+    assert from_source["path"] == "from_source.png"
+
+    # With no source, a relative path resolves against the working directory.
+    from_cwd = {"path": "img.png"}
+    out = process_node("read_image", {}, from_cwd, EvalContext(6, 4))["output"].array
+    np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
+    assert from_cwd["path"] == "img.png"
+    assert calls == [str(Path("~/img.png").expanduser().resolve()), str((ref / "from_source.png").resolve()),
+                     str((tmp_path / "img.png").resolve())]
+
+    # An empty path is transparent with no diagnostic of any severity and no file access at all.
+    empty = {"path": ""}
+    collected: list[EvaluationDiagnostic] = []
+    context = EvalContext(6, 4, on_diagnostic=collected.append)
+    out = process_node("read_image", {}, empty, context)["output"].array
+    assert out.shape == (4, 6, 4) and not out.any()
+    assert context.diagnostics in (None, []) and collected == []
+    assert len(calls) == 3
+    assert empty["path"] == ""
+
+
+def test_read_image_missing_corrupt_and_unreadable_files_record_diagnostics(tmp_path, monkeypatch):
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    source = ref / "source.png"
+    _write_png8(source, (10, 20, 30, 255))
+    source_pixels = _pixels(0.25, size=(6, 4))
+
+    def isolated(path_param: str):
+        graph, read, viewer, other = _read_image_graph(path_param, with_invert_branch=True)
+        diagnostics: list[EvaluationDiagnostic] = []
+        evaluator = GraphEvaluator(graph, source_pixels, str(source), isolate=True, diagnostics=diagnostics)
+        return evaluator, diagnostics, read.id, viewer.id, other.id
+
+    # A missing relative path: one diagnostic naming node / resolved path / reason, transparent
+    # output, and the other viewer branch still renders.
+    evaluator, diagnostics, read_id, viewer_id, other_id = isolated("missing.png")
+    out = evaluator.viewer_image(viewer_id)
+    assert out is not None and out.shape == (4, 6, 4) and float(out[..., 3].max()) == 0.0
+    other = evaluator.viewer_image(other_id)
+    assert other is not None and other.shape == (4, 6, 4)
+    np.testing.assert_allclose(other[..., :3], 0.75, rtol=1e-5, atol=1e-6)   # invert of the 0.25 input
+    assert len(diagnostics) == 1
+    entry = diagnostics[0]
+    resolved = str((ref / "missing.png").resolve())
+    assert entry.kind == "read_image" and entry.node_id == read_id and entry.title == "Read Image"
+    assert resolved in entry.message and "not found" in entry.message
+    assert entry.severity == "error" and entry.fatal
+    assert resolved not in evaluator.context.image_cache()             # no negative caching
+
+    # Corrupt bytes: the diagnostic names the path and keeps the decoder error; strict evaluation
+    # raises EvaluationError with the same detail.
+    corrupt = _write_png8(ref / "corrupt.png", (1, 2, 3, 255))
+    corrupt.write_bytes(b"not a png")
+    evaluator, diagnostics, read_id, viewer_id, _other_id = isolated("corrupt.png")
+    out = evaluator.viewer_image(viewer_id)
+    assert out is not None and float(out[..., 3].max()) == 0.0
+    assert len(diagnostics) == 1
+    entry = diagnostics[0]
+    assert str(corrupt.resolve()) in entry.message and entry.kind == "read_image"
+    assert "ImageLoadError" in entry.detail
+    graph, _read, _viewer, _other = _read_image_graph("corrupt.png")
+    with pytest.raises(EvaluationError) as excinfo:
+        evaluate(graph, source_pixels, str(source))
+    assert excinfo.value.diagnostic.kind == "read_image"
+    assert excinfo.value.diagnostic.detail == entry.detail
+
+    # A directory path: named in the diagnostic, no crash.
+    directory = ref / "directory"
+    directory.mkdir()
+    evaluator, diagnostics, _read_id, viewer_id, _other_id = isolated(str(directory))
+    out = evaluator.viewer_image(viewer_id)
+    assert out is not None and float(out[..., 3].max()) == 0.0
+    assert len(diagnostics) == 1
+    assert str(directory.resolve()) in diagnostics[0].message and diagnostics[0].kind == "read_image"
+
+    # An unreadable file: same contract (skipped where permissions are not enforced).
+    locked = _write_png8(ref / "locked.png", (1, 2, 3, 255))
+    locked.chmod(0o000)
+    try:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("root ignores file permissions")
+        if os.access(locked, os.R_OK):
+            pytest.skip("file permissions are not enforced in this environment")
+        evaluator, diagnostics, _read_id, viewer_id, _other_id = isolated("locked.png")
+        out = evaluator.viewer_image(viewer_id)
+        assert out is not None and float(out[..., 3].max()) == 0.0
+        assert len(diagnostics) == 1
+        assert str(locked.resolve()) in diagnostics[0].message
+        assert "Permission denied" in diagnostics[0].detail
+    finally:
+        locked.chmod(0o644)
+
+    # A decoder that returns an invalid / empty raster: one diagnostic, no silent (1, 1, 4) result,
+    # and the output stays at the context domain.
+    class _BadImage:
+        pixels = np.zeros((1, 1, 3), np.float32)
+
+    monkeypatch.setattr(compositor_images, "load_image", lambda _requested: _BadImage())
+    evaluator, diagnostics, _read_id, viewer_id, _other_id = isolated("anything.png")
+    out = evaluator.viewer_image(viewer_id)
+    assert out is not None and out.shape == (4, 6, 4) and float(out[..., 3].max()) == 0.0
+    assert len(diagnostics) == 1
+    assert str((ref / "anything.png").resolve()) in diagnostics[0].message
+    assert "unexpected shape" in diagnostics[0].message and diagnostics[0].kind == "read_image"
+
+
+def test_missing_read_image_file_created_later_is_not_negatively_cached(tmp_path):
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    source = _write_png8(ref / "source.png", (10, 20, 30, 255))
+    target = ref / "later.png"
+    source_pixels = _pixels(0.25, size=(6, 4))
+
+    def evaluate_once() -> tuple[GraphEvaluator, list[EvaluationDiagnostic], np.ndarray]:
+        graph, _read, viewer, _other = _read_image_graph("later.png")
+        diagnostics: list[EvaluationDiagnostic] = []
+        evaluator = GraphEvaluator(graph, source_pixels, str(source), isolate=True, diagnostics=diagnostics)
+        out = evaluator.viewer_image(viewer.id)
+        return evaluator, diagnostics, out
+
+    evaluator, diagnostics, out = evaluate_once()
+    assert out is not None and float(out[..., 3].max()) == 0.0
+    assert len(diagnostics) == 1
+    assert str(target.resolve()) not in evaluator.context.image_cache()
+
+    _write_png8(target, (90, 200, 10, 255))                            # the file appears after the failure
+    evaluator, diagnostics, out = evaluate_once()
+    assert diagnostics == []
+    np.testing.assert_allclose(out, load_image(target).pixels, rtol=1e-5, atol=1e-6)
+
+
+def test_read_image_valid_behaviour_preserved_context_dims(tmp_path, monkeypatch):
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    source = _write_png8(ref / "source.png", (0, 0, 0, 255))
+    picked = _write_png8(ref / "picked.png", (20, 80, 240, 255))
+    expected = load_image(picked).pixels
+
+    calls: list[str] = []
+    real_load = compositor_images.load_image
+
+    def spy(requested):
+        calls.append(str(requested))
+        return real_load(requested)
+
+    monkeypatch.setattr(compositor_images, "load_image", spy)
+
+    # One graph, two Read Image nodes (one relative, one absolute) that resolve to the same file.
+    graph = CompositorGraph()
+    graph.add_node("input", 0, 0)
+    relative = graph.add_node("read_image", 200, 0, {"path": "picked.png"})
+    absolute = graph.add_node("read_image", 200, 200, {"path": str(picked)})
+    first_viewer = graph.add_node("viewer", 400, 0)
+    second_viewer = graph.add_node("viewer", 400, 200)
+    graph.connect(relative.id, first_viewer.id)
+    graph.connect(absolute.id, second_viewer.id)
+
+    results = evaluate_all(graph, _pixels(0.0, size=(6, 4)), str(source))
+    assert len(calls) == 1                                             # one load per resolved path per job
+    for image in results.values():
+        assert image is not None and image.shape == (4, 6, 4)
+        np.testing.assert_allclose(image, expected, rtol=1e-5, atol=1e-6)
+        assert float(image[..., 3].min()) == 1.0                       # opaque: no hidden-RGB fringe
+
+    # A fresh job (new context / cache) reads the file again.
+    evaluate_all(graph, _pixels(0.0, size=(6, 4)), str(source))
+    assert len(calls) == 2
 
 
 def test_a_cycle_is_still_refused_with_typed_sockets():

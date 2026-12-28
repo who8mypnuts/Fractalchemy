@@ -3,6 +3,7 @@
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1655,3 +1656,44 @@ def test_window_shows_diagnostic_and_keeps_unaffected_viewer_previewable(composi
     qapp.processEvents()
     assert fired == [True]
     assert disconnected.id in graph.nodes
+
+
+def test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_absolute(compositor, qapp,
+                                                                                          monkeypatch, tmp_path):
+    window, _settings = compositor
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    source = _png8(ref / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id, "output", "input")
+    _evaluate_now(window)
+
+    # The unresolved relative path appears in the Diagnostics group and the status bar, with the
+    # resolved path; the stored parameter stays relative until the user browses.
+    facts = window.panel.diagnostics.text()
+    status = window.statusBar().currentMessage()
+    resolved = str((ref / "missing.png").resolve())
+    for text in (facts, status):
+        assert "missing.png" in text and "Read Image" in text and read.id in text
+        assert resolved in text
+    assert not window.panel.diagnostics_group.isHidden()
+    assert graph.nodes[read.id].params["path"] == "missing.png"
+
+    # Selecting the failing node surfaces its diagnostic in Properties.
+    window.canvas.select(read.id)
+    assert "missing.png" in window.properties.diagnostics_text()
+    assert "missing.png" in window.properties.diagnostic_label.text()
+
+    # Browse stores the absolute chosen file; evaluation then succeeds and every diagnostic clears.
+    picked = _png8(tmp_path / "picked.png", (200, 40, 40, 255), size=(6, 4))
+    monkeypatch.setattr(window_module, "QFileDialog",
+                        SimpleNamespace(getOpenFileName=lambda *_args, **_kwargs: (str(picked), "")))
+    window._browse_read_image(read.id, "path")
+    assert graph.nodes[read.id].params["path"] == str(picked)
+    _evaluate_now(window)
+    assert window.diagnostics == []
+    assert window.panel.diagnostics_group.isHidden()
+    assert window.properties.diagnostics_text() == ""
+    assert window.composite is not None

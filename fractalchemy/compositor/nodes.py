@@ -31,7 +31,7 @@ from scipy import ndimage
 from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
                     sample_premultiplied, shift_plane, shift_premultiplied, unpremultiply)
 from .colour import decode_colour_param, linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
-from .diagnostics import EvaluationDiagnostic
+from .diagnostics import EvaluationDiagnostic, EvaluationError
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 # Explicit geometry never allocates a raster larger than this in either dimension (WP3-3).
@@ -1172,7 +1172,8 @@ def _resized(plane: np.ndarray, height: int, width: int) -> np.ndarray:
 #   `ellipse_mask`, `value`): build arrays at the context (reference) resolution from `context.height` /
 #   `context.width`; they never read an upstream shape.  `_read_image` caches the raw source pixels by
 #   resolved path and resamples them into the context domain through the alpha-safe `_resample_image`
-#   helper (WP3-4).
+#   helper (WP3-4); relative paths resolve against the source directory and load failures become
+#   structured `read_image` diagnostics (WP4-2).
 # * pointwise grades (`exposure`, `gamma`, `brightness`, `contrast`, `saturation`, ...): call
 #   `to_image(inputs["input"], context)` — under the WP3-2 default (`fit=False`) the value keeps its own
 #   shape, so a grade no longer stretches a resized input back to the source canvas.  No further change.
@@ -3324,26 +3325,69 @@ def _shape(inputs, params, context):
     return {"output": image_value(_zero_unsafe_rgb(image)), "matte": mask_value(matte)}
 
 
+def _resolve_read_image_path(raw: str, context: EvalContext) -> Path:
+    """Resolve a stored Read Image parameter against the source, without rewriting it.
+
+    WP4-2: ``~`` expands to the home directory and an absolute path is used as-is; a relative path
+    resolves against ``Path(context.source_path).parent`` when a source is loaded, otherwise against
+    ``Path.cwd()``.  The stored parameter itself is never changed.
+    """
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    base = Path(context.source_path).parent if context.source_path else Path.cwd()
+    return base / candidate
+
+
+def _read_image_pixels_ok(pixels: Any) -> bool:
+    """Whether a decoded Read Image raster is a non-empty ``(H, W, 4)`` array."""
+    return (isinstance(pixels, np.ndarray) and pixels.ndim == 3 and pixels.shape[2] == 4
+            and pixels.shape[0] > 0 and pixels.shape[1] > 0)
+
+
+def _read_image_diagnostic(context: EvalContext, key: str, reason: str, detail: str = "") -> EvaluationDiagnostic:
+    """One structured ``read_image`` failure record naming the node, the resolved path and the reason."""
+    return EvaluationDiagnostic(severity="error", node_id=context.node_id, kind="read_image",
+                                title=context.node_title, message=f"{key}: {reason}", detail=detail,
+                                fatal=True)
+
+
 @_processor("read_image")
 def _read_image(inputs, params, context):
     """Load a source image at the reference domain, cached by resolved path and resampled alpha-safely.
 
-    The cache holds the raw source pixels, so the same file can be reused across contexts of different
-    dimensions without returning a stale resampled raster; each call resamples to the current context
-    through `_resample_image` (premultiplied, so hidden RGB under transparent pixels never bleeds).
+    The stored path parameter is used exactly as written (WP4-2): ``~`` expands, absolute paths are
+    taken as-is and relative paths resolve against the source image's directory — or the working
+    directory when no source is loaded — and the parameter itself is never rewritten.  The cache holds
+    the raw source pixels keyed by the resolved path, so the same file can be reused across contexts of
+    different dimensions without returning a stale resampled raster; each call resamples to the current
+    context through `_resample_image` (premultiplied, so hidden RGB under transparent pixels never
+    bleeds).  An empty parameter is transparent zeros with no diagnostic and no file access.  A missing,
+    unreadable or undecodable file records one ``read_image`` diagnostic and raises
+    ``EvaluationError``: isolated evaluation substitutes transparent defaults at the context domain so
+    other branches still render, strict evaluation stops.  Failures are never cached, so a file created
+    after a failed load is picked up by the next evaluation.
     """
-    path = str(params.get("path", "")).strip()
-    if not path:
+    raw = str(params.get("path", "")).strip()
+    if not raw:
         return {"output": image_value(np.zeros((context.height, context.width, 4), np.float32))}
-    key = str(Path(path).expanduser().resolve())
+    key = str(_resolve_read_image_path(raw, context).resolve())
     cache = context.image_cache()
-    if key not in cache:
+    pixels = cache.get(key)
+    if pixels is None:
+        from .images import ImageLoadError, load_image
         try:
-            from .images import load_image
-            cache[key] = load_image(key).pixels
-        except Exception:                                                 # noqa: BLE001 - a missing file is not fatal
-            cache[key] = np.zeros((1, 1, 4), np.float32)
-    return {"output": image_value(_resample_image(cache[key], context.width, context.height, 1))}
+            pixels = load_image(key).pixels
+        except (ImageLoadError, OSError, ValueError) as exc:
+            reason = "not found" if not Path(key).exists() else "could not be loaded"
+            raise EvaluationError(_read_image_diagnostic(context, key, reason,
+                                                         f"{type(exc).__name__}: {exc}")) from exc
+        if not _read_image_pixels_ok(pixels):
+            shape = tuple(getattr(pixels, "shape", ()))
+            raise EvaluationError(_read_image_diagnostic(context, key, "decoded image has an unexpected shape",
+                                                         f"shape {shape}"))
+        cache[key] = pixels
+    return {"output": image_value(_resample_image(pixels, context.width, context.height, 1))}
 
 
 @_processor("constant_mask")
