@@ -86,9 +86,10 @@ edges:
 | Colour parameters | stored and displayed as display-coded `#rrggbb` / `#rrggbbaa` sRGB hex; decoded once to linear at consumption through the shared sRGB EOTF (`colour.decode_colour_param`, RGB linearised, alpha untouched) |
 
 Colour parameters keep their human-readable hex storage and editor round-trip. Every colour-consuming processor
-decodes the hex once with the shared sRGB transfer function, so `#808080` becomes linear RGB `≈0.2158605`
-(`#000000` stays 0 and `#ffffff` stays 1; `#rrggbbaa` alpha is preserved by the colour node). Existing graphs
-therefore intentionally render darker for display-coded mid-tones; white and black endpoints are unchanged.
+decodes the hex once with the shared sRGB transfer function, so `#808080` becomes linear RGB `≈0.2159`
+(about `0.216`; exactly `≈0.2158605`; `#000000` stays 0 and `#ffffff` stays 1; `#rrggbbaa` alpha is preserved by
+the colour node). Existing graphs therefore intentionally render darker for display-coded mid-tones; white and
+black endpoints are unchanged.
 Colour socket values already carry linear RGBA components and `to_colour` returns them without another transfer
 (`colour_value` / `to_colour` are not decoded a second time). `color_space` remains an explicit `sRGB → linear` /
 `Linear → sRGB` image conversion using the same shared helpers — it is never inserted automatically and is not
@@ -328,8 +329,39 @@ contract, while fully opaque grading and compositing outputs are numerically unc
 
 The coverage test, the AST duplicate-premultiply guard and the pinned references in `tests/test_compositor_alpha.py`
 verify per-kind classification, fringe paths, blend/Porter-Duff formulas and unchanged opaque results. See the WP4
-colour-and-appearance notes for colour-parameter linearisation and frame/source changes; those notes intentionally
-leave this alpha contract unchanged.
+changes and migration notes below for colour-parameter linearisation and frame/source changes; those notes
+intentionally leave this alpha contract unchanged.
+
+## WP4 changes and migration notes
+
+This section collects every intentional WP4 appearance/behaviour change for graphs saved by earlier versions; each
+item is stated once here. The WP2 alpha correction and the WP3 dimension change are documented in their own
+sections above, and WP8-3 consolidates all appearance changes into the final migration section.
+
+* **Colour parameters are linearised at consumption** (WP4-1). Colour parameters stay stored and edited as
+  display-coded sRGB hex, but every colour-consuming node now decodes the RGB once through the shared sRGB EOTF,
+  so `#808080` renders as linear `≈0.2159` (about `0.216`) instead of display `0.5`. Old graphs therefore
+  intentionally darken in the mid-tones; `#000000` and `#ffffff` are unchanged, and nothing is rewritten — the
+  migration happens purely at consumption (see the colour table above).
+* **Read Image resolves relative paths against the source and reports failures** (WP4-2). Relative paths resolve
+  against the source image's directory (the working directory when no source is open), `~` expands and the stored
+  parameter is never rewritten. A missing, unreadable or undecodable file records one `read_image` diagnostic
+  naming the node, the resolved path and the reason — it no longer vanishes without a word; isolated evaluation
+  still substitutes a transparent output so other viewers keep rendering (see the diagnostics section above).
+* **Time emits frame + offset, and the window has a frame control** (WP4-4, WP4-5). The stored `"frame"` parameter
+  key is retained but now means an offset (UI label "Offset", default 0): the node emits `context.frame + offset`,
+  so old graphs behave exactly as before at frame 0. The toolbar **Frame** control (default 0) drives the
+  evaluation frame; it is session state (never persisted), resets to 0 when a different source path opens, and
+  changing it never touches the graph or its undo history.
+* **Switching the source clears undo/redo** (WP4-6). The node setup is kept and stored under the new path, but the
+  undo/redo history resets — a switch is a fresh edit session, not an undoable step; a same-path refresh keeps the
+  history.
+* **Diagnostics are visible in the UI** (WP4-3, WP4-7). Evaluation and load failures appear as structured
+  diagnostics: a concise count in the status bar, a "Diagnostics" group in the facts panel separate from the
+  "Validation" group, and the selected node's diagnostics in Properties.
+
+None of these changes touch the alpha contract above: colour decoding preserves `#rrggbbaa` alpha, Read Image
+fallbacks keep alpha 0, and frame/undo changes are session state only.
 
 ## Node kinds
 
@@ -471,7 +503,7 @@ tests/test_compositor_alpha.py   the shared premultiplied-alpha helpers (WP2 con
 tests/test_compositor_colour.py  sRGB transfer, colour decoding, display-transform registry, save/display boundary
 tests/test_compositor_typed.py   typed sockets, multi-port nodes, several viewers, migration
 tests/test_compositor_window.py  the window, the canvas, the panels and the render-window buttons
-tests/test_compositor_docs.py    the WP1 documentation checks (linear EXR / display registry wording)
+tests/test_compositor_docs.py    the WP1–WP4 documentation checks (linear EXR / display wording, alpha contract, domains, WP4 migration notes)
 ```
 
 The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the

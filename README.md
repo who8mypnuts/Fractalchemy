@@ -777,12 +777,21 @@ image from disk, never carries a render's array, and never touches the fractal.
   the source image in `QSettings` (`compositor/presets`), so a look can be reused across renders.
 * **Linear light** — the working image is `(H, W, 4)` float32, linear, straight alpha. Display and LDR output go
   through the scene's display-transform registry (initial *Standard sRGB*), and EXR data is linear; non-EXR files
-  are linearised on load, and an associated-alpha EXR is unpremultiplied. The facts panel says what the file held:
+  are linearised on load, and an associated-alpha EXR is unpremultiplied. Colour parameters stay stored as
+  display-coded sRGB hex but are linearised at consumption, so mid-tones in older graphs intentionally render
+  darker (white and black unchanged). The facts panel says what the file held:
   size, channels, colour space, alpha mode and values. Our own render attributes (`fractalchemy:colorspace`,
   `fractalchemy:alpha`) are the authority; a foreign EXR is treated as linear Rec.709 / sRGB primaries with
   associated alpha and says so.
+* **Frame and Time** — the toolbar **Frame** box (default 0) sets the evaluation frame: a Time node emits
+  `frame + its Offset` parameter (the stored `frame` key is retained and now means the offset, default 0). The
+  frame is session state — never persisted — resets to 0 when a different source opens, and changing it never
+  touches the graph or its undo history.
 * **Refresh** (`Ctrl+R`) re-reads the source file and re-evaluates. Edits re-evaluate on the GUI thread after a short
   debounce (`config.COMPOSITOR_EVAL_MS`); only the viewer is downscaled — the working image stays full resolution.
+  Read Image paths resolve against the source file's directory (the stored path stays as written), and a missing or
+  corrupt file is reported as a diagnostic in the status bar, the facts panel and Properties instead of vanishing
+  without a word — the rest of the graph keeps previewing.
 * **Save…** (`Ctrl+S`) writes through the renderer's own writer, so every shared format and its options behave the
   same (16-bit PNG / TIFF, linear half / float EXR, …). The first save asks where (*Save As…*, `Ctrl+Shift+S`), beside
   the source by default; later saves reuse that name and encoding, while *Save As…* writes another version. OpenEXR
@@ -792,7 +801,8 @@ image from disk, never carries a render's array, and never touches the fractal.
   list and parameters, plain text) is embedded in the file. Renderer output is unchanged.
 * **Persistence** — the graph is stored in `QSettings` (`compositor/graphs`, keyed by the source path) on every edit;
   reopening an image restores its setup, and changing the input keeps the setup (storing it under the new path)
-  instead of resetting it. The display transform is stored under `compositor/display_transform`. Undo history is not
+  instead of resetting it — but the switch clears the undo/redo history, so the new path starts a fresh edit
+  session. The display transform is stored under `compositor/display_transform`. Undo history is not
   persisted. Closing the window hides it (the graph stays); the main window hides it on quit.
 
 ### Gradient Library window

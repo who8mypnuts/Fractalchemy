@@ -190,3 +190,81 @@ def test_wp3_task_state_log_and_verification_command():
         assert suite in section, f"TASK_STATE.md WP3 verification is missing {suite}"
     assert "QT_QPA_PLATFORM=offscreen" in section
     assert "exit" in lowered and "domain" in lowered
+
+
+def test_wp4_docs_describe_colour_frame_read_image_undo_and_diagnostics():
+    docs = _read("docs/compositor.md")
+    lowered = docs.lower()
+    flat = " ".join(docs.split()).lower()
+
+    # The migration/appearance section exists and the old dangling cross-reference is gone.
+    headings = re.findall(r"(?m)^#{1,6}\s+(.*)$", docs)
+    assert any("wp4" in heading.lower() and "migration" in heading.lower() for heading in headings), \
+        "docs/compositor.md has no WP4 migration notes heading"
+    assert "colour-and-appearance notes" not in lowered, \
+        "docs/compositor.md still points at the removed WP4 colour-and-appearance notes"
+    assert "see the wp4 changes and migration notes below" in flat, \
+        "docs/compositor.md alpha section does not cross-reference the migration notes"
+
+    # Colour linearisation with the #808080 example and both approximate linear values.
+    for token in ("#808080", "0.216", "0.2159", "display-coded", "linearis",
+                  "white and black endpoints are unchanged", "linearised at consumption"):
+        assert token in flat, f"docs/compositor.md colour notes are missing {token!r}"
+
+    # Read Image: relative resolution against the source directory, stored path unchanged, diagnostics.
+    for phrase in ("read image", "relative paths resolve against the source image's directory",
+                   "stored parameter is never rewritten",
+                   "missing, unreadable or undecodable file records one structured `read_image` diagnostic"):
+        assert phrase in flat, f"docs/compositor.md Read Image notes are missing {phrase!r}"
+
+    # Time: key retained as offset with default 0, output frame + offset, frame control default 0.
+    for phrase in ("context.frame + offset", "default 0", "frame_spin", "never persisted", "session state"):
+        assert phrase in flat, f"docs/compositor.md Time/frame notes are missing {phrase!r}"
+
+    # Source switch keeps the graph and clears undo/redo.
+    for phrase in ("keeps the node setup but clears the history",
+                   "switching the source clears undo/redo"):
+        assert phrase in flat, f"docs/compositor.md undo notes are missing {phrase!r}"
+
+    # Diagnostics UI groups are documented.
+    for token in ("diagnostics", "validation", "properties", "status bar"):
+        assert token in lowered, f"docs/compositor.md diagnostics UI notes are missing {token!r}"
+
+    # No stale claims about a silent fallback or history surviving a source switch.
+    assert "silent transparent fallback" not in flat
+    assert "undo history stays" not in flat
+
+
+def test_wp4_task_state_log_and_verification():
+    state = _read("TASK_STATE.md")
+    wp4_sections = [section for section in state.split("\n## ") if "wp4" in section.lower()]
+    assert wp4_sections, "TASK_STATE.md has no WP4 section"
+    section = "\n".join(wp4_sections)
+    lowered = section.lower()
+
+    # WP4 completion is logged with a verification command and result.
+    assert "pytest" in lowered, "TASK_STATE.md WP4 log has no verification command"
+    assert "passed" in lowered, "TASK_STATE.md WP4 log has no test result"
+    assert "QT_QPA_PLATFORM=offscreen" in section
+    assert "wp4-8" in lowered and "complete" in lowered
+
+    # The colour, frame and undo decisions are recorded.
+    for token in ("colour", "frame", "undo"):
+        assert token in lowered, f"TASK_STATE.md WP4 log is missing the {token} decision"
+
+    # Both pinned-test updates are explicitly recorded, original function names retained.
+    assert "test_read_image_node_is_optional_and_degrades_to_transparent" in section
+    assert "test_setting_a_new_source_keeps_the_graph_and_its_history" in section
+    assert "test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path" in section
+    assert "names retained" in lowered or "original function name retained" in lowered
+
+    # The pinned ledger (§1.5) carries the owning WP4-2 / WP4-6 rows for both updates.
+    spec = _read("plans/compositor-tests.md")
+    ledger = _heading_section(spec, ("1.5", "ledger"))
+    assert ledger, "plans/compositor-tests.md has no §1.5 pinned-test ledger"
+    ledger_lowered = ledger.lower()
+    assert "test_read_image_node_is_optional_and_degrades_to_transparent" in ledger
+    assert "wp4-2" in ledger_lowered
+    assert "test_setting_a_new_source_keeps_the_graph_and_its_history" in ledger
+    assert "test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path" in ledger
+    assert "wp4-6" in ledger_lowered
