@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8 and WP4-1 are complete, tested and pushed on branch `compositor`; WP4-2 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1 and WP4-2 are complete, tested and pushed on branch `compositor`; WP4-3 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -34,7 +34,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP3-7 — own the structured diagnostic model and shape-failure contract | Completed | `67b6492` |
 | WP3-8 — document domain policies and verify WP3 | Completed | `6c0f98c` |
 | WP4-1 — decode colour parameters from sRGB display to linear at consumption | Completed | `732eff1` |
-| Remaining tasks (WP4-2 onward) | Pending | — |
+| WP4-2 — resolve Read Image paths relative to the source and surface load diagnostics | Completed | `a499dea` |
+| Remaining tasks (WP4-3 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
@@ -634,4 +635,42 @@ exact; `#rrggbbaa` alpha is preserved by the colour node; numeric/socket colour 
 twice; display-coded storage, validation and the Properties-panel editor round-trip remain unchanged; and
 `_color_space` performs one explicit image transfer only.
 
-Next task: **WP4-2** — resolve Read Image paths relative to the source and surface load diagnostics.
+* **WP4-2 (`a499dea`) — resolve Read Image paths relative to the source and surface load diagnostics** —
+  `_read_image` now resolves the stored path parameter without ever rewriting it: `Path(raw).expanduser()`
+  is taken as-is when absolute, otherwise relative paths resolve against `Path(context.source_path).parent`
+  when a source is loaded, else `Path.cwd()`. An empty path stays transparent zeros with no diagnostic and
+  no `load_image` call. Missing, unreadable, directory and decoder failures (`ImageLoadError`, `OSError`,
+  `ValueError`) and invalid/empty decoded rasters now record exactly one structured `EvaluationDiagnostic`
+  (kind `"read_image"`, severity `error`, fatal, naming node id/title, resolved path and reason with the
+  original exception detail) and raise `EvaluationError`: isolated evaluation substitutes transparent
+  defaults at the context domain so other branches still render, strict `evaluate` / `evaluate_all` raise.
+  Successful loads are cached by resolved path per context (the cache key stays `str(path.resolve())`);
+  failures are never negatively cached, so a file created after a failure loads on the next evaluation.
+  `docs/compositor.md` records the resolution order, the stored-parameter rule and the diagnostic contract.
+
+Tests: `tests/test_compositor_typed.py` updates the pinned
+`test_read_image_node_is_optional_and_degrades_to_transparent` (diagnostic plus transparent output via the
+isolated evaluator) and gains `test_read_image_relative_path_resolves_against_source_directory`,
+`test_read_image_tilde_and_empty_path_behavior`,
+`test_read_image_missing_corrupt_and_unreadable_files_record_diagnostics`,
+`test_missing_read_image_file_created_later_is_not_negatively_cached` and
+`test_read_image_valid_behaviour_preserved_context_dims`; `tests/test_compositor_window.py` gains
+`test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_absolute`.
+
+### Verification (WP4-2)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 466 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-2 acceptance verified: relative paths resolve against the source directory (cwd when no source),
+absolute paths and `~` work, and the stored parameter is never rewritten; empty paths are transparent with
+no diagnostic; missing/corrupt/directory/unreadable/malformed inputs emit one diagnostic and stay
+transparent at context dimensions without crashing, while the other viewer branch renders; a file created
+after a failure is not negatively cached; one `load_image` call serves one resolved path per job; and the
+window shows the message in facts/status/properties while Browse stores the absolute chosen file.
+
+Next task: **WP4-3** — wire diagnostics through the evaluator and window UI.

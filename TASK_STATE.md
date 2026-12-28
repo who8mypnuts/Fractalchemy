@@ -1310,4 +1310,51 @@ stay exact; `#rrggbbaa` alpha is preserved; numeric/socket colours are not doubl
 storage, validation and the Properties-panel editor are unchanged; and `_color_space` performs one explicit
 image transfer only.
 
-Next task: **WP4-2** — resolve Read Image paths relative to the source and surface load diagnostics.
+* **WP4-2 (`a499dea`) — resolve Read Image paths relative to the source and surface load diagnostics** —
+  `fractalchemy/compositor/nodes.py::_read_image` resolves the stored path parameter through the new
+  `_resolve_read_image_path` helper without ever rewriting it: `Path(raw).expanduser()` is used as-is when
+  absolute, otherwise relative paths resolve against `Path(context.source_path).parent` when a source is
+  loaded and `Path.cwd()` otherwise. An empty path returns transparent zeros at the context domain with no
+  diagnostic and no `load_image` call. Missing, unreadable, directory and decoder failures
+  (`ImageLoadError`, `OSError`, `ValueError`) and invalid/empty decoded rasters (`_read_image_pixels_ok`)
+  now record exactly one structured `EvaluationDiagnostic` (kind `"read_image"`, severity `error`,
+  `fatal=True`, naming node id/title, the resolved path and the reason, with the original exception detail)
+  via `_read_image_diagnostic` and raise `EvaluationError`; isolated evaluation substitutes transparent
+  defaults at the context domain so other branches still render, and strict `evaluate` / `evaluate_all`
+  raise. Successful loads are cached by resolved path per context — the cache key remains
+  `str(path.resolve())`, keeping the pinned domain-test contract — and failures are never negatively
+  cached, so a file created after a failure loads on the next evaluation. The window already evaluates
+  isolated (WP3-7) and displays diagnostics in facts/status/Properties; Browse stores the absolute chosen
+  file and the typed relative parameter stays relative until then. `docs/compositor.md` records the
+  resolution order, the stored-parameter rule and the diagnostic contract.
+
+Tests: `tests/test_compositor_typed.py` updates the pinned
+`test_read_image_node_is_optional_and_degrades_to_transparent` (WP4-2/WP8-3 ledger: diagnostic plus
+transparent `(12, 16, 4)` alpha-0 output via the isolated evaluator, original function name retained) and
+gains `test_read_image_relative_path_resolves_against_source_directory`,
+`test_read_image_tilde_and_empty_path_behavior`,
+`test_read_image_missing_corrupt_and_unreadable_files_record_diagnostics` (missing/corrupt/directory/
+unreadable/malformed-decode, with the permission case skipped where permissions are not enforced),
+`test_missing_read_image_file_created_later_is_not_negatively_cached` and
+`test_read_image_valid_behaviour_preserved_context_dims`; `tests/test_compositor_window.py` gains
+`test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_absolute`. The pre-existing
+`test_read_image_resamples_to_context_domain_and_caches` passes unchanged (same resolved-path cache key).
+
+### Verification (WP4-2)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 466 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-2 exit criteria verified: relative Read Image paths resolve against the source directory (cwd when no
+source is loaded), absolute paths and `~` work and the stored parameter is never rewritten; empty paths are
+transparent with no diagnostic of any severity and no file access; missing/unreadable/corrupt/directory/
+malformed inputs each emit one diagnostic and degrade to transparent output at context dimensions without
+crashing, while other branches stay previewable; a file created after a failure is not negatively cached;
+one `load_image` call serves one resolved path per job/context; and the window shows the message in
+facts/status and the selected node's Properties, with Browse storing the absolute chosen file.
+
+Next task: **WP4-3** — wire diagnostics through the evaluator and window UI.
