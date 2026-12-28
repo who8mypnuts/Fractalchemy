@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1 and WP4-2 are complete, tested and pushed on branch `compositor`; WP4-3 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-3 are complete, tested and pushed on branch `compositor`; WP4-4 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -35,7 +35,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP3-8 — document domain policies and verify WP3 | Completed | `6c0f98c` |
 | WP4-1 — decode colour parameters from sRGB display to linear at consumption | Completed | `732eff1` |
 | WP4-2 — resolve Read Image paths relative to the source and surface load diagnostics | Completed | `a499dea` |
-| Remaining tasks (WP4-3 onward) | Pending | — |
+| WP4-3 — wire diagnostics through the evaluator and window UI | Completed | `94fea65` |
+| Remaining tasks (WP4-4 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
@@ -673,4 +674,43 @@ transparent at context dimensions without crashing, while the other viewer branc
 after a failure is not negatively cached; one `load_image` call serves one resolved path per job; and the
 window shows the message in facts/status/properties while Browse stores the absolute chosen file.
 
-Next task: **WP4-3** — wire diagnostics through the evaluator and window UI.
+* **WP4-3 (`94fea65`) — wire diagnostics through the evaluator and window UI** — the one shared
+  `EvaluationDiagnostic` model (WP3-7) now carries every evaluation failure end to end: Read Image
+  load failures (`kind "read_image"`), domain/shape failures and processor exceptions all travel through
+  `GraphEvaluator` (strict raises `EvaluationError`; `isolate=True` records once, adds the node to
+  `failed_nodes` and substitutes context-domain safe defaults), with no second record type anywhere.
+  `evaluate`/`evaluate_all` signatures and strict behaviour are unchanged. The window keeps its
+  diagnostics-aware isolated path and now shows a **concise status** — a `"1 diagnostic"` /
+  `"N diagnostics"` count followed by each message without its detail line, and cleared entirely when a
+  clean evaluation leaves nothing to report — while the Facts panel keeps evaluation diagnostics in their
+  own "Diagnostics" group, never merged with the "Validation" group, and Properties shows the selected
+  node's diagnostics only. Theme recolour re-displays both groups unchanged. `docs/compositor.md` records
+  the status format and the two-group display contract.
+
+Tests: `tests/test_compositor_domain.py` gains
+`test_evaluator_transports_diagnostics_for_read_image_invalid_size_and_runtime_exception` (one isolated
+job with `read_image`/`shape`/`processor` diagnostics, type-identity check, transparent defaults and
+strict `EvaluationError` for each fatal case); `tests/test_compositor_window.py` gains
+`test_window_displays_validation_and_diagnostics_as_separate_groups`,
+`test_window_status_concise_and_properties_show_selected_node_diagnostic`,
+`test_window_theme_recolour_preserves_diagnostics_and_validation`,
+`test_unaffected_viewer_preview_remains_after_failure`,
+`test_clean_evaluation_clears_previous_diagnostics` and
+`test_properties_panel_exposes_diagnostics_api_compatibly`.
+
+### Verification (WP4-3)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 473 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-3 acceptance verified: missing Read Image and shape/processor failures appear as diagnostics with node
+id/title in core and UI; valid graphs produce none; multiple diagnostics coexist with a plural status; the
+selected node shows only its own diagnostics; validation problems stay a separate labelled group; facts and
+status update without crashing (and clear on a clean evaluation); theme recolour preserves both groups; and
+the unaffected viewer keeps its exact preview in isolated mode.
+
+Next task: **WP4-4** — make Time nodes use the evaluation frame plus the stored offset (migration-compatible).
