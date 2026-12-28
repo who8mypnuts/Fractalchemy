@@ -412,6 +412,10 @@ class CompositorWindow(QMainWindow):
         self.composite = images.get(active.id) if active is not None else None
         self._show_facts()
         self._refresh_actions()
+        self._refresh_status()
+
+    def _refresh_status(self) -> None:
+        """The status-bar line: diagnostics first, then the active Output's dimensions."""
         messages = [format_diagnostic(item, include_detail=False) for item in self.diagnostics
                     if item.severity in ("error", "warning")]
         if messages:
@@ -438,6 +442,7 @@ class CompositorWindow(QMainWindow):
             self._active_viewer_id = node.id
             self.composite = self._composites.get(node.id)    # Save follows the Output you selected
             self._show_facts()
+            self._refresh_status()                            # the status names the newly active Output too
         self.properties.set_node(node)
         self._refresh_actions()
 
@@ -477,7 +482,7 @@ class CompositorWindow(QMainWindow):
         self._schedule_evaluation()
 
     def _show_facts(self) -> None:
-        self.panel.set_source(self.image, self._source_error)
+        self.panel.set_source(self.image, self._source_error, self._source_path)
         viewers = self.document.graph.viewer_nodes()
         active = self.active_viewer()
         label = active.title if active is not None else ""
@@ -487,7 +492,7 @@ class CompositorWindow(QMainWindow):
             self.panel.set_composite("", "The Output node has no input.")
         else:
             height, width = self.composite.shape[:2]
-            self.panel.set_composite(f"{width} × {height}", viewers=len(viewers), active=label)
+            self.panel.set_composite(f"{width} × {height}", viewers=len(viewers), active=label, frame=self._frame)
         self.panel.set_problems(self.document.graph.validate())
         self.panel.set_diagnostics(self.diagnostics)
         self.properties.set_diagnostics(self.diagnostics)

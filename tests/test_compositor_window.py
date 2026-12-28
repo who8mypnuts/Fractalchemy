@@ -2080,3 +2080,183 @@ def test_frame_is_session_only_and_not_persisted(compositor, qapp, tmp_path):
         assert reopened._frame == 0 and reopened.frame_spin.value() == 0
     finally:
         reopened.close()
+
+
+# --- WP4-7: facts, properties and honest save wording ------------------------------------------------------------------
+def _plain_html(html: str) -> str:
+    """HTML with its tags stripped, for content assertions that survive theme recolouring."""
+    return re.sub(r"<[^>]+>", "", html)
+
+
+def test_facts_panel_reports_source_path_error_actual_composite_frame_and_separate_groups(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    resize = window.document.add_node("resize", 220, 100, {"width": 16, "height": 12})
+    window.document.connect(graph.input_node().id, resize.id)
+    window.document.connect(resize.id, graph.viewer_node().id)
+    window.evaluate_sync()
+
+    source_facts = window.panel.source_facts.text()
+    composite = window.panel.composite_facts.text()
+    assert str(source) in source_facts                                   # the facts name the source path
+    assert "16 × 12" in _plain_html(composite)                           # the resize's actual dims, not the source's
+    assert "showing <b>Output</b>" in composite                          # the active viewer is always named
+    assert "Frame 0" in _plain_html(composite)
+    assert "scene-linear" in composite and "OpenEXR" in composite        # honest save wording
+    assert "saved as display-referred 16-bit" not in composite.lower()
+
+    window.set_frame(5)
+    assert window.wait_for_evaluation()
+    assert "Frame 5" in _plain_html(window.panel.composite_facts.text())
+
+    # A missing source replaces the stale facts with the load error.
+    window.open_with_path(tmp_path / "missing.png")
+    assert "Source missing or unreadable" in window.panel.source_facts.text()
+    assert "Source missing or unreadable" in _plain_html(window.panel.composite_facts.text())
+    assert "16 × 12" not in _plain_html(window.panel.composite_facts.text())
+
+    # Back on the good source, with a validation problem and a diagnostic: two labelled groups.
+    window.open_with_path(source)
+    window.document.add_node("gamma", 220, 420)                          # disconnected: a validation problem
+    read = window.document.add_node("read_image", 220, 250, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id)
+    window.evaluate_sync()
+    assert window.panel.problems_group.title() == "Validation"
+    assert window.panel.diagnostics_group.title() == "Diagnostics"
+    assert "Gamma" in _plain_html(window.panel.problems.text())
+    assert "missing.png" in _plain_html(window.panel.diagnostics.text())
+    assert "missing.png" not in _plain_html(window.panel.problems.text())
+
+
+def test_facts_set_diagnostics_and_properties_diagnostic_display_for_missing_read_image(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id)
+    window.evaluate_sync()
+
+    facts = _plain_html(window.panel.diagnostics.text())
+    assert "missing.png" in facts and "not found" in facts               # the reason and the (resolved) path
+    assert read.id in facts and "Read Image" in facts                    # node id and title
+    assert graph.nodes[read.id].params["path"] == "missing.png"          # the stored parameter stays relative
+
+    window.canvas.select(read.id)
+    assert read.id in window.properties.diagnostics_text()
+    assert "missing.png" in window.properties.diagnostics_text()
+    assert "missing.png" in _plain_html(window.properties.diagnostic_label.text())
+    assert not window.properties.diagnostic_label.isHidden()
+
+    healthy = window.document.add_node("exposure", 220, 400)             # selecting a healthy node clears the label
+    window.document.connect(graph.input_node().id, healthy.id)
+    window.document.connect(healthy.id, window.document.add_node("viewer", 520, 400).id)
+    window.canvas.select(healthy.id)
+    assert window.properties.diagnostics_text() == ""
+    assert window.properties.diagnostic_label.text() == "" and window.properties.diagnostic_label.isHidden()
+
+
+def test_theme_recolour_preserves_facts_diagnostics_and_validation(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    window.document.add_node("gamma", 220, 420)
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    window.document.connect(read.id, graph.viewer_node().id)
+    window.evaluate_sync()
+    diagnostics = _plain_html(window.panel.diagnostics.text())
+    problems = _plain_html(window.panel.problems.text())
+    assert diagnostics and problems
+
+    manager = theme_manager()
+    try:
+        manager.apply("Nord", persist=False)
+        window.canvas.repaint()
+        assert _plain_html(window.panel.diagnostics.text()) == diagnostics
+        assert _plain_html(window.panel.problems.text()) == problems
+        assert not window.panel.diagnostics_group.isHidden()
+        assert not window.panel.problems_group.isHidden()
+        window._recolour()                                               # the direct recolour path keeps them too
+        assert _plain_html(window.panel.diagnostics.text()) == diagnostics
+        assert _plain_html(window.panel.problems.text()) == problems
+    finally:
+        manager.apply(catalog.SYSTEM, persist=False)
+
+
+def test_undo_redo_and_evaluate_do_not_lose_or_duplicate_diagnostics(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
+    failing = graph.viewer_node()
+    window.document.connect(read.id, failing.id)
+    invert = window.document.add_node("invert", 220, 400)
+    healthy = window.document.add_node("viewer", 520, 400)
+    window.document.connect(graph.input_node().id, invert.id)
+    window.document.connect(invert.id, healthy.id)
+    window.evaluate_sync()
+    assert len(window.diagnostics) == 1 and window.diagnostics[0].node_id == read.id
+
+    window.document.add_node("exposure", 400, 100)                       # an edit, an undo and a redo ...
+    assert window.wait_for_evaluation()
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    window.document.redo()
+    assert window.wait_for_evaluation()
+
+    assert len(window.diagnostics) == 1 and window.diagnostics[0].node_id == read.id    # still exactly one
+    facts = window.panel.diagnostics.text()
+    assert facts.count(read.id) == 1                                     # no duplicate rows
+    assert "not found" in _plain_html(facts)
+
+    window.document.remove_node(read.id)                                 # removing the node clears its diagnostic
+    assert window.wait_for_evaluation()
+    assert window.diagnostics == []
+    assert window.panel.diagnostics.text() == "" and window.panel.diagnostics_group.isHidden()
+    assert window.properties.diagnostics_text() == ""                   # ... and nothing stale in Properties
+    preview = window.canvas.viewer_image(healthy.id)                    # the healthy branch stays previewed
+    assert preview is not None and not preview.isNull()
+
+
+def test_multi_viewer_active_label_and_dims_in_facts(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    first = graph.viewer_node()
+    first.title_override = "A view"
+    resize_a = window.document.add_node("resize", 220, 60, {"width": 16, "height": 12})
+    window.document.connect(graph.input_node().id, resize_a.id)
+    window.document.connect(resize_a.id, first.id)
+    second = window.document.add_node("viewer", 220, 400)
+    second.title_override = "B view"
+    resize_b = window.document.add_node("resize", 400, 400, {"width": 8, "height": 6})
+    window.document.connect(graph.input_node().id, resize_b.id)
+    window.document.connect(resize_b.id, second.id)
+    window.evaluate_sync()
+
+    calls = []
+    real_runner = window._job_runner
+
+    def spy(job_graph, job_image, **kwargs):
+        calls.append(1)
+        return real_runner(job_graph, job_image, **kwargs)
+
+    window._job_runner = spy
+
+    window.canvas.select(second.id)                                      # switching viewers updates facts ...
+    assert "B view" in _plain_html(window.panel.composite_facts.text())
+    assert "8 × 6" in _plain_html(window.panel.composite_facts.text())
+    assert "Composite 8 × 6" in window.statusBar().currentMessage()
+    assert window.composite is not None and window.composite.shape[:2] == (6, 8)
+
+    window.canvas.select(first.id)                                       # ... and the status names the active dims
+    assert "A view" in _plain_html(window.panel.composite_facts.text())
+    assert "16 × 12" in _plain_html(window.panel.composite_facts.text())
+    assert "Composite 16 × 12" in window.statusBar().currentMessage()
+    assert window.composite is not None and window.composite.shape[:2] == (12, 16)
+    assert calls == []                                                   # without an evaluation call

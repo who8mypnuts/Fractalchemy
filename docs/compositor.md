@@ -103,7 +103,10 @@ debounce (`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output n
 **Evaluation frame** control (`window.frame_spin`, 0–100000, default 0): the frame is session state (never persisted
 in QSettings), every evaluation pass carries it into the context (`window.frame` / `set_frame`), a different source
 path resets it to 0 before evaluating, and a same-path refresh keeps it; frame changes leave the graph and its undo
-history untouched (WP4-5). Only the viewers are downscaled;
+history untouched (WP4-5). The facts panel names the source path in the source block, and the Composite block always
+names the active Output, its actual `W × H` and the current frame (`Frame N`); selecting another Output refreshes both
+blocks and the status bar without re-evaluating, and a missing source replaces stale facts with the load error
+(WP4-7). Only the viewers are downscaled;
 the working image stays at full resolution (4K float RGBA is ≈ 256 MB — the compositor is honest about that).
 Generators (Ramp, Checker, Noise, Shape …) use the source / project resolution passed in the evaluation context, so a
 generator feeding an Output is the size of the render.

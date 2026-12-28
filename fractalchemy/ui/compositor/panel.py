@@ -87,15 +87,20 @@ class FactsPanel(QWidget):
         with blocked(self.path_edit):
             self.path_edit.setText(path)
 
-    def set_source(self, image: LoadedImage | None, error: str = "") -> None:
-        """The facts read from the source file, or why it could not be read."""
+    def set_source(self, image: LoadedImage | None, error: str = "", path: str = "") -> None:
+        """The facts read from the source file, or why it could not be read.
+
+        `path` names the source in the facts themselves (the line edit can be long and scrolled
+        away); an `error` replaces the whole block with the load failure.
+        """
         if error:
             self.source_facts.setText(colored_html(error, "error"))
             return
         if image is None:
             self.source_facts.setText("No image loaded.")
             return
-        lines = [
+        lines = [f"<b>{escape(path)}</b>"] if path else []
+        lines += [
             f"<b>{image.size_text}</b> · {len(image.channels)} channel{'s' if len(image.channels) != 1 else ''} "
             f"({', '.join(image.channels) or '—'})",
             f"Colour: {image.colorspace}",
@@ -106,13 +111,24 @@ class FactsPanel(QWidget):
             lines.extend(f"<i>{note}</i>" for note in image.notes)
         self.source_facts.setText("<br>".join(lines))
 
-    def set_composite(self, size_text: str, problem: str = "", viewers: int = 1, active: str = "") -> None:
-        """What the active Output node currently shows."""
+    def set_composite(self, size_text: str, problem: str = "", viewers: int = 1, active: str = "",
+                      frame: int | None = None) -> None:
+        """What the active Output node currently shows.
+
+        `active` names the Output being shown (always, so the facts identify it even with one
+        viewer); `frame` is the current evaluation frame, shown when it is not None.
+        """
         if problem:
             self.composite_facts.setText(colored_html(problem, "error"))
             return
-        which = f" · {viewers} viewers, showing <b>{active}</b>" if viewers > 1 else ""
-        self.composite_facts.setText(f"<b>{size_text}</b> · linear, straight alpha, float32{which}<br>"
+        bits = []
+        if viewers > 1:
+            bits.append(f"{viewers} viewers")
+        if active:
+            bits.append(f"showing <b>{active}</b>")
+        which = f" · {' · '.join(bits)}" if bits else ""
+        frame_text = "" if frame is None else f" · Frame <b>{frame}</b>"
+        self.composite_facts.setText(f"<b>{size_text}</b> · linear, straight alpha, float32{which}{frame_text}<br>"
                                       "Displayed through the sRGB display curve. Saved as scene-linear float "
                                       "OpenEXR; display-referred 16-bit for LDR formats (PNG / TIFF / JPEG …).")
 
