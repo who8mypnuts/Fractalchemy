@@ -192,6 +192,10 @@ class NodeKind:
         """The output socket named `key`."""
         return next((spec for spec in self.outputs if spec.key == key), None)
 
+    def param(self, key: str) -> ParamSpec | None:
+        """The parameter named `key`."""
+        return next((spec for spec in self.params if spec.name == key), None)
+
 
 IMAGE_IN = SocketSpec("input", "Image", SocketType.IMAGE)
 IMAGE_OUT = SocketSpec("output", "Image", SocketType.IMAGE)
@@ -302,8 +306,8 @@ _DEFINITIONS: tuple[NodeKind, ...] = (
     NodeKind("noise_mask", "Noise Mask", "Mask", (
         _f("scale", "Scale", 1, 400, 40), _f("detail", "Detail", 0, 8, 2, step=0.1),
         _i("seed", "Seed", 0, 9999, 0)), inputs=(), outputs=(MASK_OUT,), description="A procedural matte"),
-    NodeKind("time", "Time", "Utility", (_i("frame", "Frame", 0, 100000, 1),), inputs=(),
-             outputs=(VALUE_OUT,), description="The current frame as a value"),
+    NodeKind("time", "Time", "Utility", (_i("frame", "Offset", 0, 100000, 0, step=1),), inputs=(),
+             outputs=(VALUE_OUT,), description="The current frame plus an offset as a value"),
     _image_node("color_ramp", "Colour Ramp", "Source", (
         _c("color1", "Start", "#000000"), _c("color2", "End", "#ffffff")),
         inputs=(VALUE_IN,), description="Map a value through a colour ramp"),
@@ -3405,7 +3409,9 @@ def _noise_mask(inputs, params, context):
 
 @_processor("time")
 def _time(inputs, params, context):
-    frame = float(params.get("frame", context.frame or 1))
+    # WP4-4: the stored "frame" parameter is an offset added to the evaluation frame (a missing
+    # offset means 0); the sum, at the context domain, is the emitted value.
+    frame = context.frame + float(params.get("frame", 0))
     return {"output": scalar_value(np.full((context.height, context.width), frame, dtype=np.float32))}
 
 

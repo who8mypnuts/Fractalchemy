@@ -570,6 +570,26 @@ def test_a_version_one_graph_with_a_multi_input_node_still_lands_somewhere_sensi
     assert any("no input" in problem for problem in graph.validate())   # the background is still missing
 
 
+def test_saved_v1_v2_graph_frame_key_is_offset():
+    # WP4-4: the stored "frame" parameter survives every graph version as an offset — never rewritten.
+    for version in (1, 2, 3):
+        sockets = {"source_socket": "output", "target_socket": "input"} if version >= 2 else {}
+        data = {"version": version,
+                "nodes": [{"id": "t1", "kind": "time", "x": 40.0, "y": 100.0, "params": {"frame": 7},
+                           "title": "Frame 7", "extra": "tolerated"},
+                          {"id": "v1", "kind": "viewer", "x": 240.0, "y": 100.0, "params": {}}],
+                "links": [{"source": "t1", "target": "v1", **sockets}]}
+        graph = CompositorGraph.from_dict(data)
+        node = graph.nodes["t1"]
+        assert node.params["frame"] == 7                          # preserved as an offset, not remapped
+        assert node.title_override == "Frame 7"                   # titles and unknown extra fields are tolerated
+        assert graph.to_dict()["nodes"][0]["params"] == {"frame": 7}   # serialisation round-trips the key unchanged
+        emitted = evaluate_all(graph, np.zeros((6, 8, 4), dtype=np.float32), frame=3)
+        image = emitted["v1"]
+        assert image is not None and image.shape == (6, 8, 4)     # evaluation frame 3 + offset 7 = 10
+        np.testing.assert_array_equal(image[..., 0], np.full((6, 8), 10.0, dtype=np.float32))
+
+
 # --- recipe ---------------------------------------------------------------------------------------------------
 def test_the_recipe_formats_non_numeric_parameters_readably():
     graph = CompositorGraph.default()

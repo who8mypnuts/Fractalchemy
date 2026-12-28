@@ -157,7 +157,11 @@ directory — or the working directory when no source is open — and the stored
 path is transparent and never touches the file; a missing, unreadable or undecodable file records one structured
 `read_image` diagnostic naming the node, the resolved path and the reason, isolated evaluation substitutes a
 transparent output so other branches still render, and strict `evaluate` / `evaluate_all` raise `EvaluationError`.
-Failed loads are not cached, so a file created after a failure is picked up by the next evaluation. `color_ramp` fits its scalar input to the context
+Failed loads are not cached, so a file created after a failure is picked up by the next evaluation.
+`time` emits `context.frame + offset` (WP4-4): the stored `"frame"` parameter is an offset (UI label "Offset",
+default 0, clamped to `[0, 100000]` by its ParamSpec) added to the evaluation frame, so a fresh node at frame 0
+emits 0; saved `"frame"` values remain offsets and are never rewritten, and the recipe renders them under the
+retained `frame` key. `color_ramp` fits its scalar input to the context
 domain; `matte_from_depth` remains an inherit kind, following the supplied depth field's shape and falling back to
 the context domain when absent.
 

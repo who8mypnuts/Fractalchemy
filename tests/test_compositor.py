@@ -8,12 +8,13 @@ from PIL import Image
 from PySide6.QtCore import QSettings
 
 from fractalchemy.compositor.document import CompositorDocument
-from fractalchemy.compositor.evaluate import evaluate, linear_to_srgb, recipe, to_display_rgba8, to_display_uint16
+from fractalchemy.compositor.evaluate import (evaluate, evaluate_all, linear_to_srgb, recipe, to_display_rgba8,
+                                              to_display_uint16)
 from fractalchemy.compositor.graph import CompositorGraph, Link
 from fractalchemy.compositor.images import ImageLoadError, load_image
 from fractalchemy.compositor.io import (DISPLAY_TRANSFORM_KEY, delete_preset, load_display_transform, load_graph,
                                         load_presets, save_display_transform, save_graph, save_preset)
-from fractalchemy.compositor.nodes import default_params, process
+from fractalchemy.compositor.nodes import NODE_KINDS, EvalContext, default_params, process, process_node
 from fractalchemy.render.exr import write_exr
 
 
@@ -182,6 +183,97 @@ def test_recipe_names_every_grading_step_in_order():
     graph = _chain_graph("exposure", 1.5)
     text = recipe(graph, "image.exr")
     assert "image.exr" in text and "Exposure" in text and "gain=1.5" in text
+
+
+# --- WP4-4: Time emits the evaluation frame plus the stored offset -------------------------------------------------
+def test_time_default_params_and_label_are_offset_zero():
+    assert default_params("time") == {"frame": 0}
+    spec = NODE_KINDS["time"].param("frame")
+    assert spec is not None
+    assert spec.name == "frame"                                        # the serialised key is retained for migration
+    assert spec.label == "Offset"
+    assert spec.default == 0 and spec.minimum == 0 and spec.maximum == 100000   # bounds unchanged from the old Frame
+    assert spec.step == 1 and spec.kind == "int"
+    # A fresh default node at evaluation frame 0 emits 0, not the old default of 1.
+    output = process_node("time", {}, default_params("time"), EvalContext(4, 3, frame=0))["output"]
+    assert output.array.shape == (3, 4) and output.array.dtype == np.float32 and not output.array.any()
+
+
+def test_time_emits_context_frame_plus_stored_offset():
+    # Offset 5 at evaluation frame 10 emits 15 everywhere, at the context domain.
+    output = process_node("time", {}, {"frame": 5}, EvalContext(width=8, height=6, frame=10))["output"]
+    assert output.array.shape == (6, 8) and output.array.dtype == np.float32
+    np.testing.assert_array_equal(output.array, np.full((6, 8), 15.0, dtype=np.float32))
+    # Offset 0: frame 0 emits 0 (not the old 1), frame 7 emits 7.
+    np.testing.assert_array_equal(process_node("time", {}, {"frame": 0}, EvalContext(8, 6, frame=0))["output"].array,
+                                  np.zeros((6, 8), dtype=np.float32))
+    np.testing.assert_array_equal(process_node("time", {}, {"frame": 0}, EvalContext(8, 6, frame=7))["output"].array,
+                                  np.full((6, 8), 7.0, dtype=np.float32))
+    # Processor arithmetic is unrestricted: any numeric offset/frame (ParamSpec clamps UI controls only).
+    negative = process_node("time", {}, {"frame": -3}, EvalContext(8, 6, frame=2))["output"].array
+    np.testing.assert_allclose(negative, -1.0, atol=1e-6)
+    fractional = process_node("time", {}, {"frame": 2.5}, EvalContext(8, 6, frame=4))["output"].array
+    np.testing.assert_allclose(fractional, 6.5, atol=1e-6)
+    # The stored parameter no longer overrides the context frame — the two add up.
+    combined = process_node("time", {}, {"frame": 3}, EvalContext(8, 6, frame=4))["output"].array
+    np.testing.assert_array_equal(combined, np.full((6, 8), 7.0, dtype=np.float32))
+
+
+def test_time_drives_downstream_output_with_evaluation_frame():
+    graph = CompositorGraph()
+    time = graph.add_node("time", 0, 0)
+    ramp = graph.add_node("color_ramp", 160, 0)
+    viewer = graph.add_node("viewer", 320, 0)
+    graph.connect(time.id, ramp.id)
+    graph.connect(ramp.id, viewer.id)
+    source = _pixels(0.5, 0.5, 0.5, 1.0)
+    black = np.array([[[0.0, 0.0, 0.0, 1.0]]], dtype=np.float32)
+    white = np.array([[[1.0, 1.0, 1.0, 1.0]]], dtype=np.float32)
+
+    np.testing.assert_allclose(evaluate(graph, source, frame=0), black, atol=1e-5)   # scalar 0 -> black
+    np.testing.assert_allclose(evaluate(graph, source, frame=1), white, atol=1e-5)   # scalar 1 -> white
+    np.testing.assert_allclose(evaluate(graph, source, frame=10), white, atol=1e-5)  # 10 clips to 1 -> white
+
+    graph.set_param(time.id, "frame", 5)                                              # offset 5 at frame 2 -> 7 -> white
+    np.testing.assert_allclose(evaluate(graph, source, frame=2), white, atol=1e-5)
+    results = evaluate_all(graph, source, frame=1)                                    # evaluate_all threads the frame too
+    np.testing.assert_allclose(results[viewer.id], white, atol=1e-5)
+
+
+def test_recipe_shows_time_offset_not_frame_default():
+    graph = CompositorGraph()
+    time = graph.add_node("time", 0, 0)
+    viewer = graph.add_node("viewer", 200, 0)
+    graph.connect(time.id, viewer.id)
+    lines = recipe(graph).splitlines()
+    assert "- Time: frame=0" in lines                       # a default node renders its offset, never the old 1
+    assert "- Time: frame=1" not in lines
+    graph.set_param(time.id, "frame", 5)
+    assert "- Time: frame=5" in recipe(graph).splitlines()
+    graph.set_param(time.id, "frame", 7)                    # saved values render unchanged under the retained key
+    assert "- Time: frame=7" in recipe(graph).splitlines()
+
+
+def test_time_domain_shape_follows_context():
+    # The scalar field follows the context domain even when a resized branch sits elsewhere in the graph.
+    source = np.zeros((6, 8, 4), dtype=np.float32)
+    source[..., 3] = 1.0
+    graph = CompositorGraph.default()
+    resize = graph.add_node("resize", 160, 0, {"width": 16, "height": 12})
+    graph.connect(graph.input_node().id, resize.id)
+    graph.connect(resize.id, graph.viewer_node().id)
+    time = graph.add_node("time", 160, 160)
+    time_viewer = graph.add_node("viewer", 320, 160)
+    graph.connect(time.id, time_viewer.id)
+
+    results = evaluate_all(graph, source, frame=3)
+    image = results[time_viewer.id]
+    assert image is not None and image.shape == (6, 8, 4)      # the context domain (H, W), not the resized (12, 16)
+    assert image.dtype == np.float32
+    np.testing.assert_array_equal(image[..., 0], np.full((6, 8), 3.0, dtype=np.float32))
+
+    standalone = process_node("time", {}, {"frame": 0}, EvalContext(width=8, height=6, frame=2))["output"].array
+    assert standalone.shape == (6, 8) and standalone.dtype == np.float32
 
 
 # --- document: gesture undo -----------------------------------------------------------------------------------
