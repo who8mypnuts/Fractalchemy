@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-7 are complete, tested and pushed on branch `compositor`; WP4-8 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8 are complete, tested and pushed on branch `compositor`; WP5-1 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -40,7 +40,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP4-5 — add the current-frame control to the window | Completed | `de2ea95` |
 | WP4-6 — clear undo/redo history when the source image switches | Completed | `b8ac29d` |
 | WP4-7 — update Facts/Properties UI for diagnostics, frames, and honest save wording | Completed | `d72fbca` |
-| Remaining tasks (WP4-8 onward) | Pending | — |
+| WP4-8 — document colour/frame/source changes and migration notes | Completed | `9c5d216` |
+| Remaining tasks (WP5-1 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
@@ -856,3 +857,40 @@ Image's diagnostic names the relative path, reason, node id and title in facts a
 relative) and a healthy selection clears them; theme recolour preserves both groups; undo/redo/evaluate neither
 lose nor duplicate diagnostics and node removal clears them while the healthy branch stays previewed; two viewers
 of different dimensions update facts and status on selection without an evaluation call.
+
+* **WP4-8 (`9c5d216`) — document colour/frame/source changes and migration notes (WP4)** —
+  `docs/compositor.md` gains a **"WP4 changes and migration notes"** section stating each intentional WP4
+  change once: colour parameters stored display-coded and linearised at consumption (`#808080` → linear
+  `≈0.2159` / about `0.216`; white/black unchanged; nothing rewritten), Read Image relative resolution against
+  the source directory with the stored path unchanged and `read_image` diagnostics for missing/corrupt files,
+  Time keeping the `"frame"` key as an offset (default 0) emitting `context.frame + offset` with the toolbar
+  frame control (default 0, session state, never persisted), source switching keeping the graph but clearing
+  undo/redo, and diagnostics visible in status bar / facts ("Diagnostics" separate from "Validation") /
+  Properties. The colour paragraph carries the approximate linear values beside `≈0.2158605`, the alpha
+  section's dangling "WP4 colour-and-appearance notes" cross-reference now points at the new section, and the
+  Files listing describes the docs checks as WP1–WP4. `README.md` adds the colour-linearisation sentence, a
+  **Frame and Time** bullet, Read Image resolution/diagnostics wording and the undo-reset note.
+  `tests/test_compositor_docs.py` gains `test_wp4_docs_describe_colour_frame_read_image_undo_and_diagnostics`
+  and `test_wp4_task_state_log_and_verification` (pinned names; the latter checks the WP4 log, both recorded
+  pinned-test updates with original function names retained and the §1.5 ledger rows owned by WP4-2/WP4-6).
+
+### Verification (WP4-8)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_colour.py tests/test_compositor.py \
+    tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_compositor_domain.py
+# 257 passed, 1 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 498 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4-8 acceptance verified: the docs accurately describe every implemented control, key and limitation
+(colour linearisation with the `#808080` example, Read Image resolution/stored-unchanged/diagnostics, Time
+offset + frame control, source-switch undo rule, diagnostics UI), each intentional appearance change is stated
+once with cross-references for WP8-3 to consolidate, and no stale "silent transparent fallback" or "undo
+history stays" claims remain; the WP4 exit criteria (linear colour numeric test, missing-file diagnostics with
+other output previewable, frame output + Time migration, source-switch undo) are all pinned by the suites above.
+
+Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.

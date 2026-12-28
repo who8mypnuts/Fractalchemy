@@ -1269,6 +1269,13 @@ and save; inherit nodes preserve input dimensions; generators use the source/ref
 inherit a resized canvas; combine domain sockets are documented and tested; shape failures and other
 evaluation problems are reported as structured diagnostics, separate from `validate()` strings.
 
+## Compositor WP4 — colour, Read Image, frames and source migration (complete)
+
+Branch `compositor`, tasks from `plans/compositor-tasks.md` against the pinned contract in
+`plans/compositor-tests.md`. WP4 made colour parameters linear at consumption, Read Image paths resolve against
+the source with load diagnostics, Time emit the evaluation frame plus a stored offset, the window gained a
+session frame control, source switches clear undo/redo and diagnostics became visible in the UI. Completed tasks:
+
 * **WP4-1 (`732eff1`) — decode colour parameters from sRGB display to linear at consumption** —
   `fractalchemy/compositor/nodes.py::_colour` now delegates directly to `colour.decode_colour_param`, so all
   colour-parameter consumers (`_tint`, `_split_toning`, `_gradient_map`, `_drop_shadow`, `_stroke`,
@@ -1565,3 +1572,54 @@ validation problems and diagnostics appear under distinct headings; the missing 
 names path/reason/node in facts and Properties and a healthy selection clears them; recolour preserves
 both groups; undo/redo/evaluate neither lose nor duplicate diagnostics and node removal clears them;
 selection switches facts/status without an evaluation call.
+
+* **WP4-8 (`9c5d216`) — document colour/frame/source changes and migration notes** —
+  `docs/compositor.md` gains a **"WP4 changes and migration notes"** section that states each intentional
+  WP4 user-visible change exactly once (the WP2 alpha correction and WP3 dimension change stay in their own
+  sections; WP8-3 will consolidate everything into the final migration section): colour parameters are stored
+  display-coded and linearised at consumption (`#808080` → linear `≈0.2159` / about `0.216`, white/black
+  endpoints unchanged, nothing rewritten — the migration is purely at consumption); Read Image relative paths
+  resolve against the source directory with the stored parameter never rewritten and a missing/unreadable or
+  undecodable file recorded as one `read_image` diagnostic; Time keeps the `"frame"` key as an offset
+  (default 0) and emits `context.frame + offset` while the toolbar frame control (default 0) is session state
+  that is never persisted and resets on a different source path; switching the source keeps the graph but
+  clears undo/redo (a same-path refresh keeps the history); and diagnostics are visible in the status bar,
+  the facts panel ("Diagnostics" group separate from "Validation") and Properties. The colour paragraph now
+  carries the approximate linear values beside `≈0.2158605`, the alpha section's dangling "WP4
+  colour-and-appearance notes" cross-reference points at the new section, and the Files listing describes
+  `tests/test_compositor_docs.py` as the WP1–WP4 documentation checks. `README.md` adds the
+  colour-linearisation sentence to the Linear light bullet, a new **Frame and Time** bullet, Read Image
+  resolution/diagnostics wording in the Refresh bullet and the undo-reset note in Persistence. No stale
+  "silent transparent fallback" or "undo history stays" claims remain in docs, README or tests.
+
+New tests (pinned names, in `tests/test_compositor_docs.py`):
+`test_wp4_docs_describe_colour_frame_read_image_undo_and_diagnostics` (token checks on `docs/compositor.md`:
+`#808080` with the approximate `0.216`/`0.2159` linear values, display-coded/linearised-at-consumption with
+unchanged white/black endpoints, Read Image relative resolution/stored-unchanged/diagnostics, Time
+`context.frame + offset` with default 0 and `frame_spin` session state, source switch keeps the graph but
+clears the history, diagnostics UI groups, the migration-section heading and its cross-reference, and the
+absence of the two stale claims) and `test_wp4_task_state_log_and_verification` (the WP4 completion log with
+its verification command and result, the colour/frame/undo decisions, both pinned-test updates recorded with
+their original function names retained — `test_read_image_node_is_optional_and_degrades_to_transparent` for
+WP4-2 and the two source-switch history tests for WP4-6 — and the §1.5 pinned-ledger rows owned by WP4-2 and
+WP4-6).
+
+### Verification (WP4-8)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_colour.py tests/test_compositor.py \
+    tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_compositor_domain.py
+# 257 passed, 1 skipped (skip is the optional OpenEXR on-disk dtype check)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py
+# 498 passed, 6 skipped (skips are the optional OpenEXR on-disk dtype checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP4 exit criteria verified: the linear colour numeric test pins the display→linear decode (`#808080` →
+`≈0.2158605`), a missing Read Image file records its diagnostic while other outputs stay previewable, the Time
+node emits `frame + offset` and old graphs migrate at frame 0 with the frame control default 0, and the
+source-switch undo test pins the cleared history; the docs/README now describe every implemented control, key
+and limitation, and each intentional appearance change is stated once with cross-references. WP4 is complete.
+
+Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
