@@ -8,7 +8,7 @@ reads an image from disk, grades it in linear light, and writes a new composite.
 ## The window
 
 ```
-┌ Add ▾  Preset ▾  Add Viewer │ Undo  Redo │ Refresh  Save  Save As… │ Close ─────┐
+┌ Add ▾  Preset ▾ │ Frame [0] │ Add Viewer │ Undo  Redo │ Refresh  Save  Save As… │ Close ─────┐
 │                                                                               │
 │   [Input] ─────► [Exposure] ─────► [Output: the composite]                     │  Source / Composite facts
 │        └──────► [Blur] ──────────► [Output 2: another view]                    │  Properties (selected node)
@@ -67,7 +67,9 @@ The in-memory undo history is per graph and is a stack of graph snapshots. A **g
 a node drag (including a splice on release) is merged until the mouse is released (`begin_gesture` / `end_gesture` in the
 document); a menu action or a discrete edit is one step, and so are inserting a new node between two nodes, cutting
 several wires with one stroke, typing a value into a node and loading a preset. No-op edits record nothing. Undo
-history is never persisted.
+history is never persisted. Switching the source image keeps the node setup but clears the history (a fresh edit
+session on the new path; `set_source_path` notifies once so the Undo / Redo actions refresh, and a switch during an
+open gesture closes it safely); switching to the same path is a no-op that keeps the history (WP4-6).
 
 ## The data model
 

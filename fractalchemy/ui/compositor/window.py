@@ -257,10 +257,11 @@ class CompositorWindow(QMainWindow):
         """Open the compositor on `path`.
 
         Changing the source of an already-open compositor keeps the current node setup
-        (`keep_graph=None` means that); the setup is then stored under the new path too.  The first
-        open of a path restores its stored graph (or a fresh one); `keep_graph=False` forces that.
-        A different source path also resets the session frame to 0 before the evaluation below;
-        a same-path refresh keeps the current frame.
+        (`keep_graph=None` means that); the setup is then stored under the new path too, but the
+        undo/redo history is cleared — edits made on the old source cannot be restored here (WP4-6).
+        The first open of a path restores its stored graph (or a fresh one); `keep_graph=False`
+        forces that.  A different source path also resets the session frame to 0 before the
+        evaluation below; a same-path refresh keeps the current frame.
         """
         path = str(Path(path))
         if path != self._source_path:
@@ -273,7 +274,7 @@ class CompositorWindow(QMainWindow):
         if keep_graph is None:
             keep_graph = bool(self._source_path)
         if keep_graph:
-            self.document.set_source_path(path)              # the same graph, and its undo history, stays
+            self.document.set_source_path(path)              # the same graph stays; its history is cleared (WP4-6)
         else:
             self.canvas.clear_collapsed()
             self.document.set_graph(self._load_graph(path), path)

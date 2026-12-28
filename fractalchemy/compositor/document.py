@@ -117,10 +117,21 @@ class CompositorDocument:
         self._notify()
 
     def set_source_path(self, source_path: str) -> None:
-        """Point the same graph at another source (the graph and its undo history are kept)."""
+        """Point the same graph at another source: the graph stays, the undo history is cleared.
+
+        Switching source images starts a fresh edit session on the new path — the node setup is kept
+        (and re-persisted under the new path by the caller) but the `_undo` / `_redo` stacks and any
+        pending gesture state are dropped, so edits made on the old source can never be restored here.
+        Switching to the same path is an early-return no-op that keeps the history (exact string
+        comparison).  Listeners fire once so undo/redo actions refresh.
+        """
         if source_path == self.source_path:
             return
         self.source_path = source_path
+        self._undo.clear()
+        self._redo.clear()
+        self._gesture = False
+        self._gesture_recorded = False
         self._notify()
 
     def replace_graph(self, graph: CompositorGraph) -> bool:

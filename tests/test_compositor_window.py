@@ -18,7 +18,8 @@ from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.diagnostics import EvaluationDiagnostic
 from fractalchemy.compositor.images import load_image
-from fractalchemy.compositor.io import DISPLAY_TRANSFORM_KEY, load_display_transform, load_presets, save_display_transform
+from fractalchemy.compositor.io import (DISPLAY_TRANSFORM_KEY, load_display_transform, load_graph, load_presets,
+                                        save_display_transform)
 from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS
 from fractalchemy.fragments.animation import AnimationSettings
 from fractalchemy.fragments.gl.final import FragFinalResult
@@ -537,6 +538,11 @@ def test_panning_and_zooming_move_the_view(compositor):
 
 
 def test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path(compositor, tmp_path):
+    """WP4-6 ledger: the node setup still follows the new path, but the switch now clears the history.
+
+    The old `can_undo` assertion asserted the superseded history-retention behaviour; see the WP4-6
+    entry in `plans/compositor-tasks.md`.
+    """
     window, settings = compositor
     first = _png(tmp_path / "first.png")
     second = _png(tmp_path / "second.png")
@@ -545,13 +551,64 @@ def test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_pat
     gamma = window.canvas.add_node("gamma")
     window.open_with_path(second)
     assert node.id in window.document.graph.nodes and gamma.id in window.document.graph.nodes
-    assert window.document.source_path == str(second) and window.document.can_undo
+    assert window.document.source_path == str(second)
+    assert not window.document.can_undo and not window.document.can_redo   # the switch clears history (WP4-6)
     reopened = CompositorWindow(settings=settings)
     reopened.open_with_path(second)
     assert node.id in reopened.document.graph.nodes                  # the setup followed the new path
     reopened.close()
     window.open_with_path(first)
     assert gamma.id in window.document.graph.nodes                    # the live setup, not the old stored graph
+
+
+# --- WP4-6: a source switch starts a fresh edit session ------------------------------------------------------------
+def test_window_source_switch_keeps_setup_disables_undo_and_cannot_restore_old_edits(compositor, tmp_path):
+    window, settings = compositor
+    first = _png(tmp_path / "first.png")
+    second = _png(tmp_path / "second.png")
+    window.open_with_path(first)
+    exposure = window.document.add_node("exposure", 220, 120)
+    window.document.set_param(exposure.id, "gain", 2.5)
+    _evaluate_now(window)
+    assert window.document.can_undo
+
+    window.open_with_path(second, keep_graph=True)
+    assert exposure.id in window.document.graph.nodes                 # the setup is kept
+    assert window.document.graph.nodes[exposure.id].params["gain"] == pytest.approx(2.5)
+    assert not window.undo_action.isEnabled() and not window.redo_action.isEnabled()
+    assert window.document.undo() is False                            # old-source edits cannot be restored
+    assert window.document.redo() is False
+    assert window.document.graph.nodes[exposure.id].params["gain"] == pytest.approx(2.5)
+
+    # The live setup was stored under the new path; the old path's entry is neither deleted nor clobbered.
+    assert load_graph(settings, str(second)).to_dict() == window.document.graph.to_dict()
+    assert exposure.id in load_graph(settings, str(first)).nodes      # edits had persisted under A before the switch
+
+
+def test_fresh_open_without_keep_graph_still_resets_graph_and_history(compositor, tmp_path):
+    window, settings = compositor
+    first = _png(tmp_path / "first.png")
+    second = _png(tmp_path / "second.png")
+    window.open_with_path(first)
+    exposure = window.document.add_node("exposure", 220, 120)
+    assert window.document.can_undo
+    window.set_frame(5)
+    assert window.wait_for_evaluation()
+
+    # B gets its own stored graph from an earlier session.
+    earlier = CompositorWindow(settings=settings)
+    earlier.open_with_path(second)
+    marker = earlier.document.add_node("invert", 100, 100)
+    earlier.close()
+
+    window.open_with_path(second, keep_graph=False)        # fresh load for B: its stored graph wins
+    assert marker.id in window.document.graph.nodes
+    assert exposure.id not in window.document.graph.nodes
+    assert not window.document.can_undo and not window.document.can_redo
+    assert window.document.source_path == str(second)
+    assert window.frame == 0 and window.frame_spin.value() == 0       # the frame reset comes with the new source
+    assert window.document.graph.to_dict() == load_graph(settings, str(second)).to_dict()
+    assert exposure.id in load_graph(settings, str(first)).nodes      # A's stored setup is untouched
 
 
 def test_editing_the_path_field_keeps_the_node_setup(compositor, tmp_path):

@@ -317,16 +317,121 @@ def test_listeners_fire_on_edit_undo_and_redo():
 
 
 def test_setting_a_new_source_keeps_the_graph_and_its_history():
+    """WP4-6 ledger: the graph is kept across a source switch, but the undo history is now cleared.
+
+    The old behaviour (history kept) was an intentional fix per the D8/plan decision recorded in
+    `plans/compositor-tasks.md`; the node setup still follows the new path and persists there.
+    """
     document = CompositorDocument()
     node = document.add_node("gamma", 0, 0)
     calls = []
     document.add_listener(lambda: calls.append(1))
     document.set_source_path("/renders/other.exr")
     assert document.source_path == "/renders/other.exr"
-    assert node.id in document.graph.nodes and document.can_undo
+    assert node.id in document.graph.nodes                              # the graph is kept
+    assert not document.can_undo and not document.can_redo              # ... but the history is cleared (WP4-6)
     assert len(calls) == 1
     document.set_source_path("/renders/other.exr")
     assert len(calls) == 1                                              # the same path changes nothing
+
+
+# --- WP4-6: a source switch starts a fresh edit session -----------------------------------------------------------
+def test_set_source_path_keeps_graph_and_clears_undo_redo_and_notifies():
+    document = CompositorDocument()
+    document.set_source_path("/renders/a.exr")
+    exposure = document.add_node("exposure", 100, 0)
+    document.connect(document.graph.input_node().id, exposure.id)
+    document.connect(exposure.id, document.graph.viewer_node().id)
+    assert document.can_undo
+    document.undo()                                          # build a redo stack as well
+    assert document.can_redo
+    before = document.graph.to_dict()
+    calls = []
+    document.add_listener(lambda: calls.append(1))
+
+    document.set_source_path("/renders/b.exr")
+
+    assert document.source_path == "/renders/b.exr"
+    assert exposure.id in document.graph.nodes               # the node setup remains, same id/params/links
+    assert document.graph.to_dict() == before
+    assert not document.can_undo and not document.can_redo
+    assert len(calls) == 1                                   # the switch notifies exactly once
+    assert document.undo() is False                          # nothing from source A can be restored
+    assert document.redo() is False
+    assert document.graph.to_dict() == before
+    fresh = document.add_node("gamma", 200, 100)             # edits on the new history work again
+    assert document.can_undo
+    assert document.undo() is True
+    assert fresh.id not in document.graph.nodes
+
+
+def test_set_source_path_same_path_is_noop_keeps_history():
+    document = CompositorDocument()
+    document.set_source_path("/renders/a.exr")
+    document.add_node("exposure", 0, 0)
+    assert document.can_undo
+    calls = []
+    document.add_listener(lambda: calls.append(1))
+
+    document.set_source_path("/renders/a.exr")               # the exact same string: early return
+
+    assert len(calls) == 0                                   # the listener is not called
+    assert document.can_undo and not document.can_redo
+    assert document.redo() is False
+    document.undo()
+    assert document.can_redo                                 # the history still works
+    pending = len(calls)                                     # the undo itself announced one change
+
+    document.set_source_path("./renders/../renders/a.exr")   # not the exact same string: a real switch
+    assert len(calls) == pending + 1 and not document.can_undo   # exact string comparison, as before
+
+
+def test_set_source_path_closes_pending_gesture_safely():
+    document = CompositorDocument()
+    document.set_source_path("/renders/a.exr")
+    exposure = document.add_node("exposure", 0, 0)
+    document.begin_gesture()
+    document.set_param(exposure.id, "gain", 2.0)             # inside the gesture: one step recorded so far
+    assert document.can_undo
+    document.set_source_path("/renders/b.exr")               # the switch closes the gesture mid-flight
+
+    assert not document._gesture and not document._gesture_recorded
+    assert not document.can_undo
+    document.end_gesture()                                   # safe to call though the switch closed it
+    assert not document._gesture and not document._gesture_recorded
+
+    document.set_param(exposure.id, "gain", 3.0)             # a fresh edit records normally on the new history
+    assert document.can_undo
+    assert document.undo() is True
+    assert document.graph.nodes[exposure.id].params["gain"] == pytest.approx(2.0)
+
+
+def test_replace_graph_and_set_graph_also_clear_history():
+    document = CompositorDocument()
+    document.set_source_path("/renders/a.exr")
+    document.add_node("exposure", 0, 0)
+    assert document.can_undo
+
+    # set_graph replaces graph and source in one go and resets the whole history.
+    other = CompositorGraph.default()
+    other.add_node("invert", 50, 50)
+    document.set_graph(other, "/renders/b.exr")
+    assert document.source_path == "/renders/b.exr"
+    assert not document.can_undo and not document.can_redo
+    assert document.undo() is False and document.redo() is False
+    calls = []
+    document.add_listener(lambda: calls.append(1))
+    document.set_graph(CompositorGraph.default())
+    assert len(calls) == 1                                   # listeners fire as before
+
+    # replace_graph keeps its pinned one-undo-step semantics (a preset load is undoable); undoing
+    # that step restores the previous graph, so the fresh history works from there.
+    document.add_node("gamma", 0, 0)
+    assert document.can_undo
+    assert document.replace_graph(CompositorGraph.default()) is True
+    assert document.can_undo and not document.can_redo
+    assert document.undo() is True
+    assert any(node.kind == "gamma" for node in document.graph.nodes.values())
 
 
 def test_a_new_node_inserted_on_a_link_rewires_both_sides_in_one_step():
