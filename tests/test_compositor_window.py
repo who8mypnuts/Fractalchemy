@@ -11,8 +11,9 @@ from PIL import Image
 from PySide6.QtCore import QPoint, QPointF, QSettings, QTimer, Qt
 from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QLineEdit, QWidget
+from PySide6.QtWidgets import QDialog, QLineEdit, QSpinBox, QWidget
 
+from fractalchemy.compositor import CompositorGraph, evaluate
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.diagnostics import EvaluationDiagnostic
@@ -1878,3 +1879,147 @@ def test_properties_panel_exposes_diagnostics_api_compatibly(compositor, qapp, t
     window._show_facts()                                              # the window keeps both groups in sync
     assert "Gamma" in window.panel.problems.text()
     assert window.panel.diagnostics.text() == ""
+
+
+# --- WP4-5: the current-frame control ----------------------------------------------------------------------------
+def test_window_has_frame_control_default_zero(compositor, qapp):
+    window, _settings = compositor
+    assert window._frame == 0 and window.frame == 0
+    spin = window.frame_spin
+    assert isinstance(spin, QSpinBox)
+    assert spin.value() == 0 and spin.toolTip() == "Evaluation frame"
+    assert spin.minimum() == 0 and spin.maximum() == 100000 and spin.singleStep() == 1
+    # No source is loaded: the control exists and setting a value is safe (the evaluation finds nothing to do).
+    window.set_frame(5)
+    assert window.frame == 5 and spin.value() == 5
+    window.evaluate_sync()
+    assert window.composite is None
+
+
+def test_frame_change_passes_frame_to_evaluation_and_updates_time_output(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    graph = window.document.graph
+    time_node = window.document.add_node("time", 120, 60)
+    ramp = window.document.add_node("color_ramp", 300, 60)
+    window.document.connect(time_node.id, ramp.id)
+    window.document.connect(ramp.id, graph.viewer_node().id)          # replaces the plain input passthrough
+    window.evaluate_sync()
+    assert window.composite is not None and window.composite[..., 0].max() == 0.0    # frame 0 -> black
+
+    real_runner = window._job_runner
+    frames: list[int] = []
+
+    def spy(job_graph, job_image, **kwargs):
+        frames.append(kwargs["frame"])
+        return real_runner(job_graph, job_image, **kwargs)
+
+    window._job_runner = spy
+
+    window.set_frame(3)
+    assert window.wait_for_evaluation()
+    assert frames == [3] and window.frame == 3
+
+    window.frame_spin.setValue(4)                                     # the control schedules the same job
+    assert window.wait_for_evaluation()
+    assert frames == [3, 4] and window.frame == 4
+
+    # The window's composite equals the standalone evaluation at the same frames (white for n >= 1).
+    standalone = CompositorGraph()
+    t = standalone.add_node("time", 0, 0)
+    r = standalone.add_node("color_ramp", 100, 0)
+    v = standalone.add_node("viewer", 200, 0)
+    standalone.connect(t.id, r.id)
+    standalone.connect(r.id, v.id)
+    for frame in (0, 3, 4):
+        expected = evaluate(standalone, window.image.pixels, frame=frame)
+        assert expected is not None
+        if frame >= 1:
+            assert expected[..., 0].min() == 1.0 and expected[..., 3].min() == 1.0    # white
+        else:
+            assert expected[..., 0].max() == 0.0 and expected[..., 3].min() == 1.0    # black
+    np.testing.assert_allclose(window.composite, evaluate(standalone, window.image.pixels, frame=4), atol=1e-5)
+
+
+def test_frame_change_preserves_graph_and_undo_history(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 200, 200)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.document.can_undo is True
+    before = window.document.graph.to_dict()
+
+    window.set_frame(5)
+    assert window.wait_for_evaluation()
+
+    # The frame change records no undo step and leaves the graph exactly as it was.
+    assert window.document.can_undo is True and window.document.can_redo is False
+    assert window.document.graph.to_dict() == before
+    window.document.undo()
+    assert window.document.graph.to_dict() != before                  # undo still reverts the earlier edit
+    assert window.frame == 5 and window.frame_spin.value() == 5
+
+
+def test_open_new_source_resets_frame_same_path_refresh_preserves(compositor, qapp, tmp_path):
+    window, _settings = compositor
+    source_a = _png8(tmp_path / "a.png", (10, 20, 30, 255), size=(8, 6))
+    source_b = _png8(tmp_path / "b.png", (200, 100, 50, 255), size=(10, 8))
+    window.open_with_path(source_a)
+    graph = window.document.graph
+    time_node = window.document.add_node("time", 120, 60)
+    ramp = window.document.add_node("color_ramp", 300, 60)
+    window.document.connect(time_node.id, ramp.id)
+    window.document.connect(ramp.id, graph.viewer_node().id)
+    window.set_frame(5)
+    assert window.wait_for_evaluation()
+    assert window.composite is not None and window.composite[..., 0].min() == 1.0     # frame 5 -> white
+
+    window.open_with_path(source_b)                 # a different source resets the frame before evaluating
+    assert window.frame == 0 and window.frame_spin.value() == 0
+    assert window.composite is not None and window.composite[..., 0].max() == 0.0     # evaluated at frame 0
+
+    window.set_frame(5)
+    assert window.wait_for_evaluation()
+    window.refresh()                                # a same-path refresh keeps the current frame
+    assert window.frame == 5 and window.frame_spin.value() == 5
+    assert window.composite[..., 0].min() == 1.0
+    window.open_with_path(source_b)                 # re-opening the same path also keeps it
+    assert window.frame == 5 and window.frame_spin.value() == 5
+
+
+def test_frame_control_no_source_and_close_clean(qapp, tmp_path):
+    settings = QSettings(str(tmp_path / "frame_control.ini"), QSettings.Format.IniFormat)
+    window = CompositorWindow(settings=settings)
+    window.show()
+    qapp.processEvents()
+    try:
+        window.set_frame(7)                         # no source: scheduling and evaluating are safe
+        assert window.wait_for_evaluation()
+        assert window.frame == 7 and window.composite is None
+        window.frame_spin.setValue(2)
+        assert window.wait_for_evaluation()
+        assert window.frame == 2
+    finally:
+        window.close()
+    assert not window._timer.isActive()             # closing leaves no pending evaluation behind
+
+
+def test_frame_is_session_only_and_not_persisted(compositor, qapp, tmp_path):
+    window, settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 64, 64, 255), size=(8, 6))
+    window.open_with_path(source)
+    window.set_frame(5)
+    assert window.wait_for_evaluation()
+    window.save_state()
+    settings.sync()
+    assert not [key for key in settings.allKeys() if "frame" in key.lower()]
+
+    reopened = CompositorWindow(settings=settings)
+    try:
+        assert reopened._frame == 0 and reopened.frame_spin.value() == 0
+    finally:
+        reopened.close()

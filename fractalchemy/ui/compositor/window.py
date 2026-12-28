@@ -9,12 +9,13 @@ setup and stores it under the new path.  Editing re-evaluates on the GUI thread 
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QCursor, QKeySequence
-from PySide6.QtWidgets import (QDialog, QFileDialog, QInputDialog, QMainWindow, QMenu, QMessageBox, QSplitter,
-                               QStatusBar, QToolBar, QToolButton, QWidget)
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QInputDialog, QMainWindow, QMenu, QMessageBox,
+                               QSpinBox, QSplitter, QStatusBar, QToolBar, QToolButton, QWidget)
 
 from ... import config
 from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
@@ -67,6 +68,9 @@ class CompositorWindow(QMainWindow):
         self._composites: dict = {}                        # the last evaluated image of every Output
         self.diagnostics: list[EvaluationDiagnostic] = []
         self.failed_nodes: set[str] = set()
+        self._frame = 0                                 # session state; Time nodes add it to their stored offset
+        self._evaluation_done = True                   # no evaluation pending at construction
+        self._job_runner = self._run_job               # the default job; WP5-5 swaps in a window-owned worker
         self.document = CompositorDocument(CompositorGraph.default())
         self.canvas = GraphCanvas(self.document, self)
         self.panel = FactsPanel(self)
@@ -98,6 +102,14 @@ class CompositorWindow(QMainWindow):
         self.preset_button.setToolTip("Save the current node setup, or reuse a saved one")
         self.preset_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.preset_button.setMenu(self.preset_menu)
+
+        self.frame_spin = QSpinBox(self)
+        self.frame_spin.setToolTip("Evaluation frame")
+        self.frame_spin.setMinimum(0)
+        self.frame_spin.setMaximum(config.COMPOSITOR_FRAME_MAX)
+        self.frame_spin.setSingleStep(1)
+        self.frame_spin.setValue(0)
+        self.frame_spin.valueChanged.connect(self.set_frame)
 
         self.add_viewer_action = QAction("Add Viewer", self)
         self.add_viewer_action.setToolTip("Add another Output node showing the selected node")
@@ -134,6 +146,9 @@ class CompositorWindow(QMainWindow):
         self.toolbar.setMovable(False)
         self.toolbar.addWidget(self.add_button)
         self.toolbar.addWidget(self.preset_button)
+        self.toolbar.addSeparator()
+        self.toolbar.addWidget(self.frame_spin)
+        self.toolbar.addSeparator()
         self.toolbar.addAction(self.add_viewer_action)
         self.toolbar.addSeparator()
         for action in (self.undo_action, self.redo_action):
@@ -202,6 +217,41 @@ class CompositorWindow(QMainWindow):
             self.canvas.set_viewer_image(None if image is None else rgba_to_qimage(to_display_rgba8(image, self._display_transform)),
                                          viewer.id)
 
+    # --- frame (session state, never persisted) ---------------------------------------------------------------------
+    @property
+    def frame(self) -> int:
+        """The current evaluation frame: Time nodes emit it plus their stored offset."""
+        return self._frame
+
+    def set_frame(self, frame: int) -> None:
+        """Set the evaluation frame and schedule a re-evaluation; session-only, never persisted."""
+        frame = max(0, min(config.COMPOSITOR_FRAME_MAX, int(frame)))
+        if frame == self._frame:
+            return
+        self._frame = frame
+        self._set_frame_spin(frame)
+        self._schedule_evaluation()
+
+    def _set_frame_spin(self, frame: int) -> None:
+        """Mirror `frame` into the spin box without bouncing the change back through `set_frame`."""
+        if self.frame_spin.value() == frame:
+            return
+        self.frame_spin.blockSignals(True)
+        try:
+            self.frame_spin.setValue(frame)
+        finally:
+            self.frame_spin.blockSignals(False)
+
+    def _reset_frame(self) -> None:
+        """Reset the session frame to 0 (a new source starts at frame 0) without scheduling an evaluation."""
+        self._frame = 0
+        self._set_frame_spin(0)
+
+    def _schedule_evaluation(self) -> None:
+        """Request a debounced evaluation — the single path every evaluation request takes."""
+        self._evaluation_done = False
+        self._timer.start()
+
     # --- source -----------------------------------------------------------------------------------------------
     def open_with_path(self, path: str | Path, keep_graph: bool | None = None) -> None:
         """Open the compositor on `path`.
@@ -209,12 +259,15 @@ class CompositorWindow(QMainWindow):
         Changing the source of an already-open compositor keeps the current node setup
         (`keep_graph=None` means that); the setup is then stored under the new path too.  The first
         open of a path restores its stored graph (or a fresh one); `keep_graph=False` forces that.
+        A different source path also resets the session frame to 0 before the evaluation below;
+        a same-path refresh keeps the current frame.
         """
         path = str(Path(path))
         if path != self._source_path:
             self._last_saved = None                          # a new image asks for its own destination
             self._save_format = None
             self._save_options = None
+            self._reset_frame()                              # a new source starts at frame 0
         if self._source_path and self._source_path != path:
             self._persist()
         if keep_graph is None:
@@ -284,7 +337,48 @@ class CompositorWindow(QMainWindow):
         self.properties.set_node(node)
         self._refresh_actions()
         self.statusBar().showMessage("Evaluating…")
-        self._timer.start()
+        self._schedule_evaluation()
+
+    def _run_job(self, graph, image, *, source_path: str = "", frame: int = 0):
+        """One isolated evaluation pass over every Output — the default job.
+
+        Returns `(images, diagnostics, failed_nodes)`; WP5-5 replaces this callable with a
+        window-owned worker, and tests may stub `window._job_runner` and forward to the real job.
+        """
+        evaluator = GraphEvaluator(graph, image, source_path, frame, isolate=True)
+        images: dict = {}
+        try:
+            for viewer in graph.viewer_nodes():
+                images[viewer.id] = evaluator.viewer_image(viewer.id)
+        except Exception as exc:  # noqa: BLE001 - a broken graph must not take the window down
+            diagnostic = EvaluationDiagnostic(
+                severity="error", node_id="", kind="evaluation", title="Evaluation failed",
+                message=str(exc), detail=f"{type(exc).__name__}: {exc}", fatal=True)
+            return images, [diagnostic], set()
+        return images, list(evaluator.diagnostics), set(evaluator.failed_nodes)
+
+    def evaluate_sync(self) -> None:
+        """Deterministic test seam: stop the debounce timer and evaluate now on the GUI thread."""
+        self._timer.stop()
+        self._evaluation_done = False
+        self._evaluate()
+
+    def wait_for_evaluation(self, timeout: float = 5.0) -> bool:
+        """Deterministic test seam: run any pending debounced evaluation and wait for it to finish.
+
+        Processes events until the evaluation timer is idle and the latest evaluation has completed,
+        returning whether that state was reached within `timeout` seconds.  WP5-5 keeps this seam for
+        the asynchronous worker.
+        """
+        app = QApplication.instance()
+        if app is None:
+            return not self._timer.isActive() and self._evaluation_done
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while self._timer.isActive() or not self._evaluation_done:
+            app.processEvents()
+            if time.monotonic() > deadline:
+                return False
+        return True
 
     def _evaluate(self) -> None:
         """Run the graph once (GUI thread, debounced) and paint every Output node.
@@ -292,6 +386,7 @@ class CompositorWindow(QMainWindow):
         Evaluation is isolated per node: a failing branch records a structured diagnostic and falls
         back to shape-correct transparent defaults, so unrelated Output nodes still render.
         """
+        self._evaluation_done = True        # synchronous pass: the request is serviced by the time this returns
         graph = self.document.graph
         viewers = graph.viewer_nodes()
         self.panel.set_problems(graph.validate())
@@ -304,20 +399,8 @@ class CompositorWindow(QMainWindow):
             self._show_facts()
             self._refresh_actions()
             return
-        evaluator = GraphEvaluator(graph, self.image.pixels, self._source_path, isolate=True)
-        images: dict = {}
-        try:
-            for viewer in viewers:
-                images[viewer.id] = evaluator.viewer_image(viewer.id)
-        except Exception as exc:  # noqa: BLE001 - a broken graph must not take the window down
-            diagnostic = EvaluationDiagnostic(
-                severity="error", node_id="", kind="evaluation", title="Evaluation failed",
-                message=str(exc), detail=f"{type(exc).__name__}: {exc}", fatal=True)
-            self.diagnostics = [diagnostic]
-            self.failed_nodes = set()
-        else:
-            self.diagnostics = list(evaluator.diagnostics)
-            self.failed_nodes = set(evaluator.failed_nodes)
+        images, self.diagnostics, self.failed_nodes = self._job_runner(
+            graph, self.image.pixels, source_path=self._source_path, frame=self._frame)
         self.canvas.prune_viewer_images({viewer.id for viewer in viewers})
         for viewer in viewers:
             image = images.get(viewer.id)
@@ -390,7 +473,7 @@ class CompositorWindow(QMainWindow):
             self.statusBar().showMessage("Added an unwired Output — select a node to feed it", 5000)
         self._active_viewer_id = node.id
         self.canvas.select(node.id)
-        self._timer.start()
+        self._schedule_evaluation()
 
     def _show_facts(self) -> None:
         self.panel.set_source(self.image, self._source_error)
@@ -583,6 +666,7 @@ class CompositorWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Save state; a child window hides (its graph is kept)."""
+        self._timer.stop()                          # no pending debounced evaluation survives the window
         self.save_state()
         if self.parent() is not None:
             event.ignore()

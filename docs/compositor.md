@@ -97,7 +97,11 @@ source socket and a target socket key, validation (exactly one Input, at least o
 wired, no dangling links, no cycles — a cycle is refused at `connect` time), and a topological order for evaluation.
 Evaluation is **pull-based and memoised**: each node's outputs are computed once per pass, however many wires read
 them, and a split node therefore feeds two branches from one evaluation. It runs on the GUI thread after a short
-debounce (`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output node. Only the viewers are downscaled;
+debounce (`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output node. The toolbar carries a compact
+**Evaluation frame** control (`window.frame_spin`, 0–100000, default 0): the frame is session state (never persisted
+in QSettings), every evaluation pass carries it into the context (`window.frame` / `set_frame`), a different source
+path resets it to 0 before evaluating, and a same-path refresh keeps it; frame changes leave the graph and its undo
+history untouched (WP4-5). Only the viewers are downscaled;
 the working image stays at full resolution (4K float RGBA is ≈ 256 MB — the compositor is honest about that).
 Generators (Ramp, Checker, Noise, Shape …) use the source / project resolution passed in the evaluation context, so a
 generator feeding an Output is the size of the render.
