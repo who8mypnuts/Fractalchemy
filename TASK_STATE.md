@@ -1624,7 +1624,7 @@ and limitation, and each intentional appearance change is stated once with cross
 
 Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
 
-## Compositor WP5 — asynchronous, incremental evaluation (WP5-2 complete)
+## Compositor WP5 — asynchronous, incremental evaluation (WP5-3 complete)
 
 * **WP5-1 (`36eb5f5`) — core snapshot evaluation job, cancellation and result model** —
   `fractalchemy/compositor/evaluate.py` adds `EVALUATION_VERSION = 1`, `EvaluationResult` (dataclass fields
@@ -1757,4 +1757,53 @@ smells with T-001/T-002 passing. WP5-2 exit criteria verified: exact byte-budget
 isolation, canonical fingerprint matrix, independent-branch reuse, invalidation on every pinned mutation,
 token-not-pixel source identity, and uncached/cached equivalence. WP5-2 is complete.
 
-Next task: **WP5-3** — parameter-aware lazy Switch evaluation and validation.
+* **WP5-3 (`6d0fb22`) — parameter-aware lazy Switch evaluation and validation** —
+  `fractalchemy/compositor/nodes.py` adds and exports `required_inputs(kind, params=None)`: unknown kinds
+  raise `KeyError`, `switch` / `switch_data` return exactly `(f"input{index}",)` for the clamped
+  `min(4, max(1, int(index)))` (missing params default 1), and other kinds return declared required sockets in
+  declaration order (`combine_rgba -> ()`, `mix/porter_duff -> ("fg","bg")`, `exposure -> ("input",)`,
+  `z_combine -> ("image_a","depth_a","image_b","depth_b")`, `luma_key` declared required sockets), with specs,
+  defaults and socket keys unchanged. `CompositorGraph.validate()` uses the helper: unselected switch sockets are
+  optional and a missing selected socket produces one problem naming the node title/id and socket key (viewer
+  messages retain the "Output node has no input" wording).
+
+  `GraphEvaluator` pulls and fingerprints only the active switch branch (`_evaluation_input_keys` keeps all
+  declared sockets for other nodes so optional masks/clean plates/scalars still flow): unselected wired
+  branches are never pulled or processed in strict `evaluate`, `evaluate_all`, isolated `evaluate_job` or cached
+  runs, and `evaluate_job` only traverses active links from viewers. Changing the switch index changes its
+  fingerprint and invalidates cached output while unrelated branch entries stay reusable. A missing selected
+  socket never falls back: strict evaluation raises `EvaluationError` with a node-local
+  `EvaluationDiagnostic(kind="missing_input", severity="error", fatal=False, node_id=switch.id, title=...)` and a
+  message naming the selected socket; isolated evaluation records it once, adds the switch id to `failed_nodes`
+  and returns typed zero defaults (`(H,W,4)` image or `(H,W)` scalar float32), so `switch_data` missing input2
+  yields zeros (not input1) downstream. `docs/compositor.md` documents lazy switch validation/evaluation and the
+  missing-input strict/isolated behaviour.
+
+New tests (7 pinned functions): `test_required_inputs_matrix_for_switch_and_regular_nodes` and
+`test_validation_accepts_unselected_unwired_switch_sockets_and_reports_selected` in
+`tests/test_compositor_typed.py`; `test_lazy_switch_evaluates_only_selected_branch`,
+`test_switch_missing_selected_socket_no_fallback_strict_and_isolated`,
+`test_switch_out_of_range_index_clamps_and_matches_selected_input`,
+`test_switch_cache_key_includes_selected_index_and_branch` and
+`test_switch_data_lazy_validation_and_missing_default` in `tests/test_compositor_async.py`.
+
+### Verification (WP5-3)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py \
+    tests/test_compositor_typed.py tests/test_compositor_domain.py
+# 136 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py
+# 531 passed, 7 skipped (6 optional OpenEXR checks + 1 no-OpenGL check)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` audit (`audit_code_quality`, architecture): `evaluate.py` and `__init__.py` report 0 smells;
+`nodes.py` and `graph.py` retain only pre-existing missing-docstring smells, with T-001/T-002/T-003 passing.
+WP5-3 exit criteria verified: exact required_inputs matrix/clamp, parameter-aware validation, zero calls to
+unselected branches (strict, cached and job), selected-branch fingerprint invalidation, and strict/isolated
+missing-selected no-fallback semantics for both `switch` and `switch_data`. WP5-3 is complete.
+
+Next task: **WP5-4** — add `GraphNode.muted` bypass semantics and persistence.
