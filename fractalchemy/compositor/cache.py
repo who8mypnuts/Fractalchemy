@@ -77,6 +77,14 @@ class NodeCache:
         self._entries[key] = (copied, size)
         self._bytes += size
 
+    def discard(self, key: str) -> bool:
+        """Drop one stored entry; returns whether it was present."""
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return False
+        self._bytes -= entry[1]
+        return True
+
     def clear(self) -> None:
         """Drop every stored entry and reset the byte count to zero."""
         self._entries.clear()

@@ -215,6 +215,27 @@ EXR files carry the evaluated dimensions. The recipe text format is unchanged an
 claim. Canvas QImage creation handles non-contiguous arrays, extreme aspect ratios and empty arrays safely (empty
 returns a null QImage and paints as "No input").
 
+Nodes may be muted (`GraphNode.muted`, default `False`; copied by `GraphNode.copy()` and graph copies, and preserved
+across graph replacement). `CompositorDocument.set_muted(node_id, muted)` / `toggle_muted(node_id)` update a mutable
+node: they return whether the state changed and record one undo step and one listener call only on a real change;
+unknown ids and protected `input` / `viewer` nodes are refused. `is_spliceable(kind)` is derived from the node specs
+rather than a name list: a known, non-protected kind with exactly one image input and one image output (for example
+`exposure`, `blur`, `premultiply`) can bypass inline. A connected muted spliceable node evaluates its input and returns
+that exact `Value` unchanged for its sole output — no processor call, no array copy and no diagnostic — so downstream
+nodes see the unmodified bypass. A muted non-spliceable node does not call its processor: every declared output gets
+its typed safe default at the context domain (image zeros `(H, W, 4)`, mask / scalar / depth zeros `(H, W)`,
+vector / colour zeros `(4,)`, all float32). Isolated evaluation (`GraphEvaluator(isolate=True)`, `evaluate_job`, or a
+`GraphEvaluator` given a `diagnostics` sink) emits exactly one
+`EvaluationDiagnostic(severity="warning", kind="muted", fatal=False, node_id=..., title=..., message=...)` per muted
+node per evaluation, even when the node fans out to several viewers; `failed_nodes` contains only nodes with
+`severity="error"` diagnostics. Legacy strict `evaluate` / `evaluate_all` return those defaults without raising and
+without fabricating a diagnostics sink. A disconnected muted spliceable node returns safe defaults with one
+`kind="muted"` warning mentioning the missing/disconnected input and is not added to `failed_nodes` in isolated
+evaluation, whereas strict `evaluate` / `evaluate_all` raise `EvaluationError` with a `missing_input` diagnostic, just
+as an unmuted disconnected node does. `CompositorGraph.validate()` is identical whether a node is muted or not: mute
+never hides structural problems. Cache fingerprints include `bool(node.muted)`, muting bypasses the cache and discards
+the node's unmuted cached entry, so stale output is never returned and unmuting recomputes.
+
 Evaluation failures and shape failures are structured diagnostics (WP3-7). `fractalchemy/compositor/diagnostics.py`
 is the single Qt-free definition of `EvaluationDiagnostic(severity, node_id, kind, title, message, detail="",
 fatal=False)` and `EvaluationError(diagnostic)`; `evaluate` and the node registry import that shared model rather than
@@ -226,8 +247,10 @@ strict behaviour and their return signatures.
 With `isolate=True` the evaluator catches each failing node once per pass, records one diagnostic, adds the node to
 `failed_nodes` and substitutes typed context-domain safe defaults (transparent `(H, W, 4)` images, zero masks /
 scalars / depths / vectors / colours), so downstream nodes and unrelated Output nodes keep evaluating and rendering.
-Recoverable conditions (missing primary or combine domain sockets, mismatched scalar fields) are structured warning
-records attached to their node. `CompositorGraph.validate()` stays a separate list of plain structural problem strings;
+In isolated evaluation, recoverable conditions (missing primary or combine domain sockets, mismatched scalar fields)
+are structured warning records attached to their node; strict evaluation raises `EvaluationError` for a missing required
+input (including a disconnected node and a muted disconnected spliceable node). `CompositorGraph.validate()` stays a
+separate list of plain structural problem strings;
 the window evaluates in isolated mode and shows a concise status — a "1 diagnostic" / "N diagnostics" count followed by
 each message (without its detail line), cleared when a clean evaluation leaves nothing to report — then lists evaluation
 diagnostics in their own "Diagnostics" group, separate from the "Validation" group (never merged), with the selected
@@ -456,7 +479,11 @@ Graphs live in `QSettings` under `compositor/graphs`:
 Every edit writes the current graph under its source path; switching the source stores the kept setup under the new
 path too. Graphs serialise as version 2: each link records its `source_socket` / `target_socket` and each node may carry
 a `title_override`. A version-1 graph (socket-less links) is migrated on load by attaching each link to its nodes'
-primary images sockets, so old sessions and presets keep opening. Opening a path in a fresh compositor restores its stored graph (or a fresh one), while changing the source of
+primary image sockets, so old sessions and presets keep opening. `GraphNode.to_dict()` writes `"muted": true` only when
+the node is muted and omits the key when false; `GraphNode.from_dict()` (and `CompositorGraph.from_dict()`) reads a
+missing key as `False`, tolerates unknown fields, and loads `true` as muted. `save_graph` / `load_graph` and
+`save_preset` / `load_presets` therefore preserve mute state, while graphs and presets saved before mute existed load
+unmuted. Opening a path in a fresh compositor restores its stored graph (or a fresh one), while changing the source of
 an open compositor never resets it. Named node setups live separately under `compositor/presets` as
 `{"<name>": {…graph…}}`, independent of any source path. The window geometry is stored under `compositor/geometry`, and
 the selected display transform is stored under `compositor/display_transform`. The

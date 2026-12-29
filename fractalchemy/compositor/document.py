@@ -175,6 +175,32 @@ class CompositorDocument:
         """Set a parameter."""
         return self._apply(lambda: self.graph.set_param(node_id, name, value))[1]
 
+    def set_muted(self, node_id: str, muted: bool) -> bool:
+        """Set a mutable node's muted state; records one undo step only when it changes."""
+        node = self.graph.nodes.get(node_id)
+        if node is None or node.kind in ("input", "viewer"):
+            return False
+        target = bool(muted)
+        if bool(node.muted) == target:
+            return False
+
+        def apply() -> bool:
+            """Flip the node's muted flag in place."""
+            self.graph.nodes[node_id].muted = target
+            return target
+
+        _result, changed = self._apply(apply)
+        return changed
+
+    def toggle_muted(self, node_id: str) -> bool:
+        """Flip a mutable node's muted state; return the new state (false for unknown/protected)."""
+        node = self.graph.nodes.get(node_id)
+        if node is None or node.kind in ("input", "viewer"):
+            return False
+        target = not bool(node.muted)
+        self.set_muted(node_id, target)
+        return target
+
     def connect(self, source: str, target: str, source_socket: str | None = None,
                 target_socket: str | None = None) -> bool:
         """Wire two sockets (cycles raise `ValueError` from the graph)."""

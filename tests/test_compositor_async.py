@@ -20,10 +20,10 @@ import numpy as np
 import pytest
 
 from fractalchemy import config
-from fractalchemy.compositor import (EVALUATION_VERSION, CacheStats, CompositorGraph, EvaluationCancelled,
-                                     EvaluationDiagnostic, EvaluationError, EvaluationResult, GraphEvaluator,
-                                     GraphNode, NodeCache, SocketType, Value, default_params, evaluate,
-                                     evaluate_all, evaluate_job, fingerprint_node, required_inputs)
+from fractalchemy.compositor import (EVALUATION_VERSION, CacheStats, CompositorDocument, CompositorGraph,
+                                     EvaluationCancelled, EvaluationDiagnostic, EvaluationError, EvaluationResult,
+                                     GraphEvaluator, GraphNode, NodeCache, SocketType, Value, default_params,
+                                     evaluate, evaluate_all, evaluate_job, fingerprint_node, required_inputs)
 from fractalchemy.compositor import diagnostics as diagnostics_module
 from fractalchemy.compositor.nodes import NODE_KINDS
 
@@ -376,6 +376,52 @@ def test_shared_upstream_memoized_once_when_downstream_branch_fails_or_is_muted(
     assert np.array_equal(result.images[primary.id], solid((0.4, 0.4, 0.4, 1.0), size=(3, 4)))
     assert np.all(result.images[secondary.id] == 0.0)
     assert result.images[secondary.id].shape == (3, 4, 4)
+
+    # Muted downstream spliceable: the shared upstream still runs once and the branch bypasses it.
+    bypass_graph = CompositorGraph.default()
+    bypass_source = bypass_graph.input_node()
+    bypass_primary = bypass_graph.viewer_node()
+    bypass_secondary = bypass_graph.add_node("viewer", 700, 400)
+    bypass_upstream = bypass_graph.add_node("exposure", 200, 150, {"gain": 2.0})
+    bypassed = bypass_graph.add_node("invert", 350, 150)
+    bypass_graph.connect(bypass_source.id, bypass_upstream.id)
+    bypass_graph.connect(bypass_upstream.id, bypass_primary.id)
+    bypass_graph.connect(bypass_upstream.id, bypassed.id)
+    bypass_graph.connect(bypassed.id, bypass_secondary.id)
+    bypassed.muted = True
+    bypass_calls = _counting_processors(monkeypatch)
+    bypass_result = evaluate_job(bypass_graph, source)
+    assert bypass_calls.count("exposure") == 1 and bypass_calls.count("invert") == 0
+    assert bypass_result.diagnostics == [] and bypass_result.failed_nodes == frozenset()
+    expected_bypass = solid((0.4, 0.4, 0.4, 1.0), size=(3, 4))
+    assert np.array_equal(bypass_result.images[bypass_primary.id], expected_bypass)
+    assert np.array_equal(bypass_result.images[bypass_secondary.id], expected_bypass)
+
+    # Muted downstream non-spliceable: the shared upstream still runs once for the healthy viewer and
+    # the muted node returns typed defaults with exactly one warning.
+    default_graph = CompositorGraph.default()
+    default_source = default_graph.input_node()
+    default_primary = default_graph.viewer_node()
+    default_secondary = default_graph.add_node("viewer", 700, 400)
+    default_upstream = default_graph.add_node("exposure", 200, 150, {"gain": 2.0})
+    defaulted = default_graph.add_node("mix", 350, 150)
+    default_graph.connect(default_source.id, default_upstream.id)
+    default_graph.connect(default_upstream.id, default_primary.id)
+    default_graph.connect(default_upstream.id, defaulted.id, "output", "fg")
+    default_graph.connect(default_upstream.id, defaulted.id, "output", "bg")
+    default_graph.connect(defaulted.id, default_secondary.id)
+    defaulted.muted = True
+    default_calls = _counting_processors(monkeypatch)
+    default_result = evaluate_job(default_graph, source)
+    assert default_calls.count("exposure") == 1 and default_calls.count("mix") == 0
+    assert default_result.failed_nodes == frozenset()
+    assert len(default_result.diagnostics) == 1
+    warning = default_result.diagnostics[0]
+    assert (warning.severity, warning.kind, warning.node_id, warning.title) == (
+        "warning", "muted", defaulted.id, defaulted.title)
+    assert np.array_equal(default_result.images[default_primary.id], expected_bypass)
+    assert np.array_equal(default_result.images[default_secondary.id],
+                          np.zeros((3, 4, 4), dtype=np.float32))
 
 
 def test_unwired_viewer_and_empty_graph_are_safe():
@@ -774,11 +820,11 @@ def test_cache_invalidation_on_frame_domain_shape_muted_source_token(mutation, m
         exposure.muted = True
         second_a, second_b = run_branches()
         after = Counter(calls)
-        assert after["exposure"] == before["exposure"] + 1      # muted toggles its fingerprint
+        assert after["exposure"] == before["exposure"]          # muted spliceable bypass calls no processor
         assert after["invert"] == before["invert"]              # unrelated sibling branch reused
-        assert np.array_equal(second_a, first_a)                # bypass semantics land in WP5-4
+        assert np.array_equal(second_a, source)                 # bypass returns the exact 0.2 input, not 0.4
         assert np.array_equal(second_b, first_b)
-        assert np.allclose(second_a, solid((0.4, 0.4, 0.4, 1.0), size=(3, 4)), atol=1e-6, rtol=0)
+        assert not np.array_equal(second_a, first_a)
     else:                                                      # source_token change
         graph, _inp, exposure, invert, viewer_a, viewer_b = _two_branch_graph()
         first = evaluate_job(graph, source, cache=cache, source_token=token)
@@ -1257,3 +1303,335 @@ def test_switch_data_lazy_validation_and_missing_default(monkeypatch):
             "int", 1, 4, 1)
     assert NODE_KINDS["switch"].inputs[0].type is SocketType.IMAGE
     assert NODE_KINDS["switch_data"].inputs[0].type is SocketType.SCALAR
+
+
+# --- WP5-4: mute bypass, typed defaults, warnings, validation and persistence --------------------------------
+def test_muted_spliceable_node_bypasses_processor_without_warning(monkeypatch):
+    height, width = 3, 4
+    source = np.empty((height, width, 4), dtype=np.float32)
+    source[..., 0] = np.linspace(0.1, 0.8, height * width).reshape(height, width)
+    source[..., 1] = np.linspace(0.2, 0.9, height * width).reshape(height, width)
+    source[..., 2] = 0.4
+    source[..., 3] = 0.5
+    original = source.copy()
+    params_by_kind = {"exposure": {"gain": 2.0}, "blur": {"radius": 2.0}, "premultiply": {}}
+    real = evaluate_module.process_node
+
+    for kind in ("exposure", "blur", "premultiply"):
+        calls: list[str] = []
+
+        def guarded(processor_kind, inputs, params, context, target=kind, recorded=calls):
+            recorded.append(processor_kind)
+            if processor_kind == target:
+                raise AssertionError(f"muted {target} processor must not run")
+            return real(processor_kind, inputs, params, context)
+
+        monkeypatch.setattr(evaluate_module, "process_node", guarded)
+        graph = CompositorGraph()
+        input_node = graph.add_node("input", 0, 0)
+        node = graph.add_node(kind, 150, 0, params_by_kind[kind])
+        viewer = graph.add_node("viewer", 300, 0)
+        graph.connect(input_node.id, node.id)
+        graph.connect(node.id, viewer.id)
+        node.muted = True
+
+        evaluator = GraphEvaluator(graph, source)
+        input_value = evaluator.output(input_node.id, "output")
+        bypassed_value = evaluator.output(node.id, "output")
+        assert input_value is not None and bypassed_value is input_value
+        assert evaluator.diagnostics == [] and not evaluator.failed_nodes
+
+        result = evaluate_job(graph, source)
+        assert result.completed is True and result.cancelled is False
+        assert result.diagnostics == [] and result.failed_nodes == frozenset()
+        assert np.array_equal(result.images[viewer.id], source)
+        assert calls == []
+
+        strict_image = evaluate(graph, source)
+        assert strict_image is not None and np.array_equal(strict_image, source)
+        strict_all = evaluate_all(graph, source)
+        assert np.array_equal(strict_all[viewer.id], source)
+        assert calls == []
+    assert np.array_equal(source, original)
+    assert evaluate_module.process_node is guarded
+
+
+def test_muted_non_spliceable_warns_and_returns_safe_typed_defaults_isolated(monkeypatch):
+    source = solid((0.3, 0.3, 0.3, 1.0), size=(3, 4))
+    real = evaluate_module.process_node
+
+    for kind in ("gradient", "mix", "luma_key"):
+        calls: list[str] = []
+
+        def guarded(processor_kind, inputs, params, context, target=kind, recorded=calls):
+            recorded.append(processor_kind)
+            if processor_kind == target:
+                raise AssertionError(f"muted {target} processor must not run")
+            return real(processor_kind, inputs, params, context)
+
+        monkeypatch.setattr(evaluate_module, "process_node", guarded)
+        graph = CompositorGraph()
+        input_node = graph.add_node("input", 0, 0)
+        node = graph.add_node(kind, 150, 0)
+        downstream = graph.add_node("exposure", 270, 0, {"gain": 2.0})
+        viewer = graph.add_node("viewer", 390, 0)
+        if kind == "mix":
+            graph.connect(input_node.id, node.id, "output", "fg")
+            graph.connect(input_node.id, node.id, "output", "bg")
+        elif kind == "luma_key":
+            graph.connect(input_node.id, node.id)
+        graph.connect(node.id, downstream.id)
+        graph.connect(downstream.id, viewer.id)
+        node.muted = True
+
+        evaluator = GraphEvaluator(graph, source, isolate=True)
+        outputs = evaluator.node_outputs(node.id)
+        assert evaluator.failed_nodes == set()
+        assert len(evaluator.diagnostics) == 1
+        warning = evaluator.diagnostics[0]
+        assert isinstance(warning, EvaluationDiagnostic)
+        assert warning.severity == "warning" and warning.kind == "muted" and warning.fatal is False
+        assert warning.node_id == node.id and warning.title == node.title
+        assert warning.message and "bypass" in warning.message.lower() and "default" in warning.message.lower()
+        assert set(outputs) == {spec.key for spec in node.outputs}
+        for spec in node.outputs:
+            value = outputs[spec.key]
+            assert isinstance(value, Value) and value.type is spec.type
+            if spec.type is SocketType.IMAGE:
+                expected_shape = (3, 4, 4)
+            elif spec.type in (SocketType.VECTOR, SocketType.COLOR):
+                expected_shape = (4,)
+            else:
+                expected_shape = (3, 4)
+            assert value.array.shape == expected_shape and value.array.dtype == np.float32
+            assert np.all(value.array == 0.0)
+        assert evaluator.viewer_image(viewer.id) is not None
+        assert calls.count(kind) == 0
+        assert Counter(calls)["exposure"] == 1
+
+        result = evaluate_job(graph, source)
+        assert result.completed is True and result.cancelled is False
+        assert result.failed_nodes == frozenset()
+        assert len(result.diagnostics) == 1
+        job_warning = result.diagnostics[0]
+        assert (job_warning.severity, job_warning.kind, job_warning.fatal, job_warning.node_id, job_warning.title) == (
+            "warning", "muted", False, node.id, node.title)
+        assert job_warning.message
+        assert calls.count(kind) == 0
+        assert result.images[viewer.id] is not None
+        assert result.images[viewer.id].shape == (3, 4, 4)
+        assert result.images[viewer.id].dtype == np.float32
+
+    # Fan-out to two viewers still emits exactly one warning for the one muted node in the evaluation.
+    monkeypatch.setattr(evaluate_module, "process_node", real)
+    fan_graph = CompositorGraph()
+    fan_source = fan_graph.add_node("input", 0, 0)
+    fan_muted = fan_graph.add_node("luma_key", 150, 0)
+    fan_a = fan_graph.add_node("viewer", 300, -80)
+    fan_b = fan_graph.add_node("viewer", 300, 80)
+    fan_graph.connect(fan_source.id, fan_muted.id)
+    fan_graph.connect(fan_muted.id, fan_a.id)
+    fan_graph.connect(fan_muted.id, fan_b.id)
+    fan_muted.muted = True
+    fan_result = evaluate_job(fan_graph, source)
+    assert fan_result.failed_nodes == frozenset()
+    assert len(fan_result.diagnostics) == 1 and fan_result.diagnostics[0].kind == "muted"
+    assert fan_result.diagnostics[0].node_id == fan_muted.id
+    assert fan_result.images[fan_a.id] is not None and fan_result.images[fan_b.id] is not None
+    assert np.array_equal(fan_result.images[fan_a.id], fan_result.images[fan_b.id])
+    assert np.all(fan_result.images[fan_a.id] == 0.0)
+
+
+def test_muted_warning_strict_vs_sink_behaviour():
+    source = solid((0.25, 0.25, 0.25, 1.0), size=(3, 4))
+    graph = CompositorGraph()
+    input_node = graph.add_node("input", 0, 0)
+    gradient = graph.add_node("gradient", 150, 0)
+    primary = graph.add_node("viewer", 300, 0)
+    healthy = graph.add_node("exposure", 150, 120, {"gain": 2.0})
+    healthy_viewer = graph.add_node("viewer", 300, 120)
+    graph.connect(gradient.id, primary.id)
+    graph.connect(input_node.id, healthy.id)
+    graph.connect(healthy.id, healthy_viewer.id)
+    gradient.muted = True
+    expected_default = np.zeros((3, 4, 4), dtype=np.float32)
+    expected_healthy = solid((0.5, 0.5, 0.5, 1.0), size=(3, 4))
+
+    strict_image = evaluate(graph, source)
+    assert strict_image is not None and np.array_equal(strict_image, expected_default)
+    assert strict_image.dtype == np.float32
+    strict_all = evaluate_all(graph, source)
+    assert set(strict_all) == {primary.id, healthy_viewer.id}
+    assert np.array_equal(strict_all[primary.id], expected_default)
+    assert np.array_equal(strict_all[healthy_viewer.id], expected_healthy)
+    strict_evaluator = GraphEvaluator(graph, source)
+    assert np.array_equal(strict_evaluator.viewer_image(primary.id), expected_default)
+    assert np.array_equal(strict_evaluator.viewer_image(healthy_viewer.id), expected_healthy)
+    assert strict_evaluator.diagnostics == [] and strict_evaluator.failed_nodes == set()
+
+    sink: list[EvaluationDiagnostic] = []
+    evaluator = GraphEvaluator(graph, source, source_path="", frame=0, isolate=True, diagnostics=sink)
+    assert evaluator.diagnostics is sink
+    assert np.array_equal(evaluator.viewer_image(primary.id), expected_default)
+    assert np.array_equal(evaluator.viewer_image(healthy_viewer.id), expected_healthy)
+    assert evaluator.failed_nodes == set()
+    assert len(sink) == 1
+    warning = sink[0]
+    assert isinstance(warning, EvaluationDiagnostic)
+    assert (warning.severity, warning.kind, warning.fatal, warning.node_id, warning.title) == (
+        "warning", "muted", False, gradient.id, gradient.title)
+    assert warning.message and "gradient" in warning.message.lower()
+
+    job_sink: list[EvaluationDiagnostic] = []
+    result = evaluate_job(graph, source, diagnostics=job_sink)
+    assert result.completed is True and result.cancelled is False
+    assert result.failed_nodes == frozenset()
+    assert len(result.diagnostics) == 1 and result.diagnostics == job_sink
+    assert result.diagnostics[0].kind == "muted" and result.diagnostics[0].node_id == gradient.id
+    assert result.diagnostics[0].severity == "warning" and result.diagnostics[0].fatal is False
+    assert np.array_equal(result.images[primary.id], expected_default)
+    assert np.array_equal(result.images[healthy_viewer.id], expected_healthy)
+
+
+def test_muted_disconnected_spliceable_default_and_validation_unchanged(monkeypatch):
+    source = solid((0.2, 0.2, 0.2, 1.0), size=(3, 4))
+    graph = CompositorGraph()
+    input_node = graph.add_node("input", 0, 0)
+    exposure = graph.add_node("exposure", 150, 0, {"gain": 2.0})
+    viewer = graph.add_node("viewer", 300, 0)
+    graph.connect(exposure.id, viewer.id)
+    unmuted_problems = graph.validate()
+    assert unmuted_problems and any(exposure.id in problem or exposure.title in problem
+                                    for problem in unmuted_problems)
+    exposure.muted = True
+    muted_problems = graph.validate()
+    assert muted_problems == unmuted_problems
+
+    calls: list[str] = []
+    real = evaluate_module.process_node
+
+    def guarded(kind, inputs, params, context):
+        calls.append(kind)
+        if kind == "exposure" and graph.nodes[exposure.id].muted:
+            raise AssertionError("muted disconnected exposure processor must not run")
+        return real(kind, inputs, params, context)
+
+    monkeypatch.setattr(evaluate_module, "process_node", guarded)
+    result = evaluate_job(graph, source)
+    assert result.completed is True and result.cancelled is False
+    assert result.failed_nodes == frozenset()
+    assert len(result.diagnostics) == 1
+    warning = result.diagnostics[0]
+    assert isinstance(warning, EvaluationDiagnostic)
+    assert (warning.severity, warning.kind, warning.fatal, warning.node_id, warning.title) == (
+        "warning", "muted", False, exposure.id, exposure.title)
+    assert "missing" in warning.message.lower() and "disconnect" in warning.message.lower()
+    assert result.images[viewer.id].shape == (3, 4, 4)
+    assert result.images[viewer.id].dtype == np.float32
+    assert np.array_equal(result.images[viewer.id], np.zeros((3, 4, 4), dtype=np.float32))
+    assert calls == []
+
+    for runner in (evaluate, evaluate_all):
+        with pytest.raises(EvaluationError) as caught:
+            runner(graph, source)
+        diagnostic = caught.value.diagnostic
+        assert diagnostic.kind == "missing_input" and diagnostic.severity == "error"
+        assert diagnostic.fatal is False and diagnostic.node_id == exposure.id
+        assert "input" in diagnostic.message and "missing" in diagnostic.message
+    assert calls == []
+
+    graph.connect(input_node.id, exposure.id)
+    assert graph.validate() == []
+    connected = evaluate_job(graph, source)
+    assert connected.diagnostics == [] and connected.failed_nodes == frozenset()
+    assert np.array_equal(connected.images[viewer.id], source)
+    assert calls == []
+    connected_muted_problems = graph.validate()
+    exposure.muted = False
+    assert graph.validate() == connected_muted_problems
+    assert np.array_equal(evaluate(graph, source), solid((0.4, 0.4, 0.4, 1.0), size=(3, 4)))
+    exposure.muted = True
+    assert np.array_equal(evaluate(graph, source), source)
+    assert calls == ["exposure"]
+
+
+def test_muted_state_in_validation_cache_fingerprint_and_roundtrip(qapp, tmp_path, monkeypatch):
+    import json
+    from PySide6.QtCore import QSettings
+    from fractalchemy.compositor.io import (GRAPHS_KEY, load_graph, load_presets, save_graph, save_preset)
+
+    source = solid((0.2, 0.2, 0.2, 1.0), size=(3, 4))
+    calls, _without_counting = _processor_counter(monkeypatch)
+    token = "muted-roundtrip-source"
+    cache = NodeCache(8 * 1024 * 1024)
+    graph = CompositorGraph.default()
+    input_node = graph.input_node()
+    exposure = graph.add_node("exposure", 200, 150, {"gain": 2.0})
+    viewer = graph.viewer_node()
+    graph.connect(input_node.id, exposure.id)
+    graph.connect(exposure.id, viewer.id)
+    assert graph.validate() == []
+    exposure.muted = True
+    assert graph.validate() == []
+    exposure.muted = False
+    assert graph.validate() == []
+
+    def evaluate_cached():
+        return evaluate_job(graph, source, cache=cache, source_token=token)
+
+    first = evaluate_cached()
+    assert np.array_equal(first.images[viewer.id], solid((0.4, 0.4, 0.4, 1.0), size=(3, 4)))
+    assert Counter(calls)["exposure"] == 1
+    assert first.diagnostics == [] and first.failed_nodes == frozenset()
+    unmuted_fingerprint = fingerprint_node(graph.nodes[exposure.id],
+                                           {"input": fingerprint_node(graph.nodes[input_node.id], {},
+                                                                      source_token=token, source_shape=(3, 4),
+                                                                      frame=0, domain=(3, 4))},
+                                           source_token=token, source_shape=(3, 4), frame=0, domain=(3, 4))
+    exposure.muted = True
+    assert graph.validate() == []
+    muted_fingerprint = fingerprint_node(graph.nodes[exposure.id],
+                                         {"input": fingerprint_node(graph.nodes[input_node.id], {},
+                                                                    source_token=token, source_shape=(3, 4),
+                                                                    frame=0, domain=(3, 4))},
+                                         source_token=token, source_shape=(3, 4), frame=0, domain=(3, 4))
+    assert muted_fingerprint != unmuted_fingerprint
+
+    second = evaluate_cached()
+    assert np.array_equal(second.images[viewer.id], source)
+    assert Counter(calls)["exposure"] == 1                   # bypass: no stale cached exposure, no processor
+    assert second.diagnostics == [] and second.failed_nodes == frozenset()
+    exposure.muted = False
+    assert graph.validate() == []
+    third = evaluate_cached()
+    assert np.array_equal(third.images[viewer.id], solid((0.4, 0.4, 0.4, 1.0), size=(3, 4)))
+    assert Counter(calls)["exposure"] == 2                   # unmuting discards the old entry and recomputes
+    assert third.diagnostics == [] and third.failed_nodes == frozenset()
+
+    document = CompositorDocument(graph.copy())
+    assert document.graph.nodes[exposure.id].muted is False
+    assert document.set_muted(exposure.id, True) is True
+    assert document.undo() is True
+    assert document.graph.nodes[exposure.id].muted is False
+    assert document.redo() is True
+    assert document.graph.nodes[exposure.id].muted is True
+
+    exposure.muted = True
+    settings = QSettings(str(tmp_path / "muted.ini"), QSettings.Format.IniFormat)
+    save_graph(settings, "/a/muted.exr", graph)
+    save_preset(settings, "Muted look", graph)
+    loaded_graph = load_graph(settings, "/a/muted.exr")
+    assert loaded_graph.nodes[exposure.id].muted is True
+    assert loaded_graph.to_dict() == graph.to_dict()
+    loaded_presets = load_presets(settings)
+    assert list(loaded_presets) == ["Muted look"]
+    assert loaded_presets["Muted look"].nodes[exposure.id].muted is True
+    assert loaded_presets["Muted look"].to_dict() == graph.to_dict()
+
+    old_data = graph.to_dict()
+    for entry in old_data["nodes"]:
+        entry.pop("muted", None)
+    loaded_old = CompositorGraph.from_dict(old_data)
+    assert loaded_old.nodes[exposure.id].muted is False
+    settings.setValue(GRAPHS_KEY, json.dumps({"/a/old.exr": old_data}))
+    assert load_graph(settings, "/a/old.exr").nodes[exposure.id].muted is False

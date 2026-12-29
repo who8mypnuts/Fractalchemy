@@ -20,8 +20,9 @@ import numpy as np
 from .cache import EVALUATION_VERSION, fingerprint_node
 from .colour import linear_to_srgb, to_display_rgba8, to_display_uint16
 from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
-from .graph import CompositorGraph
-from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node, required_inputs
+from .graph import CompositorGraph, GraphNode
+from .nodes import (EvalContext, NODE_KINDS, SocketType, Value, image_value, is_spliceable, process_node,
+                    required_inputs)
 
 
 def _rgba_plane(plane: np.ndarray) -> np.ndarray:
@@ -63,7 +64,10 @@ def _viewer_rgba(value: Value) -> np.ndarray:
 
 
 def _evaluation_input_keys(node) -> tuple[str, ...]:
-    """The input sockets evaluation actively pulls for `node` (the selected switch branch only)."""
+    """The input sockets evaluation actively pulls for `node` (selected switch branch, muted bypass)."""
+    if (getattr(node, "muted", False) and node.kind not in ("input", "viewer")
+            and not is_spliceable(node.kind)):
+        return ()
     if node.kind in ("switch", "switch_data"):
         return required_inputs(node.kind, node.params)
     return tuple(spec.key for spec in node.inputs)
@@ -103,6 +107,7 @@ class GraphEvaluator:
         self.cache = cache
         self.source_token = source_token
         self._sink = diagnostics if callable(diagnostics) else None
+        self._muted_warnings = bool(isolate) or diagnostics is not None
         if diagnostics is not None and not callable(diagnostics):
             self.diagnostics = diagnostics
         else:
@@ -183,20 +188,31 @@ class GraphEvaluator:
         )
 
     def _safe_defaults(self, node) -> dict[str, Value]:
-        """Typed transparent / zero defaults at the context domain for a failed node's outputs."""
+        """Typed transparent / zero defaults for a failed or muted node's declared outputs."""
         height, width = self.context.height, self.context.width
         defaults: dict[str, Value] = {}
         for spec in node.outputs:
             if spec.type is SocketType.IMAGE:
                 array = np.zeros((height, width, 4), dtype=np.float32)
-            elif spec.type is SocketType.VECTOR:
-                array = np.zeros((height, width, 3), dtype=np.float32)
-            elif spec.type is SocketType.COLOR:
+            elif spec.type in (SocketType.VECTOR, SocketType.COLOR):
                 array = np.zeros((4,), dtype=np.float32)
             else:
                 array = np.zeros((height, width), dtype=np.float32)
             defaults[spec.key] = Value(spec.type, array)
         return defaults
+
+    def _muted_warning(self, node, message: str) -> None:
+        """Emit the per-node muted warning when this evaluation reports diagnostics."""
+        if not self._muted_warnings:
+            return
+        self._emit(EvaluationDiagnostic(
+            severity="warning",
+            node_id=node.id,
+            kind="muted",
+            title=node.title,
+            message=message,
+            fatal=False,
+        ))
 
     def _pull_inputs(self, node) -> dict[str, Value]:
         """Pull the node's active connected inputs in declaration order, checking cancellation before each."""
@@ -240,8 +256,27 @@ class GraphEvaluator:
         self._fingerprints[node.id] = key
         return (None if tainted else key), tainted
 
+    def _discard_unmuted_cache_entry(self, node) -> None:
+        """Remove an unmuted cached result so muting then unmuting recomputes instead of reusing it."""
+        if self.cache is None:
+            return
+        input_fingerprints: dict[str, str] = {}
+        for spec in node.inputs:
+            link = self.graph.incoming(node.id, spec.key)
+            if link is None:
+                continue
+            fingerprint = self._fingerprints.get(link.source)
+            if fingerprint is not None:
+                input_fingerprints[spec.key] = fingerprint
+        unmuted = GraphNode(node.id, node.kind, node.x, node.y, dict(node.params), node.title_override, False)
+        shape = (self.context.height, self.context.width)
+        key = fingerprint_node(unmuted, input_fingerprints, source_token=self.source_token,
+                               source_shape=shape, frame=self.frame, domain=shape,
+                               version=EVALUATION_VERSION)
+        self.cache.discard(key)
+
     def _compute(self, node) -> dict[str, Value]:
-        """Resolve a node's inputs, consult the cache and run its processor, isolating failures."""
+        """Resolve a node's inputs, honour mute/bypass rules, consult the cache and run its processor."""
         if node.kind == "viewer":
             self._pull_inputs(node)
             return {}
@@ -249,16 +284,64 @@ class GraphEvaluator:
         tainted_input = False
         if self.cache is not None:
             cache_key, tainted_input = self._cache_key(node)
-            if cache_key is not None:
-                cached = self.cache.get(cache_key)
-                if cached is not None:
-                    return cached
+        muted = bool(getattr(node, "muted", False)) and node.kind not in ("input", "viewer")
+        if muted:
+            if is_spliceable(node.kind):
+                input_key = node.inputs[0].key
+                link = self.graph.incoming(node.id, input_key)
+                inputs = self._pull_inputs(node) if link is not None else {}
+                if input_key in inputs:
+                    if tainted_input or (link is not None and link.source in self._tainted):
+                        self._tainted.add(node.id)
+                    self._discard_unmuted_cache_entry(node)
+                    return {node.outputs[0].key: inputs[input_key]}
+                diagnostic = EvaluationDiagnostic(
+                    severity="error",
+                    node_id=node.id,
+                    kind="missing_input",
+                    title=node.title,
+                    message=f"node '{node.kind}': required input '{input_key}' is missing (disconnected)",
+                    fatal=False,
+                )
+                if self.isolate:
+                    self._muted_warning(
+                        node,
+                        f"{node.title} is muted, but its input is missing (disconnected); "
+                        "returning typed safe defaults instead of bypassing",
+                    )
+                    return self._safe_defaults(node)
+                self._emit(diagnostic)
+                raise EvaluationError(diagnostic)
+            self._muted_warning(
+                node,
+                f"{node.title} is muted; inline bypass is unsupported for '{node.kind}', "
+                "so typed safe defaults are returned for its outputs",
+            )
+            return self._safe_defaults(node)
+        if cache_key is not None:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                return cached
         if node.kind == "input":
             outputs = {spec.key: image_value(self.source) for spec in node.outputs}
             if cache_key is not None:
                 self.cache.put(cache_key, outputs)
             return outputs
         inputs = self._pull_inputs(node)
+        if not self.isolate and node.kind not in ("input", "viewer", "switch", "switch_data"):
+            linked = [spec.key for spec in node.inputs if spec.key in inputs]
+            missing = [key for key in required_inputs(node.kind, node.params) if key not in linked]
+            if missing:
+                diagnostic = EvaluationDiagnostic(
+                    severity="error",
+                    node_id=node.id,
+                    kind="missing_input",
+                    title=node.title,
+                    message=f"node '{node.kind}': required input '{missing[0]}' is missing (disconnected)",
+                    fatal=False,
+                )
+                self._emit(diagnostic)
+                raise EvaluationError(diagnostic)
         previous = (self.context.node_id, self.context.node_title)
         self.context.node_id, self.context.node_title = node.id, node.title
         diagnostics_before = len(self.diagnostics)

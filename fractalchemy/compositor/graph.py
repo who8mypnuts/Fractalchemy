@@ -29,6 +29,7 @@ class GraphNode:
         y: Canvas y of the node's top-left corner.
         params: Editable parameter values (input / viewer: empty).
         title_override: Text shown in the header instead of the kind's title (viewers only).
+        muted: Whether the node is muted (bypassed for single-image nodes, safe defaults otherwise).
     """
     id: str
     kind: str
@@ -36,6 +37,7 @@ class GraphNode:
     y: float = 0.0
     params: dict = field(default_factory=dict)
     title_override: str = ""
+    muted: bool = False
 
     @property
     def spec(self) -> NodeKind:
@@ -64,7 +66,38 @@ class GraphNode:
 
     def copy(self) -> "GraphNode":
         """An independent copy (id included)."""
-        return GraphNode(self.id, self.kind, self.x, self.y, dict(self.params), self.title_override)
+        return GraphNode(self.id, self.kind, self.x, self.y, dict(self.params), self.title_override, self.muted)
+
+    def to_dict(self) -> dict:
+        """A JSON-ready node entry; ``muted`` is written only when true (graph schema v2)."""
+        data = {
+            "id": self.id,
+            "kind": self.kind,
+            "x": self.x,
+            "y": self.y,
+            "params": dict(self.params),
+            "title": self.title_override,
+        }
+        if self.muted:
+            data["muted"] = True
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "GraphNode":
+        """Rebuild a node from a serialised entry; missing ``muted`` defaults to false."""
+        if not isinstance(data, dict):
+            raise TypeError("node entry must be a mapping")
+        raw_params = data.get("params", {})
+        params = dict(raw_params) if isinstance(raw_params, dict) else {}
+        return cls(
+            str(data["id"]),
+            str(data["kind"]),
+            float(data.get("x", 0.0)),
+            float(data.get("y", 0.0)),
+            params,
+            str(data.get("title", "") or ""),
+            bool(data.get("muted", False)),
+        )
 
 
 @dataclass(frozen=True)
@@ -480,9 +513,7 @@ class CompositorGraph:
         return {
             "version": 2,
             "counter": self._counter,
-            "nodes": [{"id": n.id, "kind": n.kind, "x": n.x, "y": n.y, "params": dict(n.params),
-                       "title": n.title_override}
-                      for n in self.nodes.values()],
+            "nodes": [n.to_dict() for n in self.nodes.values()],
             "links": [{"source": link.source, "target": link.target,
                        "source_socket": link.source_socket, "target_socket": link.target_socket}
                       for link in self.links],
@@ -498,11 +529,14 @@ class CompositorGraph:
                 kind = str(raw["kind"])
                 if kind not in NODE_KINDS:
                     continue
-                node = GraphNode(str(raw["id"]), kind, float(raw.get("x", 0.0)), float(raw.get("y", 0.0)),
-                                 default_params(kind), str(raw.get("title", "") or ""))
-                for spec in NODE_KINDS[kind].params:
-                    if spec.name in raw.get("params", {}):
-                        node.params[spec.name] = spec.clamp(raw["params"][spec.name])
+                node = GraphNode.from_dict(raw)
+                node.kind = kind
+                node.params = default_params(kind)
+                raw_params = raw.get("params", {})
+                if isinstance(raw_params, dict):
+                    for spec in NODE_KINDS[kind].params:
+                        if spec.name in raw_params:
+                            node.params[spec.name] = spec.clamp(raw_params[spec.name])
                 graph.nodes[node.id] = node
             except (KeyError, TypeError, ValueError):
                 continue

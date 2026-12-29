@@ -733,6 +733,20 @@ def required_inputs(kind: str, params: Mapping[str, Any] | None = None) -> tuple
     return tuple(socket.key for socket in spec.inputs if socket.required)
 
 
+def is_spliceable(kind: str) -> bool:
+    """Whether `kind` is a single-image-in / single-image-out node that can bypass inline.
+
+    Derived from the declared socket specs rather than a name list: an unknown kind, the protected
+    ``input`` / ``viewer`` kinds, generators, multi-socket combines/separators and scalar utilities
+    are not spliceable.
+    """
+    spec = NODE_KINDS.get(kind)
+    if spec is None or kind in ("input", "viewer"):
+        return False
+    return (len(spec.inputs) == 1 and len(spec.outputs) == 1
+            and spec.inputs[0].type is SocketType.IMAGE and spec.outputs[0].type is SocketType.IMAGE)
+
+
 GRADING_KINDS = ADDABLE_KINDS                     # backwards-compatible name
 
 # --- WP2 alpha classifications ----------------------------------------------------------------------------------
@@ -3684,6 +3698,6 @@ __all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "MAX_IMAGE_DIMENSION"
            "alpha_category", "alpha_coverage_problems", "DOMAIN_POLICIES", "DOMAIN_POLICY_KINDS", "DomainPolicy",
            "domain_policy", "domain_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
            "Value", "EvalContext", "default_params", "process", "process_node", "resolve_domain", "required_inputs",
-           "image_value", "mask_value",
+           "is_spliceable", "image_value", "mask_value",
            "scalar_value", "depth_value", "vector_value", "colour_value", "to_colour", "to_image", "to_mask",
            "to_scalar", "to_vector", "parse_colour", "REC709", "BLEND_MODES"]

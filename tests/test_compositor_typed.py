@@ -15,13 +15,15 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from fractalchemy.compositor import (CompositorGraph, EvaluationDiagnostic, EvaluationError, GraphEvaluator, Link,
-                                     evaluate, evaluate_all, recipe, required_inputs, sockets_compatible)
+from fractalchemy.compositor import (CompositorDocument, CompositorGraph, EvaluationDiagnostic, EvaluationError,
+                                     GraphEvaluator, GraphNode, Link, evaluate, evaluate_all, is_spliceable, recipe,
+                                     required_inputs, sockets_compatible)
 from fractalchemy.compositor import images as compositor_images
 from fractalchemy.compositor.graph import CompositorGraph as GraphAlias
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.nodes import (ADDABLE_KINDS, NODE_KINDS, EvalContext, SocketType, default_params,
                                            image_value, mask_value, process_node, scalar_value, vector_value)
+from fractalchemy.compositor.nodes import is_spliceable as nodes_is_spliceable
 from fractalchemy.compositor.nodes import required_inputs as nodes_required_inputs
 
 
@@ -701,3 +703,129 @@ def test_a_node_parameter_can_be_a_bool_enum_colour_or_text():
 def test_the_graph_alias_stays_importable():
     assert GraphAlias is CompositorGraph
     assert Link("a", "b").target_socket == "input"
+
+
+# --- WP5-4: GraphNode.muted, document history, spliceability and serialisation --------------------------------
+def test_graph_node_muted_default_copy_and_serialisation():
+    import fractalchemy.compositor as compositor_package
+    import fractalchemy.compositor.nodes as nodes_package
+
+    assert compositor_package.is_spliceable is nodes_package.is_spliceable
+    assert "is_spliceable" in compositor_package.__all__
+    assert "is_spliceable" in nodes_package.__all__
+
+    node = GraphNode("exposure-2", "exposure", 10.0, 20.0, {"gain": 2.0}, "Custom exposure")
+    assert node.muted is False
+    data = node.to_dict()
+    assert "muted" not in data
+    assert data["title"] == "Custom exposure"
+    assert GraphNode.from_dict(data).muted is False
+    assert GraphNode.from_dict(data).to_dict() == data
+
+    node.muted = True
+    data = node.to_dict()
+    assert data["muted"] is True
+    copied = node.copy()
+    assert copied is not node and copied.muted is True
+    assert copied.params == node.params and copied.params is not node.params
+    copied.params["gain"] = 99.0
+    assert node.params["gain"] == 2.0
+    assert GraphNode.from_dict(data).muted is True
+    assert GraphNode.from_dict({**data, "muted": False}).muted is False
+    assert GraphNode.from_dict({**data, "muted": False, "future_field": {"tolerated": True}}).muted is False
+    assert GraphNode.from_dict({k: v for k, v in data.items() if k != "muted"}).muted is False
+    assert GraphNode.from_dict({**data, "unknown_metadata": [1, 2, 3]}).muted is True
+
+    graph = CompositorGraph.default()
+    exposure = graph.add_node("exposure", 200, 100, {"gain": 2.0})
+    exposure.muted = True
+    serialised = graph.to_dict()
+    assert serialised["version"] == 2
+    by_id = {entry["id"]: entry for entry in serialised["nodes"]}
+    assert by_id[exposure.id]["muted"] is True
+    assert "muted" not in by_id[graph.input_node().id]
+    assert "muted" not in by_id[graph.viewer_node().id]
+    graph_copy = graph.copy()
+    assert graph_copy is not graph
+    assert graph_copy.nodes[exposure.id].muted is True
+    graph_copy.nodes[exposure.id].muted = False
+    assert graph.nodes[exposure.id].muted is True
+    loaded = CompositorGraph.from_dict(serialised)
+    assert loaded.nodes[exposure.id].muted is True
+    assert loaded.to_dict() == serialised
+    assert CompositorGraph.default().to_dict()["version"] == 2
+    assert all("muted" not in entry for entry in CompositorGraph.default().to_dict()["nodes"])
+
+
+def test_document_set_muted_toggle_undo_redo_noop_and_protected():
+    graph = CompositorGraph.default()
+    exposure = graph.add_node("exposure", 200, 100, {"gain": 2.0})
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, graph.viewer_node().id)
+    document = CompositorDocument(graph)
+    notifications: list[int] = []
+    document.add_listener(lambda: notifications.append(1))
+
+    assert document.set_muted(exposure.id, True) is True
+    assert document.graph.nodes[exposure.id].muted is True
+    assert document.can_undo is True and len(notifications) == 1
+    undo_depth = len(document._undo)
+
+    # Setting the same state again is a silent no-op (no history, no listener).
+    assert document.set_muted(exposure.id, True) is False
+    assert document.set_muted(exposure.id, 1) is False
+    assert len(document._undo) == undo_depth and len(notifications) == 1
+    assert document.can_redo is False
+
+    assert document.undo() is True
+    assert document.graph.nodes[exposure.id].muted is False
+    assert len(notifications) == 2
+    assert document.redo() is True
+    assert document.graph.nodes[exposure.id].muted is True
+    assert len(notifications) == 3
+
+    assert document.toggle_muted(exposure.id) is False
+    assert document.graph.nodes[exposure.id].muted is False
+    assert len(notifications) == 4 and len(document._undo) == 2
+    assert document.toggle_muted(exposure.id) is True
+    assert document.graph.nodes[exposure.id].muted is True
+    assert len(notifications) == 5 and len(document._undo) == 3
+
+    # Protected and unknown ids never mute, record history or notify.
+    history_before = len(document._undo)
+    for protected in (graph.input_node().id, graph.viewer_node().id, "no-such-node"):
+        assert document.set_muted(protected, True) is False
+        assert document.toggle_muted(protected) is False
+    assert len(notifications) == 5 and len(document._undo) == history_before
+    assert document.graph.input_node().muted is False
+    assert document.graph.viewer_node().muted is False
+
+    # Copying and replacing the graph preserve the muted state (and replacement is undoable).
+    copied = document.graph.copy()
+    assert copied.nodes[exposure.id].muted is True
+    replacement = CompositorGraph.default()
+    replacement_exposure = replacement.add_node("exposure", 200, 100, {"gain": 3.0})
+    replacement.connect(replacement.input_node().id, replacement_exposure.id)
+    replacement.connect(replacement_exposure.id, replacement.viewer_node().id)
+    replacement_exposure.muted = True
+    assert document.replace_graph(replacement) is True
+    assert document.graph.nodes[replacement_exposure.id].muted is True
+    assert document.undo() is True
+    assert document.graph.nodes[exposure.id].muted is True
+    document.set_graph(copied)
+    assert document.graph.nodes[exposure.id].muted is True
+    assert not document.can_undo and not document.can_redo
+
+
+def test_is_spliceable_predicate_matches_specs_for_every_kind():
+    assert is_spliceable is nodes_is_spliceable
+    for kind, spec in NODE_KINDS.items():
+        expected = (kind not in {"input", "viewer"} and len(spec.inputs) == 1 and len(spec.outputs) == 1
+                    and spec.inputs[0].type is SocketType.IMAGE and spec.outputs[0].type is SocketType.IMAGE)
+        assert is_spliceable(kind) is expected, kind
+    assert is_spliceable("not-a-node-kind") is False
+    for kind in ("exposure", "blur", "premultiply", "invert", "gamma", "crop", "resize"):
+        assert is_spliceable(kind) is True, kind
+    for kind in ("input", "viewer", "gradient", "mix", "porter_duff", "luma_key", "noise", "separate_rgba",
+                 "time", "mask_blur", "combine_rgba", "value"):
+        assert is_spliceable(kind) is False, kind
