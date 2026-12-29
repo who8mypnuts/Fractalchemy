@@ -16,12 +16,13 @@ import pytest
 from PIL import Image
 
 from fractalchemy.compositor import (CompositorGraph, EvaluationDiagnostic, EvaluationError, GraphEvaluator, Link,
-                                     evaluate, evaluate_all, recipe, sockets_compatible)
+                                     evaluate, evaluate_all, recipe, required_inputs, sockets_compatible)
 from fractalchemy.compositor import images as compositor_images
 from fractalchemy.compositor.graph import CompositorGraph as GraphAlias
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.nodes import (ADDABLE_KINDS, NODE_KINDS, EvalContext, SocketType, default_params,
                                            image_value, mask_value, process_node, scalar_value, vector_value)
+from fractalchemy.compositor.nodes import required_inputs as nodes_required_inputs
 
 
 def _pixels(value: float = 0.25, size: tuple[int, int] = (16, 12)) -> np.ndarray:
@@ -530,6 +531,80 @@ def test_a_required_multi_input_is_reported_when_missing():
     graph.connect(graph.input_node().id, mix.id, "output", "fg")
     graph.connect(graph.input_node().id, mix.id, "output", "bg")
     assert graph.validate() == []
+
+
+# --- WP5-3: parameter-aware switch required inputs and validation ----------------------------------------------
+def test_required_inputs_matrix_for_switch_and_regular_nodes():
+    assert required_inputs is nodes_required_inputs
+    for kind in ("switch", "switch_data"):
+        assert required_inputs(kind) == ("input1",)
+        assert required_inputs(kind, {}) == ("input1",)
+        assert required_inputs(kind, {"index": 1}) == ("input1",)
+        assert required_inputs(kind, {"index": 2}) == ("input2",)
+        assert required_inputs(kind, {"index": 4}) == ("input4",)
+        assert required_inputs(kind, {"index": 0}) == ("input1",)
+        assert required_inputs(kind, {"index": -2}) == ("input1",)
+        assert required_inputs(kind, {"index": 5}) == ("input4",)
+        assert required_inputs(kind, {"index": 99}) == ("input4",)
+    assert required_inputs("combine_rgba") == ()
+    assert required_inputs("mix") == ("fg", "bg")
+    assert required_inputs("porter_duff") == ("fg", "bg")
+    assert required_inputs("exposure") == ("input",)
+    assert required_inputs("z_combine") == ("image_a", "depth_a", "image_b", "depth_b")
+    luma_spec = NODE_KINDS["luma_key"]
+    assert required_inputs("luma_key") == tuple(spec.key for spec in luma_spec.inputs if spec.required)
+    assert required_inputs("luma_key") == ("input",)
+    with pytest.raises(KeyError):
+        required_inputs("no-such-kind")
+
+
+def test_validation_accepts_unselected_unwired_switch_sockets_and_reports_selected():
+    graph = CompositorGraph()
+    input_node = graph.add_node("input", 0, 0)
+    switch = graph.add_node("switch", 200, 0, {"index": 2})
+    viewer = graph.add_node("viewer", 400, 0)
+    graph.connect(input_node.id, switch.id, "output", "input2")
+    graph.connect(switch.id, viewer.id)
+    assert graph.validate() == []
+
+    assert graph.set_param(switch.id, "index", 1)
+    problems = graph.validate()
+    assert len(problems) == 1
+    assert "input1" in problems[0]
+    assert switch.title in problems[0] or switch.id in problems[0]
+    assert graph.set_param(switch.id, "index", 3)
+    problems = graph.validate()
+    assert len(problems) == 1
+    assert "input3" in problems[0]
+    assert switch.title in problems[0] or switch.id in problems[0]
+    for key in ("input1", "input3", "input4"):
+        graph.connect(input_node.id, switch.id, "output", key)
+    assert graph.validate() == []
+
+    data_graph = CompositorGraph()
+    data_graph.add_node("input", 0, 0)
+    value = data_graph.add_node("value", 0, 100, {"value": 0.25})
+    switch_data = data_graph.add_node("switch_data", 200, 100, {"index": 2})
+    ramp = data_graph.add_node("color_ramp", 400, 100)
+    data_viewer = data_graph.add_node("viewer", 600, 100)
+    data_graph.connect(value.id, switch_data.id, "output", "input2")
+    data_graph.connect(switch_data.id, ramp.id)
+    data_graph.connect(ramp.id, data_viewer.id)
+    assert data_graph.validate() == []
+
+    assert data_graph.set_param(switch_data.id, "index", 1)
+    problems = data_graph.validate()
+    assert len(problems) == 1
+    assert "input1" in problems[0]
+    assert switch_data.title in problems[0] or switch_data.id in problems[0]
+    assert data_graph.set_param(switch_data.id, "index", 3)
+    problems = data_graph.validate()
+    assert len(problems) == 1
+    assert "input3" in problems[0]
+    assert switch_data.title in problems[0] or switch_data.id in problems[0]
+    for key in ("input1", "input3", "input4"):
+        data_graph.connect(value.id, switch_data.id, "output", key)
+    assert data_graph.validate() == []
 
 
 # --- serialisation --------------------------------------------------------------------------------------------

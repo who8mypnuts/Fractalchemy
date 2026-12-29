@@ -97,9 +97,11 @@ double-applied to colour parameters.
 
 The graph itself (`CompositorGraph`) is plain Python: nodes with positions and parameters, **typed** links carrying a
 source socket and a target socket key, validation (exactly one Input, at least one Output, every required input
-wired, no dangling links, no cycles — a cycle is refused at `connect` time), and a topological order for evaluation.
+wired — `required_inputs(kind, params)` maps `switch` / `switch_data` to only their clamped selected socket — no
+dangling links, no cycles — a cycle is refused at `connect` time), and a topological order for evaluation.
 Evaluation is **pull-based and memoised**: each node's outputs are computed once per pass, however many wires read
-them, and a split node therefore feeds two branches from one evaluation. It runs on the GUI thread after a short
+them, and a split node therefore feeds two branches from one evaluation. Switch nodes pull and process only their
+selected branch, so wired unselected branches (even broken or unwired ones) stay idle and optional in validation. It runs on the GUI thread after a short
 debounce (`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output node. The toolbar carries a compact
 **Evaluation frame** control (`window.frame_spin`, 0–100000, default 0): the frame is session state (never persisted
 in QSettings), every evaluation pass carries it into the context (`window.frame` / `set_frame`), a different source
@@ -196,8 +198,11 @@ context resolution and records a diagnostic. Auxiliary spatial inputs of the fit
 domain — images through the shared **alpha-safe** premultiplied sampler, masks / scalars / depths / vectors
 bilinearly — so hidden RGB never bleeds and the context never overrides the output shape. Scalar-only utilities
 (`math`, `scalar_mix`, `compare`) broadcast constants only and ignore mismatched spatial fields with a diagnostic
-instead of resampling; `switch` / `switch_data` never fall back to another wired branch, returning a transparent /
-zero default at the context resolution with a diagnostic when the selected socket is missing. Same-size graphs keep
+instead of resampling; `switch` / `switch_data` require only the clamped selected `input{index}` socket, pull and
+process only that branch, and never fall back to another wired branch. A missing selected socket is a node-local
+`missing_input` error: strict `evaluate` / `evaluate_all` raise `EvaluationError`, while isolated evaluation records
+it once, adds the switch to `failed_nodes` and returns a transparent `(H, W, 4)` image or zero scalar at the context
+resolution. Same-size graphs keep
 their exact values; masks remain 2-D (no trailing channel axis).
 
 The evaluator, viewers, facts and save honour actual output dimensions (WP3-6): `evaluate`, `evaluate_all` and

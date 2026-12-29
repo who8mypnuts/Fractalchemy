@@ -21,7 +21,7 @@ from .cache import EVALUATION_VERSION, fingerprint_node
 from .colour import linear_to_srgb, to_display_rgba8, to_display_uint16
 from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
 from .graph import CompositorGraph
-from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node
+from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node, required_inputs
 
 
 def _rgba_plane(plane: np.ndarray) -> np.ndarray:
@@ -60,6 +60,13 @@ def _viewer_rgba(value: Value) -> np.ndarray:
     if array.ndim == 0:
         array = np.full((1, 1), float(array.item()), dtype=np.float32)
     return _rgba_plane(array)
+
+
+def _evaluation_input_keys(node) -> tuple[str, ...]:
+    """The input sockets evaluation actively pulls for `node` (the selected switch branch only)."""
+    if node.kind in ("switch", "switch_data"):
+        return required_inputs(node.kind, node.params)
+    return tuple(spec.key for spec in node.inputs)
 
 
 class GraphEvaluator:
@@ -192,9 +199,12 @@ class GraphEvaluator:
         return defaults
 
     def _pull_inputs(self, node) -> dict[str, Value]:
-        """Pull every connected input in declaration order, checking cancellation before each link."""
+        """Pull the node's active connected inputs in declaration order, checking cancellation before each."""
+        active = set(_evaluation_input_keys(node))
         inputs: dict[str, Value] = {}
         for spec in node.inputs:
+            if spec.key not in active:
+                continue
             link = self.graph.incoming(node.id, spec.key)
             if link is None:
                 continue
@@ -206,9 +216,12 @@ class GraphEvaluator:
 
     def _cache_key(self, node) -> tuple[str | None, bool]:
         """Compute and record `node`'s fingerprint; return it with whether any upstream input was tainted."""
+        active = set(_evaluation_input_keys(node))
         input_fingerprints: dict[str, str] = {}
         tainted = False
         for spec in node.inputs:
+            if spec.key not in active:
+                continue
             link = self.graph.incoming(node.id, spec.key)
             if link is None:
                 continue
@@ -251,6 +264,18 @@ class GraphEvaluator:
         diagnostics_before = len(self.diagnostics)
         failed = False
         try:
+            if node.kind in ("switch", "switch_data"):
+                missing = [key for key in required_inputs(node.kind, node.params) if key not in inputs]
+                if missing:
+                    raise EvaluationError(EvaluationDiagnostic(
+                        severity="error",
+                        node_id=node.id,
+                        kind="missing_input",
+                        title=node.title,
+                        message=(f"node '{node.kind}': selected input '{missing[0]}' is missing; "
+                                 "no other branch is used"),
+                        fatal=False,
+                    ))
             outputs = process_node(node.kind, inputs, node.params, self.context)
         except EvaluationCancelled:
             raise
@@ -390,8 +415,21 @@ def evaluate_job(graph: CompositorGraph, image: np.ndarray, *, source_path: str 
     evaluator = GraphEvaluator(snapshot, source, source_path, frame_number, isolate=True,
                                diagnostics=forward, cancel=cancel, cache=cache, source_token=source_token)
     try:
+        active: set[str] = set()
+        stack = [viewer.id for viewer in viewers]
+        while stack:
+            node_id = stack.pop()
+            if node_id in active or node_id not in snapshot.nodes:
+                continue
+            active.add(node_id)
+            node = snapshot.nodes[node_id]
+            for key in _evaluation_input_keys(node):
+                link = snapshot.incoming(node_id, key)
+                if link is not None:
+                    stack.append(link.source)
         for node_id in snapshot.topological_order():
-            evaluator.node_outputs(node_id)
+            if node_id in active:
+                evaluator.node_outputs(node_id)
         images: dict[str, np.ndarray | None] = {}
         for viewer in viewers:
             rendered = evaluator.viewer_image(viewer.id)

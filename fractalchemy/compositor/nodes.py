@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 from scipy import ndimage
@@ -718,6 +718,21 @@ def _colour(value: Any, fallback: str = "#000000") -> np.ndarray:
 
 NODE_KINDS: dict[str, NodeKind] = {kind.key: kind for kind in _DEFINITIONS}
 ADDABLE_KINDS: tuple[NodeKind, ...] = tuple(kind for kind in _DEFINITIONS if kind.key not in ("input", "viewer"))
+
+
+def required_inputs(kind: str, params: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """The input socket keys evaluation and validation require for `kind` in declaration order.
+
+    Most kinds require their declared required sockets; ``switch`` / ``switch_data`` require only the
+    clamped selected ``input{index}`` socket, so unselected branches stay optional and are never pulled.
+    An unknown kind raises :class:`KeyError` rather than falling back silently.
+    """
+    spec = NODE_KINDS[kind]
+    if kind in ("switch", "switch_data"):
+        return (f"input{_switch_index(params if params is not None else {})}",)
+    return tuple(socket.key for socket in spec.inputs if socket.required)
+
+
 GRADING_KINDS = ADDABLE_KINDS                     # backwards-compatible name
 
 # --- WP2 alpha classifications ----------------------------------------------------------------------------------
@@ -2858,7 +2873,7 @@ def _porter_duff(inputs, params, context):
     return {"output": image_value(out)}
 
 
-def _switch_index(params: dict) -> int:
+def _switch_index(params: Mapping[str, Any]) -> int:
     """The clamped 1..4 socket index of a switch node."""
     try:
         index = int(params.get("index", 1))
@@ -3668,7 +3683,7 @@ __all__ = ["NODE_KINDS", "ADDABLE_KINDS", "GRADING_KINDS", "MAX_IMAGE_DIMENSION"
            "ALPHA_CLASSIFICATIONS",
            "alpha_category", "alpha_coverage_problems", "DOMAIN_POLICIES", "DOMAIN_POLICY_KINDS", "DomainPolicy",
            "domain_policy", "domain_coverage_problems", "NodeKind", "ParamSpec", "SocketSpec", "SocketType",
-           "Value", "EvalContext", "default_params", "process", "process_node", "resolve_domain", "image_value",
-           "mask_value",
+           "Value", "EvalContext", "default_params", "process", "process_node", "resolve_domain", "required_inputs",
+           "image_value", "mask_value",
            "scalar_value", "depth_value", "vector_value", "colour_value", "to_colour", "to_image", "to_mask",
            "to_scalar", "to_vector", "parse_colour", "REC709", "BLEND_MODES"]

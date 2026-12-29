@@ -23,8 +23,9 @@ from fractalchemy import config
 from fractalchemy.compositor import (EVALUATION_VERSION, CacheStats, CompositorGraph, EvaluationCancelled,
                                      EvaluationDiagnostic, EvaluationError, EvaluationResult, GraphEvaluator,
                                      GraphNode, NodeCache, SocketType, Value, default_params, evaluate,
-                                     evaluate_all, evaluate_job, fingerprint_node)
+                                     evaluate_all, evaluate_job, fingerprint_node, required_inputs)
 from fractalchemy.compositor import diagnostics as diagnostics_module
+from fractalchemy.compositor.nodes import NODE_KINDS
 
 evaluate_module = import_module("fractalchemy.compositor.evaluate")
 cache_module = import_module("fractalchemy.compositor.cache")
@@ -884,3 +885,375 @@ def test_disabled_cache_path_matches_uncached_results(monkeypatch):
     every = evaluate_all(graph, source)
     assert np.array_equal(every[viewer_a.id], second_uncached.images[viewer_a.id])
     assert np.array_equal(every[viewer_b.id], second_uncached.images[viewer_b.id])
+
+
+# --- WP5-3: parameter-aware lazy Switch evaluation and validation --------------------------------------------
+def test_lazy_switch_evaluates_only_selected_branch(monkeypatch):
+    graph = CompositorGraph()
+    source_node = graph.add_node("input", 0, 0)
+    branch_a = graph.add_node("exposure", 120, 0, {"gain": 2.0})
+    branch_b = graph.add_node("invert", 120, 160)
+    switch = graph.add_node("switch", 260, 0, {"index": 2})
+    viewer = graph.add_node("viewer", 400, 0)
+    graph.connect(source_node.id, branch_a.id)
+    graph.connect(branch_a.id, switch.id, "output", "input1")
+    graph.connect(source_node.id, branch_b.id)
+    graph.connect(branch_b.id, switch.id, "output", "input2")
+    graph.connect(switch.id, viewer.id)
+    source = solid((0.2, 0.2, 0.2, 1.0), size=(3, 4))
+    expected_a = solid((0.4, 0.4, 0.4, 1.0), size=(3, 4))
+    expected_b = solid((0.8, 0.8, 0.8, 1.0), size=(3, 4))
+
+    real = evaluate_module.process_node
+    calls: list[str] = []
+    forbidden: set[str] = {"exposure"}
+
+    def guarded(kind, inputs, params, context):
+        calls.append(kind)
+        if kind in forbidden:
+            raise AssertionError(f"unselected branch processor {kind!r} was evaluated")
+        return real(kind, inputs, params, context)
+
+    monkeypatch.setattr(evaluate_module, "process_node", guarded)
+    strict_image = evaluate(graph, source)
+    assert np.allclose(strict_image, expected_b, atol=1e-6, rtol=0)
+    assert Counter(calls) == Counter({"invert": 1, "switch": 1})
+    assert calls.count("exposure") == 0
+
+    calls.clear()
+    every = evaluate_all(graph, source)
+    assert np.allclose(every[viewer.id], expected_b, atol=1e-6, rtol=0)
+    assert Counter(calls) == Counter({"invert": 1, "switch": 1})
+
+    calls.clear()
+    job = evaluate_job(graph, source)
+    assert job.completed is True and job.cancelled is False and job.diagnostics == []
+    assert np.allclose(job.images[viewer.id], expected_b, atol=1e-6, rtol=0)
+    assert Counter(calls) == Counter({"invert": 1, "switch": 1})
+    assert calls.count("exposure") == 0
+
+    assert graph.set_param(switch.id, "index", 1)
+    forbidden.clear()
+    forbidden.add("invert")
+    calls.clear()
+    switched_job = evaluate_job(graph, source)
+    assert switched_job.completed is True and switched_job.diagnostics == []
+    assert np.allclose(switched_job.images[viewer.id], expected_a, atol=1e-6, rtol=0)
+    assert Counter(calls) == Counter({"exposure": 1, "switch": 1})
+    assert calls.count("invert") == 0
+    assert not np.allclose(switched_job.images[viewer.id], job.images[viewer.id])
+
+    calls.clear()
+    strict_switched = evaluate(graph, source)
+    assert np.allclose(strict_switched, expected_a, atol=1e-6, rtol=0)
+    assert Counter(calls) == Counter({"exposure": 1, "switch": 1})
+    assert calls.count("invert") == 0
+
+
+def test_switch_missing_selected_socket_no_fallback_strict_and_isolated():
+    source = solid((0.9, 0.1, 0.2, 1.0), size=(3, 4))
+    graph = CompositorGraph()
+    input_node = graph.add_node("input", 0, 0)
+    switch = graph.add_node("switch", 200, 0, {"index": 2})
+    viewer = graph.add_node("viewer", 400, 0)
+    graph.connect(input_node.id, switch.id, "output", "input1")
+    graph.connect(switch.id, viewer.id)
+    problems = graph.validate()
+    assert len(problems) == 1
+    assert "input2" in problems[0]
+    assert switch.title in problems[0] or switch.id in problems[0]
+
+    for runner in (evaluate, evaluate_all):
+        with pytest.raises(EvaluationError) as caught:
+            runner(graph, source)
+        diagnostic = caught.value.diagnostic
+        assert diagnostic.kind == "missing_input"
+        assert diagnostic.severity == "error"
+        assert diagnostic.fatal is False
+        assert diagnostic.node_id == switch.id
+        assert "input2" in diagnostic.message
+
+    result = evaluate_job(graph, source)
+    assert result.completed is True and result.cancelled is False
+    assert len(result.diagnostics) == 1
+    diagnostic = result.diagnostics[0]
+    assert diagnostic.kind == "missing_input"
+    assert diagnostic.severity == "error"
+    assert diagnostic.fatal is False
+    assert diagnostic.node_id == switch.id
+    assert switch.title in diagnostic.title or diagnostic.title == switch.title
+    assert "input2" in diagnostic.message
+    assert result.failed_nodes == frozenset({switch.id})
+    image = result.images[viewer.id]
+    assert image.shape == (3, 4, 4) and image.dtype == np.float32
+    assert np.array_equal(image, np.zeros((3, 4, 4), dtype=np.float32))
+
+    data_graph = CompositorGraph()
+    data_graph.add_node("input", 0, 0)
+    value = data_graph.add_node("value", 0, 100, {"value": 0.75})
+    switch_data = data_graph.add_node("switch_data", 200, 100, {"index": 2})
+    ramp = data_graph.add_node("color_ramp", 400, 100)
+    data_viewer = data_graph.add_node("viewer", 600, 100)
+    data_graph.connect(value.id, switch_data.id, "output", "input1")
+    data_graph.connect(switch_data.id, ramp.id)
+    data_graph.connect(ramp.id, data_viewer.id)
+    data_problems = data_graph.validate()
+    assert len(data_problems) == 1
+    assert "input2" in data_problems[0]
+    assert switch_data.title in data_problems[0] or switch_data.id in data_problems[0]
+
+    for runner in (evaluate, evaluate_all):
+        with pytest.raises(EvaluationError) as caught:
+            runner(data_graph, source)
+        diagnostic = caught.value.diagnostic
+        assert diagnostic.kind == "missing_input"
+        assert diagnostic.severity == "error"
+        assert diagnostic.fatal is False
+        assert diagnostic.node_id == switch_data.id
+        assert "input2" in diagnostic.message
+
+    isolated = GraphEvaluator(data_graph, source, isolate=True)
+    scalar = isolated.output(switch_data.id, "output")
+    assert scalar is not None and scalar.type is SocketType.SCALAR
+    assert scalar.array.shape == (3, 4) and scalar.array.dtype == np.float32
+    assert np.array_equal(scalar.array, np.zeros((3, 4), dtype=np.float32))
+    assert isolated.failed_nodes == {switch_data.id}
+    assert len(isolated.diagnostics) == 1
+    isolated_diagnostic = isolated.diagnostics[0]
+    assert isolated_diagnostic.kind == "missing_input"
+    assert isolated_diagnostic.severity == "error" and isolated_diagnostic.fatal is False
+    assert isolated_diagnostic.node_id == switch_data.id and "input2" in isolated_diagnostic.message
+
+    data_result = evaluate_job(data_graph, source)
+    assert data_result.completed is True and data_result.cancelled is False
+    assert len(data_result.diagnostics) == 1
+    data_diagnostic = data_result.diagnostics[0]
+    assert data_diagnostic.kind == "missing_input"
+    assert data_diagnostic.severity == "error" and data_diagnostic.fatal is False
+    assert data_diagnostic.node_id == switch_data.id and "input2" in data_diagnostic.message
+    assert data_result.failed_nodes == frozenset({switch_data.id})
+    data_image = data_result.images[data_viewer.id]
+    expected_ramp_zero = np.zeros((3, 4, 4), dtype=np.float32)
+    expected_ramp_zero[..., 3] = 1.0
+    assert data_image.shape == (3, 4, 4) and data_image.dtype == np.float32
+    assert np.array_equal(data_image, expected_ramp_zero)          # ramp(0), not ramp(0.75)
+
+
+def test_switch_out_of_range_index_clamps_and_matches_selected_input():
+    source = solid((0.1, 0.1, 0.1, 1.0), size=(2, 3))
+    graph = CompositorGraph()
+    graph.add_node("input", 0, 0)
+    switch = graph.add_node("switch", 300, 0, {"index": 1})
+    viewer = graph.add_node("viewer", 500, 0)
+    colours = ("#ff0000", "#00ff00", "#0000ff", "#ffffff")
+    expected = (
+        solid((1.0, 0.0, 0.0, 1.0), size=(2, 3)),
+        solid((0.0, 1.0, 0.0, 1.0), size=(2, 3)),
+        solid((0.0, 0.0, 1.0, 1.0), size=(2, 3)),
+        solid((1.0, 1.0, 1.0, 1.0), size=(2, 3)),
+    )
+    for index, colour in enumerate(colours, 1):
+        node = graph.add_node("color", 100, 80 * index, {"color": colour})
+        graph.connect(node.id, switch.id, "output", f"input{index}")
+    graph.connect(switch.id, viewer.id)
+    for requested, selected in ((0, 0), (-1, 0), (5, 3), (99, 3), (2, 1), (4, 3)):
+        graph.set_param(switch.id, "index", requested)
+        assert switch.params["index"] == min(4, max(1, requested))
+        assert required_inputs("switch", {"index": requested}) == (f"input{selected + 1}",)
+        image = evaluate(graph, source)
+        assert image.shape == (2, 3, 4) and image.dtype == np.float32
+        assert np.allclose(image, expected[selected], atol=1e-6, rtol=0)
+
+    data_graph = CompositorGraph()
+    data_graph.add_node("input", 0, 0)
+    switch_data = data_graph.add_node("switch_data", 200, 100, {"index": 1})
+    ramp = data_graph.add_node("color_ramp", 400, 100)
+    data_viewer = data_graph.add_node("viewer", 600, 100)
+    values = (0.25, 0.5, 0.75, 1.0)
+    for index, value in enumerate(values, 1):
+        node = data_graph.add_node("value", 100, 60 * index, {"value": value})
+        data_graph.connect(node.id, switch_data.id, "output", f"input{index}")
+    data_graph.connect(switch_data.id, ramp.id)
+    data_graph.connect(ramp.id, data_viewer.id)
+    for requested, selected in ((0, 0), (-1, 0), (5, 3), (99, 3), (2, 1), (4, 3)):
+        data_graph.set_param(switch_data.id, "index", requested)
+        assert switch_data.params["index"] == min(4, max(1, requested))
+        assert required_inputs("switch_data", {"index": requested}) == (f"input{selected + 1}",)
+        image = evaluate(data_graph, source)
+        assert image.shape == (2, 3, 4) and image.dtype == np.float32
+        assert np.allclose(image, solid((values[selected],) * 3 + (1.0,), size=(2, 3)),
+                           atol=1e-6, rtol=0)
+
+
+def test_switch_cache_key_includes_selected_index_and_branch(monkeypatch):
+    graph = CompositorGraph()
+    input_node = graph.add_node("input", 0, 0)
+    branch1 = graph.add_node("exposure", 120, 0, {"gain": 2.0})
+    branch2 = graph.add_node("invert", 120, 160)
+    switch = graph.add_node("switch", 260, 0, {"index": 1})
+    viewer = graph.add_node("viewer", 400, 0)
+    graph.connect(input_node.id, branch1.id)
+    graph.connect(branch1.id, switch.id, "output", "input1")
+    graph.connect(input_node.id, branch2.id)
+    graph.connect(branch2.id, switch.id, "output", "input2")
+    graph.connect(switch.id, viewer.id)
+    source = solid((0.2, 0.2, 0.2, 1.0), size=(3, 4))
+    token = "switch-cache"
+    cache = NodeCache(8 * 1024 * 1024)
+    calls, _without_counting = _processor_counter(monkeypatch)
+
+    first = evaluate_job(graph, source, cache=cache, source_token=token)
+    assert Counter(calls)["exposure"] == 1 and Counter(calls)["invert"] == 0
+    assert Counter(calls)["switch"] == 1
+    assert np.allclose(first.images[viewer.id], solid((0.4, 0.4, 0.4, 1.0), size=(3, 4)),
+                       atol=1e-6, rtol=0)
+
+    assert graph.set_param(switch.id, "index", 2)
+    second = evaluate_job(graph, source, cache=cache, source_token=token)
+    assert Counter(calls)["exposure"] == 1                # branch1 stays cached (no recompute)
+    assert Counter(calls)["invert"] == 1 and Counter(calls)["switch"] == 2
+    assert np.allclose(second.images[viewer.id], solid((0.8, 0.8, 0.8, 1.0), size=(3, 4)),
+                       atol=1e-6, rtol=0)
+
+    assert graph.set_param(switch.id, "index", 1)
+    third = evaluate_job(graph, source, cache=cache, source_token=token)
+    assert Counter(calls)["exposure"] == 1 and Counter(calls)["invert"] == 1
+    assert Counter(calls)["switch"] == 2                  # branch1 + switch reused from cache
+    assert np.allclose(third.images[viewer.id], first.images[viewer.id], atol=1e-6, rtol=0)
+    assert cache.stats().bytes <= cache.stats().limit_bytes
+
+    fingerprint1 = fingerprint_node(
+        GraphNode(switch.id, "switch", params={"index": 1}), {"input1": "branch1", "input2": "branch2"},
+        source_token=token, source_shape=(3, 4), frame=0, domain=(3, 4))
+    fingerprint2 = fingerprint_node(
+        GraphNode(switch.id, "switch", params={"index": 2}), {"input1": "branch1", "input2": "branch2"},
+        source_token=token, source_shape=(3, 4), frame=0, domain=(3, 4))
+    assert fingerprint1 != fingerprint2
+
+
+def test_switch_data_lazy_validation_and_missing_default(monkeypatch):
+    real = evaluate_module.process_node
+    calls: list[str] = []
+    forbidden: set[str] = {"time"}
+
+    def guarded(kind, inputs, params, context):
+        calls.append(kind)
+        if kind in forbidden:
+            raise AssertionError(f"unselected scalar branch processor {kind!r} was evaluated")
+        return real(kind, inputs, params, context)
+
+    monkeypatch.setattr(evaluate_module, "process_node", guarded)
+    source = solid((0.2, 0.2, 0.2, 1.0), size=(2, 3))
+    graph = CompositorGraph()
+    graph.add_node("input", 0, 0)
+    branch_a = graph.add_node("time", 0, 80, {"frame": 0})
+    branch_b = graph.add_node("value", 0, 180, {"value": 0.75})
+    switch = graph.add_node("switch_data", 200, 120, {"index": 2})
+    ramp = graph.add_node("color_ramp", 380, 120)
+    viewer = graph.add_node("viewer", 540, 120)
+    graph.connect(branch_a.id, switch.id, "output", "input1")
+    graph.connect(branch_b.id, switch.id, "output", "input2")
+    graph.connect(switch.id, ramp.id)
+    graph.connect(ramp.id, viewer.id)
+
+    image = evaluate(graph, source)
+    assert "time" not in calls
+    assert Counter(calls) == Counter({"value": 1, "switch_data": 1, "color_ramp": 1})
+    assert np.allclose(image, solid((0.75, 0.75, 0.75, 1.0), size=(2, 3)), atol=1e-6, rtol=0)
+
+    calls.clear()
+    job = evaluate_job(graph, source)
+    assert job.diagnostics == [] and job.completed is True
+    assert "time" not in calls
+    assert Counter(calls) == Counter({"value": 1, "switch_data": 1, "color_ramp": 1})
+    assert np.array_equal(job.images[viewer.id], image)
+
+    assert graph.set_param(switch.id, "index", 1)
+    forbidden.clear()
+    forbidden.add("value")
+    calls.clear()
+    image1 = evaluate(graph, source)
+    assert "value" not in calls
+    assert Counter(calls) == Counter({"time": 1, "switch_data": 1, "color_ramp": 1})
+    assert np.allclose(image1, solid((0.0, 0.0, 0.0, 1.0), size=(2, 3)), atol=1e-6, rtol=0)
+
+    validation_graph = CompositorGraph()
+    validation_graph.add_node("input", 0, 0)
+    value = validation_graph.add_node("value", 0, 100, {"value": 0.5})
+    validation_switch = validation_graph.add_node("switch_data", 200, 100, {"index": 2})
+    validation_ramp = validation_graph.add_node("color_ramp", 400, 100)
+    validation_viewer = validation_graph.add_node("viewer", 600, 100)
+    validation_graph.connect(value.id, validation_switch.id, "output", "input2")
+    validation_graph.connect(validation_switch.id, validation_ramp.id)
+    validation_graph.connect(validation_ramp.id, validation_viewer.id)
+    assert validation_graph.validate() == []
+    validation_graph.set_param(validation_switch.id, "index", 1)
+    problems = validation_graph.validate()
+    assert len(problems) == 1 and "input1" in problems[0]
+    validation_graph.set_param(validation_switch.id, "index", 2)
+    assert validation_graph.validate() == []
+
+    missing_graph = CompositorGraph()
+    missing_graph.add_node("input", 0, 0)
+    missing_value = missing_graph.add_node("value", 0, 100, {"value": 0.75})
+    missing_switch = missing_graph.add_node("switch_data", 200, 100, {"index": 2})
+    missing_ramp = missing_graph.add_node("color_ramp", 400, 100)
+    missing_viewer = missing_graph.add_node("viewer", 600, 100)
+    missing_graph.connect(missing_value.id, missing_switch.id, "output", "input1")
+    missing_graph.connect(missing_switch.id, missing_ramp.id)
+    missing_graph.connect(missing_ramp.id, missing_viewer.id)
+    assert len(missing_graph.validate()) == 1 and "input2" in missing_graph.validate()[0]
+    for runner in (evaluate, evaluate_all):
+        with pytest.raises(EvaluationError) as caught:
+            runner(missing_graph, source)
+        diagnostic = caught.value.diagnostic
+        assert diagnostic.kind == "missing_input" and diagnostic.severity == "error"
+        assert diagnostic.fatal is False and diagnostic.node_id == missing_switch.id
+        assert "input2" in diagnostic.message
+    isolated = GraphEvaluator(missing_graph, source, isolate=True)
+    scalar = isolated.output(missing_switch.id, "output")
+    assert scalar is not None and scalar.type is SocketType.SCALAR
+    assert scalar.array.shape == (2, 3) and scalar.array.dtype == np.float32
+    assert np.array_equal(scalar.array, np.zeros((2, 3), dtype=np.float32))
+    assert isolated.failed_nodes == {missing_switch.id}
+    assert len(isolated.diagnostics) == 1
+    missing_job = evaluate_job(missing_graph, source)
+    assert missing_job.failed_nodes == frozenset({missing_switch.id})
+    assert len(missing_job.diagnostics) == 1
+    missing_diagnostic = missing_job.diagnostics[0]
+    assert missing_diagnostic.kind == "missing_input" and missing_diagnostic.fatal is False
+    assert missing_diagnostic.node_id == missing_switch.id and "input2" in missing_diagnostic.message
+    expected_ramp_zero = np.zeros((2, 3, 4), dtype=np.float32)
+    expected_ramp_zero[..., 3] = 1.0
+    assert np.array_equal(missing_job.images[missing_viewer.id], expected_ramp_zero)
+
+    clamp_graph = CompositorGraph()
+    clamp_graph.add_node("input", 0, 0)
+    clamp_switch = clamp_graph.add_node("switch_data", 200, 100, {"index": 1})
+    clamp_ramp = clamp_graph.add_node("color_ramp", 400, 100)
+    clamp_viewer = clamp_graph.add_node("viewer", 600, 100)
+    values = (0.25, 0.5, 0.75, 1.0)
+    for index, value in enumerate(values, 1):
+        node = clamp_graph.add_node("value", 100, 60 * index, {"value": value})
+        clamp_graph.connect(node.id, clamp_switch.id, "output", f"input{index}")
+    clamp_graph.connect(clamp_switch.id, clamp_ramp.id)
+    clamp_graph.connect(clamp_ramp.id, clamp_viewer.id)
+    for requested, selected in ((0, 0), (-1, 0), (5, 3), (99, 3)):
+        clamp_graph.set_param(clamp_switch.id, "index", requested)
+        assert required_inputs("switch_data", {"index": requested}) == (f"input{selected + 1}",)
+        forbidden.clear()
+        calls.clear()
+        image = evaluate(clamp_graph, source)
+        assert np.allclose(image, solid((values[selected],) * 3 + (1.0,), size=(2, 3)),
+                           atol=1e-6, rtol=0)
+
+    for kind in ("switch", "switch_data"):
+        spec = NODE_KINDS[kind]
+        assert tuple(socket.key for socket in spec.inputs) == ("input1", "input2", "input3", "input4")
+        assert all(socket.required for socket in spec.inputs)
+        assert default_params(kind) == {"index": 1}
+        index_spec = spec.param("index")
+        assert (index_spec.kind, index_spec.minimum, index_spec.maximum, index_spec.default) == (
+            "int", 1, 4, 1)
+    assert NODE_KINDS["switch"].inputs[0].type is SocketType.IMAGE
+    assert NODE_KINDS["switch_data"].inputs[0].type is SocketType.SCALAR

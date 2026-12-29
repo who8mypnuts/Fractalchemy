@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from .nodes import NODE_KINDS, NodeKind, SocketSpec, SocketType, default_params, parse_colour
+from .nodes import NODE_KINDS, NodeKind, SocketSpec, SocketType, default_params, parse_colour, required_inputs
 
 
 @dataclass
@@ -418,14 +418,13 @@ class CompositorGraph:
         for node in self.nodes.values():
             if node.kind == "input":
                 continue
-            missing = [spec for spec in node.inputs if spec.required if self.incoming(node.id, spec.key) is None]
-            if missing and node.kind != "viewer":
-                problems.append(f"the {node.title} node has no input")
+            missing = [key for key in required_inputs(node.kind, node.params)
+                       if self.incoming(node.id, key) is None]
+            if missing:
+                for key in missing:
+                    problems.append(f"the {node.title} node has no input on socket '{key}' ({node.id})")
             elif node.kind != "viewer" and not self._feeds_viewer(node.id):
                 problems.append(f"the {node.title} node does not feed the Output node")
-        for viewer in viewers:
-            if self.incoming(viewer.id) is None:
-                problems.append("the Output node has no input")
         return problems
 
     def _has_cycle(self) -> bool:

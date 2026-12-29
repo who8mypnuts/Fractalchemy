@@ -23,7 +23,8 @@ from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEN
                     DOMAIN_POLICY_KINDS, MAX_IMAGE_DIMENSION, DomainPolicy, EvalContext, NODE_KINDS, NodeKind,
                     ParamSpec, SocketSpec,
                     SocketType, Value, alpha_category, alpha_coverage_problems, colour_value, default_params,
-                    domain_coverage_problems, domain_policy, process, process_node, resolve_domain, to_colour)
+                    domain_coverage_problems, domain_policy, process, process_node, required_inputs, resolve_domain,
+                    to_colour)
 
 __all__ = [
     "CompositorDocument",
@@ -68,6 +69,7 @@ __all__ = [
     "default_params",
     "process",
     "process_node",
+    "required_inputs",
     "resolve_domain",
     "EVALUATION_VERSION",
     "CacheStats",
