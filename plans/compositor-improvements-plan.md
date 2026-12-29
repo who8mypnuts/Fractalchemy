@@ -1,7 +1,7 @@
 # Fractalchemy Compositor — Correctness, Performance, and Workflow Plan
 
 Status: revised v2 after codebase critique; reviewed with final 59-task breakdown and concrete test specification; ready for implementation.
-Implementation status: WP1 (linear save/display boundary), WP2 (alpha contract), WP3 (raster domains), WP4 (colour parameters, Read Image resolution and diagnostics, Time offset, frame control, source-switch history reset, facts/properties UI, migration documentation) and WP5-1 (snapshot evaluation job, cancellation and result model) are complete, with WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8 and WP5-1 shipped on branch `compositor`; WP5-2 is next. Track per-task commits in `plans/compositor-tasks.md` and evidence in `TASK_STATE.md`.
+Implementation status: WP1 (linear save/display boundary), WP2 (alpha contract), WP3 (raster domains), WP4 (colour parameters, Read Image resolution and diagnostics, Time offset, frame control, source-switch history reset, facts/properties UI, migration documentation), WP5-1 (snapshot evaluation job, cancellation and result model) and WP5-2 (bounded session cache with upstream fingerprints) are complete, with WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1 and WP5-2 shipped on branch `compositor`; WP5-3 is next. Track per-task commits in `plans/compositor-tasks.md` and evidence in `TASK_STATE.md`.
 
 This plan turns the compositor review into an implementable programme. It keeps the existing house rules: the
 `fractalchemy/compositor/` core stays Qt-free, `fractalchemy/ui/compositor/` remains a thin Qt layer, the shared image

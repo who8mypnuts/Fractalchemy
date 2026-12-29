@@ -1624,7 +1624,7 @@ and limitation, and each intentional appearance change is stated once with cross
 
 Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
 
-## Compositor WP5 — asynchronous, incremental evaluation (WP5-1 complete)
+## Compositor WP5 — asynchronous, incremental evaluation (WP5-2 complete)
 
 * **WP5-1 (`36eb5f5`) — core snapshot evaluation job, cancellation and result model** —
   `fractalchemy/compositor/evaluate.py` adds `EVALUATION_VERSION = 1`, `EvaluationResult` (dataclass fields
@@ -1696,4 +1696,65 @@ snapshot/input/result/cache copy isolation, isolated failure diagnostics with sa
 cancellation checkpoint order and exception handling, shared-upstream once-only evaluation, safe
 unwired/empty graphs, legacy strictness and typed diagnostic identity. WP5-1 is complete.
 
-Next task: **WP5-2** — implement the bounded session cache with upstream fingerprints.
+* **WP5-2 (`86c3fd9`) — bounded session cache with upstream fingerprints** —
+  `fractalchemy/config.py` adds the session budget constant `COMPOSITOR_CACHE_BYTES = 256 * 1024 * 1024`
+  (sum of stored output array bytes; no QSettings key). The `NodeCache` / `CacheStats` / `fingerprint_node`
+  contract introduced in `fractalchemy/compositor/cache.py` is now pinned by its full matrix: negative limits
+  raise `ValueError`, frozen `CacheStats(entries, bytes, limit_bytes)` reports exact `value.array.nbytes`
+  accounting with no mapping overhead or module-global state, `put`/`get` deep-copy every output array and
+  dictionary (mutating either caller or returned data never alters cached entries), hits and successful puts
+  refresh LRU recency, adding an item evicts LRU entries until the exact byte bound fits (an item exactly
+  equal to the limit is stored after eviction), an oversized item leaves all existing entries untouched, and
+  limit 0 stores nothing. `clear()` resets entries/bytes while echoing the configured limit.
+
+  The canonical SHA-256 fingerprint (64 lowercase hex chars) is verified over kind, canonical params
+  (`sort_keys=True`, compact ASCII JSON so insertion order is irrelevant, booleans and integers differ),
+  declared input sockets in declaration order with absent/`None` sharing the distinct null sentinel and empty
+  string differing, source token (JSON-compatible values plus stable `repr` fallback objects), source shape,
+  frame, domain (`None` allowed), `bool(node.muted)` (read via `getattr` until WP5-4 adds the field), and
+  version. Node ids, positions/titles, extra undeclared input keys and unrelated metadata are excluded.
+  Unicode/nested/tuple/list/float/bool parameter objects hash deterministically without raising, and string,
+  int and tuple source tokens produce distinct digests.
+
+  Job integration tests pin shared-cache branch reuse with processor counters: changing only the invert
+  branch recomputes invert while exposure stays cached, changing exposure recomputes exposure while invert
+  stays cached, outputs match uncached references within `1e-6`, and all keys stay within budget. One fresh
+  setup per mutation verifies invalidation for frame, source shape, explicit resolved domain shape (crop
+  parameters changing output dimensions with the unrelated sibling branch reused), muted toggle (exercised
+  through `GraphEvaluator` until WP5-4 adds `GraphNode.muted` persistence/bypass) and source-token change;
+  stale outputs are never returned. Context-wide changes (`source_token`, `source_shape`, `frame`) are
+  conservatively part of every node fingerprint, while local domain/mute edits keep the unrelated sibling
+  cached. Source identity is the token, not a pixel hash: identical pixels with different tokens allocate
+  separate entries, while the same token/shape serves cached results even after external pixel replacement
+  (reload must mint a new token); str, int and tuple tokens all work. `evaluate_job(..., cache=None)` is
+  pixel- and diagnostics-identical to the cached job, computes a shared upstream once per job, never
+  allocates a `NodeCache`, and legacy `evaluate` / `evaluate_all` allocate none either.
+
+New tests (`tests/test_compositor_async.py`, 9 pinned WP5-2 functions collecting 13 cases; the module now has
+27 cases): `test_fingerprint_canonical_key_order_and_absent_inputs`,
+`test_fingerprint_changes_for_source_frame_shape_domain_muted_and_version`,
+`test_fingerprint_handles_odd_params_deterministically`,
+`test_cache_put_get_lru_byte_bound_and_copy_isolation`,
+`test_cache_oversized_item_and_limit_edge_cases`, `test_cache_reuses_unaffected_branch_across_jobs`,
+`test_cache_invalidation_on_frame_domain_shape_muted_source_token` (5 parametrised mutations),
+`test_source_token_identity_not_pixel_hash` and `test_disabled_cache_path_matches_uncached_results`.
+
+### Verification (WP5-2)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py
+# 27 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py
+# 524 passed, 7 skipped (6 optional OpenEXR checks + 1 no-OpenGL check)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` audit (`audit_code_quality`, architecture): `cache.py` and `config.py` report 0 smells with
+T-001/T-002/T-003/T-004 clean; `tests/test_compositor_async.py` reports only test-style missing-docstring
+smells with T-001/T-002 passing. WP5-2 exit criteria verified: exact byte-budget LRU and edge cases, copy
+isolation, canonical fingerprint matrix, independent-branch reuse, invalidation on every pinned mutation,
+token-not-pixel source identity, and uncached/cached equivalence. WP5-2 is complete.
+
+Next task: **WP5-3** — parameter-aware lazy Switch evaluation and validation.
