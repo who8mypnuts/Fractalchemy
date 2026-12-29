@@ -79,6 +79,7 @@ FRAG_MAX_IMAGE_SIDE = 32768     # hi-res render image size limit (FragM's; EXR o
 # --- Compositor window -----------------------------------------------------------
 COMPOSITOR_EVAL_MS = 120         # graph edits re-evaluate this long after they pause (and the last one wins)
 COMPOSITOR_FRAME_MAX = 100000    # the highest evaluation frame the compositor's frame control accepts
+COMPOSITOR_CACHE_BYTES = 256 * 1024 * 1024  # session cache budget: sum of stored output array bytes
 
 # --- crash recovery (ui/recovery.py) ---
 RECOVERY_DIR = None             # folder for recovery files; None = the per-user cache folder's `recovery/`
