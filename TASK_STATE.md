@@ -1623,3 +1623,77 @@ source-switch undo test pins the cleared history; the docs/README now describe e
 and limitation, and each intentional appearance change is stated once with cross-references. WP4 is complete.
 
 Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
+
+## Compositor WP5 — asynchronous, incremental evaluation (WP5-1 complete)
+
+* **WP5-1 (`36eb5f5`) — core snapshot evaluation job, cancellation and result model** —
+  `fractalchemy/compositor/evaluate.py` adds `EVALUATION_VERSION = 1`, `EvaluationResult` (dataclass fields
+  `images`, `diagnostics`, `failed_nodes`, `graph`, `source_token`, `frame`, `completed`, `cancelled`) and
+  `evaluate_job(graph, image, *, source_path="", frame=0, cache=None, cancel=None, diagnostics=None,
+  source_token=None)`. `EvaluationCancelled` is defined once in `fractalchemy/compositor/diagnostics.py` (the
+  shared diagnostic module; no duplicate diagnostic class in `evaluate.py`) and re-exported from
+  `evaluate.py` and the core package together with the job/result names. The job is Qt-free and synchronous;
+  it snapshots the graph via a dict round-trip and copies the input image array at job start, evaluates every
+  reachable node once in topological order with per-node `node_id -> output dict` memoisation (not per-socket),
+  and copies each rendered viewer array so results never share buffers with the caller, input or cache.
+  Isolated per-node failures record one structured `EvaluationDiagnostic`, add the node to `failed_nodes` and
+  substitute typed safe defaults at the context domain while unaffected branches/viewers still render; an
+  optional `diagnostics` sink (list-like or callable) receives forwarded records while `result.diagnostics` is
+  the job's own list. A shared upstream node feeds multiple viewers or a failing downstream branch at most
+  once. Unwired viewers produce `None`, graphs with no viewers/empty graphs return empty images/diagnostics
+  with `completed=True`, and evaluation emits no validation-problem diagnostics. Legacy `evaluate` /
+  `evaluate_all` keep their signatures, return values and strict `EvaluationError` behaviour, delegating with
+  isolation off and no cache.
+
+  Cancellation is checked at job start, immediately before each node computation, and immediately before
+  pulling each connected input link in declaration order; a truthy `cancel()` aborts before the action, and
+  the pinned Input→exposure→invert→viewer order is exactly 8 checks (job start; Input node; exposure node;
+  exposure input pull; invert node; invert input pull; viewer node; viewer input pull). `EvaluationCancelled`
+  raised by the callable or a processor is caught at the job boundary and returns the uniform cancelled
+  result (`cancelled=True, completed=False, images={}, diagnostics=[], failed_nodes=frozenset()`) echoing the
+  snapshot graph, `source_token` and `frame`; no diagnostic or exception escapes. User code inside a
+  processor is not interrupted. `EvalContext` gains a `cancel` callable field with `cancelled()` /
+  `check_cancel()` hooks.
+
+  New `fractalchemy/compositor/cache.py` is introduced ahead of WP5-2 to provide the `NodeCache` /
+  `CacheStats` / `fingerprint_node` seam required by this task's cache copy-isolation test: bounded exact
+  byte-budget LRU with deep-copied `get`/`put`, no module-global state, and canonical SHA-256 node
+  fingerprints over kind, canonical params, declared input-socket fingerprints in declaration order,
+  source token/shape, frame, domain, muted flag (read tolerantly via `getattr` until WP5-4 adds the field)
+  and version. `evaluate_job` uses that cache when supplied, keys entries by fingerprint, skips caching
+  failed/tainted branches and leaves `cache=None` as per-job memoisation only (no cache object allocated).
+  No probe/proxy fields or UI/async-window changes are included (WP5-5/WP5-6 own those).
+
+New tests (`tests/test_compositor_async.py`, 11 pinned functions collecting 14 cases):
+`test_evaluation_version_and_result_fields`,
+`test_job_snapshot_is_isolated_from_original_graph_mutation`,
+`test_job_isolated_failure_records_diagnostic_and_failed_nodes_while_others_render`,
+`test_legacy_evaluate_and_evaluate_all_stay_strict`,
+`test_cancellation_checked_before_node_and_before_input_pull` (parametrised `stop_at` in `{1, 4, 6, 8}`
+plus the always-False 8-call assertion), `test_cancellation_exception_produces_cancelled_result`,
+`test_shared_upstream_computed_at_most_once_across_viewers`,
+`test_shared_upstream_memoized_once_when_downstream_branch_fails_or_is_muted` (failing-downstream branch now;
+muted subcase is extended with WP5-4 mute semantics), `test_unwired_viewer_and_empty_graph_are_safe`,
+`test_result_arrays_are_copy_isolated_from_cache_and_future_jobs` and
+`test_job_returns_typed_diagnostic_identity`.
+
+### Verification (WP5-1)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py
+# 14 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py
+# 511 passed, 7 skipped (6 optional OpenEXR checks + 1 no-OpenGL check)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` audit (`audit_code_quality`, architecture): `evaluate.py`, `cache.py` and `diagnostics.py` report
+0 smells, T-001/T-002/T-003/T-004 clean; `nodes.py` and `tests/test_compositor_async.py` retain only
+pre-existing/test-style missing-docstring smells, with T-001/T-002 passing. WP5-1 exit criteria verified:
+snapshot/input/result/cache copy isolation, isolated failure diagnostics with safe defaults, exact
+cancellation checkpoint order and exception handling, shared-upstream once-only evaluation, safe
+unwired/empty graphs, legacy strictness and typed diagnostic identity. WP5-1 is complete.
+
+Next task: **WP5-2** — implement the bounded session cache with upstream fingerprints.

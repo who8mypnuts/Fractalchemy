@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8 are complete, tested and pushed on branch `compositor`; WP5-1 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8 and WP5-1 are complete, tested and pushed on branch `compositor`; WP5-2 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -41,7 +41,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP4-6 — clear undo/redo history when the source image switches | Completed | `b8ac29d` |
 | WP4-7 — update Facts/Properties UI for diagnostics, frames, and honest save wording | Completed | `d72fbca` |
 | WP4-8 — document colour/frame/source changes and migration notes | Completed | `9c5d216` |
-| Remaining tasks (WP5-1 onward) | Pending | — |
+| WP5-1 — add the core snapshot evaluation job, cancellation, and result model | Completed | `36eb5f5` |
+| Remaining tasks (WP5-2 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
