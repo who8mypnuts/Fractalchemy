@@ -1624,7 +1624,7 @@ and limitation, and each intentional appearance change is stated once with cross
 
 Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
 
-## Compositor WP5 — asynchronous, incremental evaluation (WP5-3 complete)
+## Compositor WP5 — asynchronous, incremental evaluation (WP5-4 complete)
 
 * **WP5-1 (`36eb5f5`) — core snapshot evaluation job, cancellation and result model** —
   `fractalchemy/compositor/evaluate.py` adds `EVALUATION_VERSION = 1`, `EvaluationResult` (dataclass fields
@@ -1806,4 +1806,71 @@ WP5-3 exit criteria verified: exact required_inputs matrix/clamp, parameter-awar
 unselected branches (strict, cached and job), selected-branch fingerprint invalidation, and strict/isolated
 missing-selected no-fallback semantics for both `switch` and `switch_data`. WP5-3 is complete.
 
-Next task: **WP5-4** — add `GraphNode.muted` bypass semantics and persistence.
+* **WP5-4 (`0806447`) — `GraphNode.muted` bypass semantics and persistence** —
+  `fractalchemy/compositor/graph.py` adds `GraphNode.muted: bool = False`, preserved by `GraphNode.copy()` and graph
+  copies/replacements; `GraphNode.to_dict()` writes `"muted": True` only when true and omits the key when false,
+  `GraphNode.from_dict()` reads a missing key as false, loads true/false and tolerates extra fields, graph
+  serialisation remains version 2, and `CompositorGraph.from_dict()` keeps clamping params into a fresh
+  `default_params(kind)`. `fractalchemy/compositor/nodes.py` adds `is_spliceable(kind)` derived from `NODE_KINDS`
+  specs (known non-protected kind, exactly one input/output, both `SocketType.IMAGE`); it is exported from both
+  `fractalchemy.compositor.nodes.__all__` and `fractalchemy.compositor.__all__` as the same function.
+  `fractalchemy/compositor/document.py` adds `set_muted(node_id, muted)` and `toggle_muted(node_id)` via `_apply`:
+  both return whether/how the state changed, record one undo step/listener call only on a real change, and refuse
+  unknown/protected `input`/`viewer` ids without history or notifications.
+
+  `fractalchemy/compositor/evaluate.py` implements mute evaluation: a connected muted spliceable node pulls its input
+  and returns that exact input `Value` unchanged for its sole output with no processor call, copy, warning or cache
+  write; a muted non-spliceable node does not pull inputs or invoke its processor and returns typed context-domain
+  safe defaults for every declared output (image `(H,W,4)`, mask/scalar/depth `(H,W)`, vector/colour `(4,)`, all
+  float32), emitting exactly one `EvaluationDiagnostic(severity="warning", kind="muted", fatal=False, node_id=...,
+  title=..., message=...)` per muted node per evaluation in isolated evaluation, `evaluate_job` and any
+  `GraphEvaluator` with a diagnostics sink (fan-out does not duplicate; warnings never enter `failed_nodes`); strict
+  `evaluate`/`evaluate_all` return the same defaults without raising or fabricating a sink. A muted disconnected
+  spliceable node returns safe defaults plus one `kind="muted"` warning mentioning the missing/disconnected input in
+  isolated evaluation and is not failed; strict evaluation raises `EvaluationError` with a `missing_input` diagnostic
+  just like an unmuted disconnected node (strict evaluation now enforces missing required inputs before running a
+  processor). `CompositorGraph.validate()` is unchanged by mute. `NodeCache` gains `discard(key)`; muting a
+  connected spliceable node discards its unmuted cached entry so a stale output is never returned and unmuting
+  recomputes. `docs/compositor.md` documents mute semantics, defaults/warnings, strict/isolated behaviour,
+  validation invariance, cache invalidation and the schema-v2 `muted` key omission/loading rule.
+
+  Pinned-test updates recorded with original function names retained:
+  `test_cache_invalidation_on_frame_domain_shape_muted_source_token` now asserts the muted spliceable branch
+  bypasses the processor and returns the exact source input instead of expecting a processor call; the existing
+  `test_shared_upstream_memoized_once_when_downstream_branch_fails_or_is_muted` is extended with muted downstream
+  spliceable and non-spliceable subcases (shared upstream still runs once; bypass has no warning; non-spliceable
+  returns defaults with one muted warning). New pinned tests (8 functions): in `tests/test_compositor_typed.py`,
+  `test_graph_node_muted_default_copy_and_serialisation`,
+  `test_document_set_muted_toggle_undo_redo_noop_and_protected` and
+  `test_is_spliceable_predicate_matches_specs_for_every_kind`; in `tests/test_compositor_async.py`,
+  `test_muted_spliceable_node_bypasses_processor_without_warning`,
+  `test_muted_non_spliceable_warns_and_returns_safe_typed_defaults_isolated`,
+  `test_muted_warning_strict_vs_sink_behaviour`,
+  `test_muted_disconnected_spliceable_default_and_validation_unchanged` and
+  `test_muted_state_in_validation_cache_fingerprint_and_roundtrip` (including save/load graph and preset
+  round-trips, old dict without `muted` loading false, and document undo/redo). `GraphCanvas`/UI mute controls remain
+  deferred to WP7-6.
+
+### Verification (WP5-4)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py \
+    tests/test_compositor_typed.py tests/test_compositor_domain.py tests/test_compositor.py
+# 184 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py
+# 539 passed, 7 skipped (6 optional OpenEXR checks + 1 no-OpenGL check)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` audit (`audit_code_quality`, architecture): `evaluate.py`, `cache.py` and `__init__.py` report 0 smells
+with T-001/T-002/T-003/T-004 clean; `graph.py`, `document.py` and `nodes.py` retain only pre-existing
+missing-docstring smells; the two test files report only test-style missing-docstring/excessive-line smells with
+T-001/T-002 clean. WP5-4 exit criteria verified: spec-derived spliceability, bit-identical muted bypass with no
+processor/copy/warning, typed safe defaults with one warning per muted node and fan-out deduplication, strict-vs-sink
+warning behaviour, disconnected strict raise vs isolated default/warning (validation unchanged), cache invalidation
+and unmute recomputation, schema-v2 serialisation omission/loading, QSettings graph/preset persistence, document
+undo/redo/no-op/protected semantics and copy preservation. WP5-4 is complete.
+
+Next task: **WP5-5** — run evaluation on a window-owned Qt worker with generation tokens.
