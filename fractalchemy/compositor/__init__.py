@@ -13,9 +13,10 @@ from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied,
 from .colour import (apply_display_transform, decode_colour_param, display_transform_ids,
                      display_transform_label, linear_to_srgb, srgb_to_linear, to_display_rgba8,
                      to_display_uint16)
-from .diagnostics import EvaluationDiagnostic, EvaluationError
+from .cache import EVALUATION_VERSION, CacheStats, NodeCache, fingerprint_node
+from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
 from .document import CompositorDocument
-from .evaluate import GraphEvaluator, evaluate, evaluate_all, recipe
+from .evaluate import (EvaluationResult, GraphEvaluator, evaluate, evaluate_all, evaluate_job, recipe)
 from .graph import CompositorGraph, GraphNode, Link, sockets_compatible
 from .images import ImageLoadError, LoadedImage, load_image
 from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEND_MODES, DOMAIN_POLICIES,
@@ -68,8 +69,15 @@ __all__ = [
     "process",
     "process_node",
     "resolve_domain",
+    "EVALUATION_VERSION",
+    "CacheStats",
+    "NodeCache",
+    "fingerprint_node",
     "evaluate",
     "evaluate_all",
+    "evaluate_job",
+    "EvaluationResult",
+    "EvaluationCancelled",
     "GraphEvaluator",
     "EvaluationDiagnostic",
     "EvaluationError",

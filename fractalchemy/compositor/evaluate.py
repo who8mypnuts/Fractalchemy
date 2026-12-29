@@ -12,12 +12,14 @@ grading note that is embedded in every saved composite.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from .cache import EVALUATION_VERSION, fingerprint_node
 from .colour import linear_to_srgb, to_display_rgba8, to_display_uint16
-from .diagnostics import EvaluationDiagnostic, EvaluationError
+from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
 from .graph import CompositorGraph
 from .nodes import EvalContext, NODE_KINDS, SocketType, Value, image_value, process_node
 
@@ -71,7 +73,7 @@ class GraphEvaluator:
     """
 
     def __init__(self, graph: CompositorGraph, image: np.ndarray, source_path: str = "", frame: int = 0,
-                 *, isolate: bool = False, diagnostics=None):
+                 *, isolate: bool = False, diagnostics=None, cancel=None, cache=None, source_token=None):
         """
         Args:
             graph: The graph to evaluate.
@@ -80,20 +82,30 @@ class GraphEvaluator:
             frame: Recorded in the context for time-driven nodes.
             isolate: Catch fatal node failures as diagnostics and substitute shape-correct defaults.
             diagnostics: Optional list-like sink or callable receiving each ``EvaluationDiagnostic``.
+            cancel: Optional zero-argument callable returning truthy when evaluation should abort.
+            cache: Optional bounded node cache (see :class:`cache.NodeCache`); ``None`` disables it.
+            source_token: Identity token of the source image included in cache fingerprints.
         """
         self.graph = graph
         self.source = np.asarray(image, dtype=np.float32)
         height, width = (self.source.shape[0], self.source.shape[1]) if self.source.ndim >= 2 else (1, 1)
         self.isolate = bool(isolate)
         self.failed_nodes: set[str] = set()
+        self.frame = int(frame)
+        self.cancel = cancel
+        self.cache = cache
+        self.source_token = source_token
         self._sink = diagnostics if callable(diagnostics) else None
         if diagnostics is not None and not callable(diagnostics):
             self.diagnostics = diagnostics
         else:
             self.diagnostics = []
-        self.context = EvalContext(width, height, source_path, frame)
+        self.context = EvalContext(width, height, source_path, self.frame)
         self.context.on_diagnostic = self._emit
+        self.context.cancel = cancel
         self._outputs: dict[str, dict[str, Value]] = {}
+        self._fingerprints: dict[str, str] = {}
+        self._tainted: set[str] = set()
         self._active: set[str] = set()
 
     # --- public --------------------------------------------------------------------------------------------
@@ -110,6 +122,7 @@ class GraphEvaluator:
             return {}
         if node_id in self._active:                     # defensive: a cycle marked invalid should never get here
             return {}
+        self._check_cancel()
         self._active.add(node_id)
         try:
             outputs = self._compute(node)
@@ -132,6 +145,10 @@ class GraphEvaluator:
         return _viewer_rgba(value)
 
     # --- internals -----------------------------------------------------------------------------------------
+    def _check_cancel(self) -> None:
+        """Raise :class:`EvaluationCancelled` when the cancellation callable reports cancellation."""
+        self.context.check_cancel()
+
     def _emit(self, diagnostic: EvaluationDiagnostic) -> None:
         """Record one structured diagnostic in this frame and forward it to an optional callable sink."""
         self.diagnostics.append(diagnostic)
@@ -174,39 +191,94 @@ class GraphEvaluator:
             defaults[spec.key] = Value(spec.type, array)
         return defaults
 
-    def _compute(self, node) -> dict[str, Value]:
-        """Resolve a node's inputs and run its processor, wrapping or isolating failures."""
-        if node.kind == "input":
-            return {spec.key: image_value(self.source) for spec in node.outputs}
-        if node.kind == "viewer":
-            return {}
+    def _pull_inputs(self, node) -> dict[str, Value]:
+        """Pull every connected input in declaration order, checking cancellation before each link."""
         inputs: dict[str, Value] = {}
         for spec in node.inputs:
             link = self.graph.incoming(node.id, spec.key)
             if link is None:
                 continue
+            self._check_cancel()
             value = self.output(link.source, link.source_socket)
             if value is not None:
                 inputs[spec.key] = value
+        return inputs
+
+    def _cache_key(self, node) -> tuple[str | None, bool]:
+        """Compute and record `node`'s fingerprint; return it with whether any upstream input was tainted."""
+        input_fingerprints: dict[str, str] = {}
+        tainted = False
+        for spec in node.inputs:
+            link = self.graph.incoming(node.id, spec.key)
+            if link is None:
+                continue
+            source_fingerprint = self._fingerprints.get(link.source)
+            if source_fingerprint is None:
+                self.output(link.source, link.source_socket)
+                source_fingerprint = self._fingerprints.get(link.source)
+            if source_fingerprint is not None:
+                input_fingerprints[spec.key] = source_fingerprint
+            if link.source in self._tainted:
+                tainted = True
+        shape = (self.context.height, self.context.width)
+        key = fingerprint_node(node, input_fingerprints, source_token=self.source_token,
+                               source_shape=shape, frame=self.frame, domain=shape,
+                               version=EVALUATION_VERSION)
+        self._fingerprints[node.id] = key
+        return (None if tainted else key), tainted
+
+    def _compute(self, node) -> dict[str, Value]:
+        """Resolve a node's inputs, consult the cache and run its processor, isolating failures."""
+        if node.kind == "viewer":
+            self._pull_inputs(node)
+            return {}
+        cache_key: str | None = None
+        tainted_input = False
+        if self.cache is not None:
+            cache_key, tainted_input = self._cache_key(node)
+            if cache_key is not None:
+                cached = self.cache.get(cache_key)
+                if cached is not None:
+                    return cached
+        if node.kind == "input":
+            outputs = {spec.key: image_value(self.source) for spec in node.outputs}
+            if cache_key is not None:
+                self.cache.put(cache_key, outputs)
+            return outputs
+        inputs = self._pull_inputs(node)
         previous = (self.context.node_id, self.context.node_title)
         self.context.node_id, self.context.node_title = node.id, node.title
+        diagnostics_before = len(self.diagnostics)
+        failed = False
         try:
-            return process_node(node.kind, inputs, node.params, self.context)
+            outputs = process_node(node.kind, inputs, node.params, self.context)
+        except EvaluationCancelled:
+            raise
         except EvaluationError as error:
             self._emit(error.diagnostic)
             if self.isolate:
                 self.failed_nodes.add(node.id)
-                return self._safe_defaults(node)
-            raise
+                failed = True
+                outputs = self._safe_defaults(node)
+            else:
+                raise
         except Exception as error:  # noqa: BLE001 - converted into the structured diagnostic model
             diagnostic = self._failure_diagnostic(node, error)
             self._emit(diagnostic)
             if self.isolate:
                 self.failed_nodes.add(node.id)
-                return self._safe_defaults(node)
-            raise EvaluationError(diagnostic) from error
+                failed = True
+                outputs = self._safe_defaults(node)
+            else:
+                raise EvaluationError(diagnostic) from error
         finally:
             self.context.node_id, self.context.node_title = previous
+        if failed or tainted_input:
+            self._tainted.add(node.id)
+        if (cache_key is not None and not failed and not tainted_input
+                and len(self.diagnostics) == diagnostics_before):
+            self.cache.put(cache_key, outputs)
+        return outputs
 
 
 def evaluate(graph: CompositorGraph, image: np.ndarray, source_path: str = "", frame: int = 0) -> np.ndarray | None:
@@ -222,6 +294,120 @@ def evaluate_all(graph: CompositorGraph, image: np.ndarray, source_path: str = "
     """Run the graph once and return every viewer's image, keyed by viewer node id."""
     evaluator = GraphEvaluator(graph, image, source_path, frame)
     return {viewer.id: evaluator.viewer_image(viewer.id) for viewer in graph.viewer_nodes()}
+
+
+@dataclass
+class EvaluationResult:
+    """The outcome of one isolated, snapshot evaluation job.
+
+    Attributes:
+        images: Viewer images keyed by viewer node id (``None`` for an unwired viewer).
+        diagnostics: Structured diagnostics emitted during the job, in emission order.
+        failed_nodes: Ids of nodes that failed and fell back to typed defaults.
+        graph: The graph snapshot the job evaluated.
+        source_token: The caller-supplied source identity token, echoed unchanged.
+        frame: The evaluation frame number, echoed from the job request.
+        completed: ``True`` when the job ran to completion (finished, even with isolated failures).
+        cancelled: ``True`` when cancellation aborted the job before completion.
+    """
+    images: dict[str, np.ndarray | None]
+    diagnostics: list[EvaluationDiagnostic]
+    failed_nodes: frozenset[str]
+    graph: CompositorGraph
+    source_token: object
+    frame: int
+    completed: bool
+    cancelled: bool
+
+
+def _cancelled_result(graph: CompositorGraph, source_token: object, frame: int) -> EvaluationResult:
+    """The uniform cancelled-job result: no images, diagnostics or failed nodes."""
+    return EvaluationResult(
+        images={},
+        diagnostics=[],
+        failed_nodes=frozenset(),
+        graph=graph,
+        source_token=source_token,
+        frame=frame,
+        completed=False,
+        cancelled=True,
+    )
+
+
+def evaluate_job(graph: CompositorGraph, image: np.ndarray, *, source_path: str = "", frame: int = 0,
+                 cache=None, cancel=None, diagnostics=None, source_token=None) -> EvaluationResult:
+    """Evaluate a snapshot of `graph` on a snapshot of `image` as one isolated job.
+
+    The graph is deep-copied via its dict round-trip and the input image is copied at job start, so
+    later caller edits cannot affect the running job.  Every reachable node is evaluated once in
+    topological order; per-node failures become diagnostics and typed safe defaults while unaffected
+    branches still render.  Cancellation is polled at job start, before each node computation and
+    before pulling each required input link; :class:`EvaluationCancelled` from the callable or a
+    processor returns a uniform cancelled result without recording a diagnostic.
+
+    Args:
+        graph: The graph to snapshot and evaluate.
+        image: The `(H, W, 4)` linear straight-alpha source image.
+        source_path: Directory used to resolve relative Read Image parameters.
+        frame: Evaluation frame passed to time-driven nodes.
+        cache: Optional bounded node cache shared across jobs; ``None`` uses per-job memoisation only.
+        cancel: Optional zero-argument callable returning truthy when the job should abort.
+        diagnostics: Optional sink (list-like or callable) receiving every emitted diagnostic.
+        source_token: Identity token for the source image, included in cache fingerprints and echoed.
+
+    Returns:
+        An :class:`EvaluationResult` with fresh image copies detached from cache and input arrays.
+    """
+    snapshot = CompositorGraph.from_dict(graph.to_dict())
+    source = np.array(image, dtype=np.float32, copy=True)
+    frame_number = int(frame)
+
+    try:
+        if cancel is not None and cancel():
+            raise EvaluationCancelled()
+    except EvaluationCancelled:
+        return _cancelled_result(snapshot, source_token, frame_number)
+
+    viewers = snapshot.viewer_nodes()
+    if not viewers:
+        return EvaluationResult(
+            images={},
+            diagnostics=[],
+            failed_nodes=frozenset(),
+            graph=snapshot,
+            source_token=source_token,
+            frame=frame_number,
+            completed=True,
+            cancelled=False,
+        )
+
+    forward = None
+    if diagnostics is not None:
+        if callable(diagnostics):
+            forward = diagnostics
+        else:
+            forward = diagnostics.append
+    evaluator = GraphEvaluator(snapshot, source, source_path, frame_number, isolate=True,
+                               diagnostics=forward, cancel=cancel, cache=cache, source_token=source_token)
+    try:
+        for node_id in snapshot.topological_order():
+            evaluator.node_outputs(node_id)
+        images: dict[str, np.ndarray | None] = {}
+        for viewer in viewers:
+            rendered = evaluator.viewer_image(viewer.id)
+            images[viewer.id] = None if rendered is None else rendered.copy()
+    except EvaluationCancelled:
+        return _cancelled_result(snapshot, source_token, frame_number)
+    return EvaluationResult(
+        images=images,
+        diagnostics=list(evaluator.diagnostics),
+        failed_nodes=frozenset(evaluator.failed_nodes),
+        graph=snapshot,
+        source_token=source_token,
+        frame=frame_number,
+        completed=True,
+        cancelled=False,
+    )
 
 
 def _format_value(spec, value: Any) -> str:
@@ -263,5 +449,6 @@ def recipe(graph: CompositorGraph, source_path: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
-__all__ = ["evaluate", "evaluate_all", "GraphEvaluator", "EvaluationDiagnostic", "EvaluationError",
+__all__ = ["EVALUATION_VERSION", "EvaluationCancelled", "EvaluationResult", "evaluate_job",
+           "evaluate", "evaluate_all", "GraphEvaluator", "EvaluationDiagnostic", "EvaluationError",
            "linear_to_srgb", "to_display_uint16", "to_display_rgba8", "recipe", "SocketType"]

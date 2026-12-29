@@ -71,4 +71,12 @@ class EvaluationError(Exception):
         super().__init__(format_diagnostic(diagnostic))
 
 
-__all__ = ["EvaluationDiagnostic", "EvaluationError", "SEVERITIES", "format_diagnostic"]
+class EvaluationCancelled(Exception):
+    """Signal that an evaluation job was aborted by its cancellation callable.
+
+    The job API catches this exception at its boundary and returns a cancelled result instead of
+    propagating it; no diagnostic is recorded for a cancellation.
+    """
+
+
+__all__ = ["EvaluationDiagnostic", "EvaluationError", "EvaluationCancelled", "SEVERITIES", "format_diagnostic"]

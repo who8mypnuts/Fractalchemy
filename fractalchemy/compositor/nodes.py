@@ -31,7 +31,7 @@ from scipy import ndimage
 from .alpha import (ALPHA_EPSILON, premultiply, run_gaussian, run_premultiplied, safe_alpha, sample_plane,
                     sample_premultiplied, shift_plane, shift_premultiplied, unpremultiply)
 from .colour import decode_colour_param, linear_to_srgb as _linear_to_srgb, srgb_to_linear as _srgb_to_linear
-from .diagnostics import EvaluationDiagnostic, EvaluationError
+from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
 
 REC709 = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 # Explicit geometry never allocates a raster larger than this in either dimension (WP3-3).
@@ -921,11 +921,21 @@ class EvalContext:
     on_diagnostic: Callable[[EvaluationDiagnostic], None] | None = None
     node_id: str = ""
     node_title: str = ""
+    cancel: Callable[[], bool] | None = None
 
     def image_cache(self) -> dict[str, np.ndarray]:
         if self.images is None:
             self.images = {}
         return self.images
+
+    def cancelled(self) -> bool:
+        """Whether the owning evaluation job's cancellation callable currently reports cancellation."""
+        return self.cancel is not None and bool(self.cancel())
+
+    def check_cancel(self) -> None:
+        """Abort the current evaluation when the cancellation callable reports cancellation."""
+        if self.cancelled():
+            raise EvaluationCancelled()
 
     def record_diagnostic(self, message: str, *, kind: str = "domain", severity: str = "warning",
                           detail: str = "", fatal: bool = False, node_id: str | None = None,
