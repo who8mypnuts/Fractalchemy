@@ -1,5 +1,6 @@
 """The Compositor's Qt side: the painted graph, the window, saving, persistence and the render-window buttons."""
 
+import json
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -13,7 +14,7 @@ from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLineEdit, QSpinBox, QWidget
 
-from fractalchemy.compositor import CompositorGraph, evaluate, parse_graph_strict
+from fractalchemy.compositor import CompositorGraph, evaluate, io as io_module, parse_graph_strict
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.diagnostics import EvaluationDiagnostic
@@ -2434,3 +2435,250 @@ def test_cache_cleanup_releases_ownership_and_save_uses_raw_composite(compositor
     assert window.cache is None
     window.close()
     assert window.cache is None
+
+
+
+# --- WP6-3: .fcomp.json graph export/import --------------------------------------------------------------------------
+def _wire_exposure_graph(gain: float = 2.0) -> CompositorGraph:
+    graph = CompositorGraph.default()
+    graph.title = "Imported 東京"
+    node = graph.add_node("exposure", 180.0, 42.5, {"gain": gain})
+    graph.connect(graph.input_node().id, node.id)
+    graph.connect(node.id, graph.viewer_node().id)
+    assert graph.validate() == []
+    return graph
+
+
+def test_window_import_replaces_graph_one_undo_step_persists_and_refreshes(compositor_window, monkeypatch, tmp_path):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    window.document.add_node("gamma", 100.0, 100.0)               # pre-import edit history
+    assert window.wait_for_evaluation()
+    before_graph = window.document.graph.to_dict()
+    pre_composite = window.composite.copy()
+    assert pre_composite is not None and window.document.can_undo
+
+    imported = _wire_exposure_graph(2.0)
+    path = tmp_path / "incoming.fcomp.json"
+    io_module.export_graph(path, imported)
+    filters = []
+
+    def fake_open(_parent, _caption, _start, filter_text, *_args, **_kwargs):
+        filters.append(filter_text)
+        return (str(path), "")
+
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
+    before_undo_steps = len(window.document._undo)
+    window.import_graph_action.trigger()
+    assert window.wait_for_evaluation()
+    assert filters == [window_module.GRAPH_FILTER] == ["Compositor graph (*.fcomp.json)"]
+    assert window.document.graph.to_dict() == imported.to_dict()
+    assert window.document.can_undo and len(window.document._undo) == before_undo_steps + 1
+    assert not window.document.can_redo
+    assert load_graph(settings, source).to_dict() == imported.to_dict()
+    assert window.composite is not None
+    np.testing.assert_allclose(window.composite[..., 0], pre_composite[..., 0] * 2.0, rtol=1e-4, atol=1e-4)
+    assert not window.canvas._viewer_image.isNull()
+    assert window.diagnostics == []
+    assert window.statusBar().currentMessage().startswith("Imported")
+
+    # undo restores the pre-import graph and keeps older history reachable; redo reapplies the import
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == before_graph
+    assert window.document.can_undo and window.document.can_redo
+    window.document.redo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == imported.to_dict()
+    assert not window.document.can_redo
+
+
+@pytest.mark.parametrize("case", ["malformed", "wrong-version", "invalid-graph", "io-error", "cancel"])
+def test_window_import_error_leaves_graph_history_selection_and_settings_untouched(compositor_window, monkeypatch,
+                                                                                   tmp_path, case):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    node = window.document.add_node("exposure", 100.0, 100.0, {"gain": 1.25})
+    window.document.set_param(node.id, "gain", 1.5)
+    window.canvas.select(node.id)
+    assert window.wait_for_evaluation()
+
+    before = {
+        "graph": window.document.graph.to_dict(),
+        "undo": [dict(step) for step in window.document._undo],
+        "redo": [dict(step) for step in window.document._redo],
+        "selection": window.canvas.selected,
+        "saved": load_graph(settings, source).to_dict(),
+        "generation": window._evaluation_generation,
+        "status": window.statusBar().currentMessage(),
+    }
+    jobs = []
+    real_runner = window._job_runner
+
+    def spy(*args, **kwargs):
+        jobs.append(1)
+        return real_runner(*args, **kwargs)
+
+    window._job_runner = spy
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    bad = tmp_path / "bad.fcomp.json"
+    expected = ""
+    if case == "malformed":
+        bad.write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                            lambda *_a, **_k: (str(bad), window_module.GRAPH_FILTER))
+        expected = "json"
+    elif case == "wrong-version":
+        payload = {"format": io_module.GRAPH_FORMAT, "version": 2,
+                   "graph": CompositorGraph.default().to_dict()}
+        bad.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                            lambda *_a, **_k: (str(bad), window_module.GRAPH_FILTER))
+        expected = "version"
+    elif case == "invalid-graph":
+        viewer_only = CompositorGraph()
+        viewer_only.add_node("viewer", 0.0, 0.0)
+        payload = {"format": io_module.GRAPH_FORMAT, "version": io_module.GRAPH_FORMAT_VERSION,
+                   "graph": viewer_only.to_dict()}
+        bad.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                            lambda *_a, **_k: (str(bad), window_module.GRAPH_FILTER))
+        expected = "validation"
+    elif case == "io-error":
+        monkeypatch.setattr(window_module, "import_graph",
+                            lambda _path: (_ for _ in ()).throw(OSError("disk full")))
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                            lambda *_a, **_k: (str(tmp_path / "missing.fcomp.json"), window_module.GRAPH_FILTER))
+        expected = "disk full"
+    else:
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *_a, **_k: ("", ""))
+
+    window.import_graph_action.trigger()
+    assert window.document.graph.to_dict() == before["graph"]
+    assert [dict(step) for step in window.document._undo] == before["undo"]
+    assert [dict(step) for step in window.document._redo] == before["redo"]
+    assert window.canvas.selected == before["selection"]
+    assert load_graph(settings, source).to_dict() == before["saved"]
+    assert window._evaluation_generation == before["generation"]
+    assert not window._timer.isActive()
+    assert jobs == []
+    if case == "cancel":
+        assert warnings == [] and window.statusBar().currentMessage() == before["status"]
+    else:
+        assert len(warnings) == 1
+        message = warnings[0][2]
+        assert "could not import" in message.lower() and expected in message.lower(), message
+
+
+def test_window_export_writes_current_graph_extension_and_handles_errors(compositor_window, monkeypatch, tmp_path):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (96, 192, 64, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    node = window.document.add_node("exposure", 140.0, 80.0, {"gain": 1.75})
+    window.canvas.select(node.id)
+    assert window.wait_for_evaluation()
+    expected_graph = window.document.graph.to_dict()
+    settings.sync()
+    before_settings = {key: settings.value(key) for key in settings.allKeys()}
+
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    filters = []
+
+    def fake_save(_parent, _caption, _start, filter_text, *_args, **_kwargs):
+        filters.append(filter_text)
+        return (str(tmp_path / "mygraph"), "")
+
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", fake_save)
+    window.export_graph_action.trigger()
+    target = tmp_path / "mygraph.fcomp.json"
+    assert target.exists()
+    assert filters == [window_module.GRAPH_FILTER] == ["Compositor graph (*.fcomp.json)"]
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert set(data) == {"format", "version", "graph"}
+    assert data["format"] == io_module.GRAPH_FORMAT and data["version"] == io_module.GRAPH_FORMAT_VERSION
+    assert data["graph"] == expected_graph
+    assert window.statusBar().currentMessage().startswith("Exported")
+    settings.sync()
+    assert {key: settings.value(key) for key in settings.allKeys()} == before_settings
+
+    # an existing exact suffix is not doubled
+    exact = tmp_path / "named.fcomp.json"
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", lambda *_a, **_k: (str(exact), ""))
+    window.export_graph_action.trigger()
+    assert exact.exists() and not Path(f"{exact}.fcomp.json").exists()
+
+    # cancel: silent, no file
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", lambda *_a, **_k: ("", ""))
+    window.export_graph_action.trigger()
+    assert not (tmp_path / "cancel.fcomp.json").exists() and warnings == []
+
+    # error: one warning, error status, graph/selection unchanged, no file
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName",
+                        lambda *_a, **_k: (str(tmp_path / "failed"), ""))
+    monkeypatch.setattr(window_module, "export_graph",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+    window.export_graph_action.trigger()
+    assert len(warnings) == 1 and "disk full" in warnings[0][2]
+    assert "fail" in window.statusBar().currentMessage().lower()
+    assert not (tmp_path / "failed.fcomp.json").exists()
+    assert window.document.graph.to_dict() == expected_graph and window.canvas.selected == node.id
+
+
+def test_fcomp_constants_extensions_and_presets_unchanged(compositor_window, monkeypatch, tmp_path):
+    window, settings = compositor_window
+    assert io_module.GRAPH_FORMAT == "fractalchemy-compositor-graph"
+    assert io_module.GRAPH_FORMAT_VERSION == 3
+    assert "GRAPH_FORMAT" in io_module.__all__ and "GRAPH_FORMAT_VERSION" in io_module.__all__
+    assert window_module.GRAPH_FILTER == "Compositor graph (*.fcomp.json)"
+
+    source = _png8(tmp_path / "source.png", (80, 80, 80, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    monkeypatch.setattr(window_module.QInputDialog, "getText", lambda *_a, **_k: ("Keep me", True))
+    window._save_preset()
+    presets_before = {name: graph.to_dict() for name, graph in load_presets(settings).items()}
+    assert list(presets_before) == ["Keep me"]
+
+    exported_base = tmp_path / "exported"
+    saved_filters = []
+
+    def fake_save(_parent, _caption, _start, filter_text, *_args, **_kwargs):
+        saved_filters.append(filter_text)
+        return (str(exported_base), "")
+
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", fake_save)
+    window.export_graph_action.trigger()
+    exported = tmp_path / "exported.fcomp.json"
+    assert exported.exists() and saved_filters == [window_module.GRAPH_FILTER]
+    assert {name: graph.to_dict() for name, graph in load_presets(settings).items()} == presets_before
+
+    # export appends only when absent; an existing .fcomp.json name is used as given
+    suffix_given = tmp_path / "given.fcomp.json"
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", lambda *_a, **_k: (str(suffix_given), ""))
+    window.export_graph_action.trigger()
+    assert suffix_given.exists() and not Path(f"{suffix_given}.fcomp.json").exists()
+
+    # modify the graph, then import the exported graph through the UI with the exact filter
+    window.document.add_node("gamma", 220.0, 120.0)
+    assert window.wait_for_evaluation()
+    opened_filters = []
+
+    def fake_open(_parent, _caption, _start, filter_text, *_args, **_kwargs):
+        opened_filters.append(filter_text)
+        return (str(exported), "")
+
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
+    window.import_graph_action.trigger()
+    assert window.wait_for_evaluation()
+    assert opened_filters == [window_module.GRAPH_FILTER]
+    assert window.document.graph.to_dict() == io_module.import_graph(exported).to_dict()
+    assert load_graph(settings, source).to_dict() == window.document.graph.to_dict()
+    assert {name: graph.to_dict() for name, graph in load_presets(settings).items()} == presets_before
+    assert "exported.fcomp.json" not in load_presets(settings)

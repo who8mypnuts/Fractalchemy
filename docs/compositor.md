@@ -46,6 +46,10 @@ reads an image from disk, grades it in linear light, and writes a new composite.
 * **Presets** — *Preset ▾ → Save Preset…* names the current node setup; the menu then lists every saved setup, and
   choosing one replaces the graph in one undo step. *Delete Preset…* removes one. Presets are independent of the
   source image, so the same look can be reused across renders.
+* **Graph files** — *Graph ▸ Export Graph…* writes the current graph as a `.fcomp.json` file (the extension is
+  appended when missing); *Graph ▸ Import Graph…* replaces the graph from such a file in one undo step, keeps it
+  persisted under the current source path and re-evaluates. Import strictly validates the file before touching the
+  graph; errors show one warning and leave the graph, history, selection, settings and evaluation unchanged.
 * **Wiring** — drag from an output socket to an input socket to wire or rewire; drop on a node body and the first
   free compatible input takes the wire. Drag an unwired, single-image-in/out node onto a wire to splice it in
   (`source → node → target`, one undo step; the wire highlights while the drop is valid). A node with several ports
@@ -533,16 +537,25 @@ path too. Graphs serialise as schema version 3 with exact keys: top level `versi
 undo snapshots) loads v1/v2/v3 graphs, ignores unknown fields, skips malformed entries, accepts the legacy node
 `title_override` alias (the on-disk `title` wins when both are present), coerces non-string titles to empty, defaults
 missing muted to `False`, and migrates socket-less version-1 links onto the primary image sockets, so old sessions and
-presets keep opening. The strict reader `parse_graph_strict` (for future imports, effects and embedded graphs) accepts
-only exact schema-v3 objects/JSON, validates node kinds/coordinates/complete params and typed link sockets,
+presets keep opening. The strict reader `parse_graph_strict` (for graph-file import, effects and embedded graphs)
+accepts only exact schema-v3 objects/JSON, validates node kinds/coordinates/complete params and typed link sockets,
 self-links/cycles/duplicate target sockets, and raises `ValueError` without returning a partial graph; it deliberately
 leaves connectivity checks to `validate()`. `save_graph` / `load_graph` and `save_preset` / `load_presets` preserve
 graph titles, node titles, mute state, counter and explicit sockets while graphs and presets saved before those fields
 existed load with empty titles and unmuted nodes. Opening a path in a fresh compositor restores its stored graph (or a fresh one), while changing the source of
 an open compositor never resets it. Named node setups live separately under `compositor/presets` as
 `{"<name>": {…graph…}}`, independent of any source path. The window geometry is stored under `compositor/geometry`, and
-the selected display transform is stored under `compositor/display_transform`. The
-graph is not a file, not a sidecar, and does not count as "saving" in the File sense; undo history is not stored,
+the selected display transform is stored under `compositor/display_transform`.
+
+Standalone graph files (`.fcomp.json`) are strict UTF-8 canonical JSON with exactly `{"format", "version", "graph"}`:
+`format` is `"fractalchemy-compositor-graph"`, `version` is integer `3`, and `graph` is the schema-v3 dict above.
+`io.export_graph` writes a temp file in the destination directory, fsyncs it and atomically replaces the target (no
+trailing newline; identical graphs give identical bytes; errors clean up and leave an existing target intact).
+`io.import_graph` parses JSON, checks the exact envelope, kind/type/version, runs `parse_graph_strict` (never the
+tolerant reader) and requires `validate() == []`, raising `ValueError` naming the failing category without changing any
+file; IO errors propagate as `OSError`. Graph files are independent of QSettings: importing replaces the graph and
+persists it only through the normal per-source graph store; presets and the preset store are untouched. The graph is
+not a sidecar of a rendered image and does not count as "saving" in the File sense; undo history is not stored,
 and the session evaluation cache is never persisted (no QSettings cache keys).
 
 ## Integration

@@ -1,4 +1,4 @@
-"""Saving and loading compositor graphs in QSettings, one per source path, plus named presets.
+"""Saving and loading compositor graphs in QSettings, one per source path, plus named presets and graph files.
 
 The per-source store is a single JSON object under `compositor/graphs`:
 
@@ -6,11 +6,15 @@ The per-source store is a single JSON object under `compositor/graphs`:
 
 Opening an image restores its graph; an unseen path gets a fresh one.  Named node setups ("presets")
 live separately under `compositor/presets` as `{"<name>": {…graph…}}`.  Undo history is not stored.
+Standalone `.fcomp.json` graph files use the strict schema-v3 envelope (`export_graph`/`import_graph`),
+embedded graphs are read with `read_embedded_graph`.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +28,8 @@ if TYPE_CHECKING:                                    # the core stays importable
 GRAPHS_KEY = "compositor/graphs"
 PRESETS_KEY = "compositor/presets"
 DISPLAY_TRANSFORM_KEY = "compositor/display_transform"
+GRAPH_FORMAT = "fractalchemy-compositor-graph"
+GRAPH_FORMAT_VERSION = 3
 
 
 def graph_key(source_path: str | Path | None) -> str:
@@ -153,6 +159,68 @@ def read_embedded_graph(path: str | Path) -> tuple[CompositorGraph | None, str |
     return graph, None
 
 
-__all__ = ["GRAPHS_KEY", "PRESETS_KEY", "DISPLAY_TRANSFORM_KEY", "EMBEDDED_GRAPH_SUFFIXES", "graph_key",
-           "load_display_transform", "save_display_transform", "load_graph", "save_graph", "forget_graph",
-           "load_presets", "save_preset", "delete_preset", "read_embedded_graph"]
+def export_graph(path: str | Path, graph: CompositorGraph) -> None:
+    """Write `graph` as a canonical `.fcomp.json` envelope atomically (UTF-8, no trailing newline).
+
+    Does not validate the graph and never touches Read Image paths; an OSError propagates after the
+    temporary file is removed, leaving any pre-existing target unchanged.
+    """
+    path = Path(path)
+    envelope = {"format": GRAPH_FORMAT, "version": GRAPH_FORMAT_VERSION, "graph": graph.to_dict()}
+    payload = json.dumps(envelope, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def import_graph(path: str | Path) -> CompositorGraph:
+    """Read and strictly validate a `.fcomp.json` graph envelope; IO errors propagate as OSError."""
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid graph file {p}: not valid UTF-8: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid graph JSON in {p}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid graph file {p}: expected a JSON object with format, version and graph")
+    expected_keys = {"format", "version", "graph"}
+    if set(data) != expected_keys:
+        missing = sorted(expected_keys - set(data))
+        extra = sorted(set(data) - expected_keys)
+        raise ValueError(f"Invalid graph envelope in {p}: keys must be exactly format, version and graph; "
+                         f"missing={missing}, extra={extra}")
+    if data["format"] != GRAPH_FORMAT:
+        raise ValueError(f"Unsupported graph format {data['format']!r} in {p}; expected {GRAPH_FORMAT!r}")
+    version = data["version"]
+    if isinstance(version, bool) or not isinstance(version, int) or version != GRAPH_FORMAT_VERSION:
+        raise ValueError(f"Unsupported graph version {version!r} in {p}; expected integer {GRAPH_FORMAT_VERSION}")
+    graph_data = data["graph"]
+    if not isinstance(graph_data, dict):
+        raise ValueError(f"Invalid graph field in {p}: graph must be a JSON object")
+    try:
+        graph = parse_graph_strict(graph_data)
+    except ValueError as exc:
+        raise ValueError(f"Invalid graph in {p}: {exc}") from exc
+    problems = graph.validate()
+    if problems:
+        raise ValueError(f"Invalid graph in {p}: validation failed: {'; '.join(problems)}")
+    return graph
+
+
+__all__ = ["GRAPHS_KEY", "PRESETS_KEY", "DISPLAY_TRANSFORM_KEY", "GRAPH_FORMAT", "GRAPH_FORMAT_VERSION",
+           "EMBEDDED_GRAPH_SUFFIXES", "graph_key", "load_display_transform", "save_display_transform", "load_graph",
+           "save_graph", "forget_graph", "load_presets", "save_preset", "delete_preset", "read_embedded_graph",
+           "export_graph", "import_graph"]

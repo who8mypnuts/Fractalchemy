@@ -26,8 +26,8 @@ from ...compositor.document import CompositorDocument
 from ...compositor.evaluate import EvaluationResult, evaluate_job, recipe, to_display_rgba8
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
-from ...compositor.io import (delete_preset, load_display_transform, load_graph, load_presets, save_display_transform,
-                              save_graph, save_preset)
+from ...compositor.io import (delete_preset, export_graph, import_graph, load_display_transform, load_graph,
+                              load_presets, save_display_transform, save_graph, save_preset)
 from ...render.output import FORMATS, SaveOptions, format_for_path
 from ...widgets.icons import render_icon
 from ...widgets.images import rgba_to_qimage
@@ -42,6 +42,7 @@ from .worker import EvaluationJob, EvaluationSignals
 WINDOW_TITLE = "Compositor"
 SETTINGS_GROUP = "compositor"
 GEOMETRY_KEY = f"{SETTINGS_GROUP}/geometry"
+GRAPH_FILTER = "Compositor graph (*.fcomp.json)"
 IMAGE_FILTER = ";;".join([f"{f.label} (*{' *'.join(f.extensions)})" for f in FORMATS if f.key != "svg"]
                          + ["All images (*.png *.tif *.tiff *.jpg *.jpeg *.bmp *.webp *.exr)"])
 
@@ -63,6 +64,7 @@ class CompositorWindow(QMainWindow):
         self._last_saved: Path | None = None
         self._save_format = None
         self._save_options: SaveOptions | None = None
+        self._status_after_evaluation: str | None = None
         self._display_transform = DEFAULT_DISPLAY_TRANSFORM_ID
         self._add_world = QPointF()
         self._active_viewer_id: str | None = None
@@ -153,6 +155,14 @@ class CompositorWindow(QMainWindow):
         self.save_as_action.triggered.connect(self.save_as)
         self.close_action = QAction("Close", self)
         self.close_action.triggered.connect(self.close)
+
+        self.export_graph_action = QAction("Export Graph…", self)
+        self.export_graph_action.triggered.connect(self._export_graph)
+        self.import_graph_action = QAction("Import Graph…", self)
+        self.import_graph_action.triggered.connect(self._import_graph)
+        self.graph_menu = self.menuBar().addMenu("Graph")
+        self.graph_menu.addAction(self.export_graph_action)
+        self.graph_menu.addAction(self.import_graph_action)
 
         self.toolbar = QToolBar("Compositor", self)
         self.toolbar.setMovable(False)
@@ -455,6 +465,10 @@ class CompositorWindow(QMainWindow):
 
     def _refresh_status(self) -> None:
         """The status-bar line: diagnostics first, then the active Output's dimensions."""
+        if self._status_after_evaluation is not None:
+            self.statusBar().showMessage(self._status_after_evaluation, 6000)
+            self._status_after_evaluation = None
+            return
         messages = [format_diagnostic(item, include_detail=False) for item in self.diagnostics
                     if item.severity in ("error", "warning")]
         if messages:
@@ -625,6 +639,51 @@ class CompositorWindow(QMainWindow):
         self.properties.set_node(None)
         if self.document.replace_graph(graph):
             self.statusBar().showMessage(f"Loaded preset {name}", 5000)
+
+    # --- graph files (.fcomp.json) ----------------------------------------------------------------------------
+    def _export_graph(self) -> None:
+        """Write the current graph as a `.fcomp.json` file (appending the extension when absent)."""
+        chosen, _selected = QFileDialog.getSaveFileName(self, "Export Graph", "", GRAPH_FILTER)
+        if not chosen:
+            return
+        path = Path(chosen)
+        if not str(path).endswith(".fcomp.json"):
+            path = Path(f"{path}.fcomp.json")
+        try:
+            export_graph(path, self.document.graph)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not export the graph:\n{exc}")
+            self.statusBar().showMessage(f"Export failed: {exc}", 8000)
+            return
+        self.statusBar().showMessage(f"Exported graph to {path}", 6000)
+
+    def _import_graph(self) -> None:
+        """Replace the graph with a validated `.fcomp.json` file (one undo step)."""
+        chosen, _selected = QFileDialog.getOpenFileName(self, "Import Graph", "", GRAPH_FILTER)
+        if not chosen:
+            return
+        try:
+            graph = import_graph(chosen)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not import the graph:\n{exc}")
+            self.statusBar().showMessage(f"Import failed: {exc}", 8000)
+            return
+        changed = self.document.replace_graph(graph)
+        if changed:
+            self.canvas.clear_selection()
+            self.canvas.clear_collapsed()
+            self.canvas.clear_viewer_images()
+            self._active_viewer_id = None
+            self._composites = {}
+            self.composite = None
+            self.diagnostics = []
+            self.failed_nodes = set()
+            self.panel.set_diagnostics([])
+            self.properties.set_diagnostics([])
+            self.properties.set_node(None)
+        message = f"Imported graph from {Path(chosen).name}"
+        self._status_after_evaluation = message if changed else None
+        self.statusBar().showMessage(message, 6000)
 
     def _delete_preset(self) -> None:
         """Delete a named preset, after asking which one."""
