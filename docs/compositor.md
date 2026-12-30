@@ -99,11 +99,14 @@ The graph itself (`CompositorGraph`) is plain Python: nodes with positions and p
 source socket and a target socket key, validation (exactly one Input, at least one Output, every required input
 wired — `required_inputs(kind, params)` maps `switch` / `switch_data` to only their clamped selected socket — no
 dangling links, no cycles — a cycle is refused at `connect` time), and a topological order for evaluation.
-Evaluation is **pull-based and memoised**: each node's outputs are computed once per pass, however many wires read
-them, and a split node therefore feeds two branches from one evaluation. Switch nodes pull and process only their
-selected branch, so wired unselected branches (even broken or unwired ones) stay idle and optional in validation. The
-window runs each pass on a window-owned single-thread `QThreadPool` after a short debounce
-(`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output node. The toolbar carries a compact
+Evaluation is **pull-based and memoised per node**, explicitly **not per socket**: each node's outputs are computed
+once per pass, however many wires read them, and a split node therefore feeds two branches from one evaluation.
+Switch nodes are **lazy**: `required_inputs(kind, params)` requires only the clamped selected `input{index}` socket
+during validation and evaluation, so wired unselected Switch sockets are not required and stay idle even when broken
+or unwired; a missing selected socket is a `missing_input` error with **no fallback** to any other wired branch. The
+window runs each pass as a snapshot evaluation job on a window-owned single-thread `QThreadPool` after a short
+debounce (`config.COMPOSITOR_EVAL_MS`, 120 ms); the linear result is cached per node within the session cache and
+each Output's result is kept for its viewer. The toolbar carries a compact
 **Evaluation frame** control (`window.frame_spin`, 0–100000, default 0): the frame is session state (never persisted
 in QSettings), every evaluation pass carries it into the context (`window.frame` / `set_frame`), a different source
 path resets it to 0 before evaluating, and a same-path refresh keeps it; frame changes leave the graph and its undo
@@ -259,29 +262,41 @@ node's diagnostics in Properties (WP4-3), so one failing branch never blanks unr
 failures, domain/shape failures and processor failures all travel through the one shared `EvaluationDiagnostic`
 record.
 
-Window evaluation is asynchronous (WP5-5). `CompositorWindow` owns the debounce `_timer`, a single-thread
-`_worker_pool` (never `QThreadPool.globalInstance()`), a monotonic `_evaluation_generation` and a `_job_runner`
-callable that defaults to `evaluate_job` and is invoked off the GUI thread with a graph snapshot, the source array,
-source path, frame, cache, cancel callback and source token. Every evaluation request advances the generation, so an
-older running job is cancelled and `_apply_result(result, token)` ignores stale tokens without touching composites,
-facts, diagnostics or status. Worker exceptions become one error `EvaluationDiagnostic`
+Window evaluation is asynchronous (WP5-5). `CompositorWindow` owns the debounce `_timer`, a window-owned
+single-thread `_worker_pool` (`QThreadPool`, never `QThreadPool.globalInstance()`), a monotonic
+`_evaluation_generation` and a `_job_runner` callable that defaults to `evaluate_job` and is invoked off the GUI
+thread with a **snapshot evaluation** payload: a graph snapshot, the source array, source path, frame, cache, cancel
+callback and source token. The evaluation lifecycle is: every evaluation request advances the generation and restarts
+the single-shot debounce timer (`config.COMPOSITOR_EVAL_MS`, 120 ms); the timer starts one snapshot evaluation job;
+the result is applied only while its generation and source token are still current. Every newer request cancels the
+older running job and `_apply_result(result, token)` discards stale generation/token results without touching
+composites, facts, diagnostics or status. Worker exceptions become one error `EvaluationDiagnostic`
 (`kind="evaluation"`, message includes the exception) and never crash the window. `hideEvent` and `closeEvent` call
-the idempotent `_cleanup_evaluation()`: it stops the timer, advances/cancels the generation, waits for the owned pool
-and releases the cache reference. Tests use the deterministic `wait_for_evaluation(timeout=5.0)` / `evaluate_sync()`
-seams instead of sleeps; cancellation is cooperative and checked between nodes / input pulls, not inside C or SciPy
-calls.
+the idempotent `_cleanup_evaluation()` teardown: it stops the timer, advances/cancels the generation, waits for the
+owned pool/thread and releases the cache reference; the teardown guard (`compositor_leak_guard` /
+`assert_compositor_clean`) asserts no timer or worker thread survives. Tests use the deterministic
+`wait_for_evaluation(timeout=5.0)` / `evaluate_sync()` test seams and no sleeps; cancellation is cooperative and
+checked per node and per input pull, **not inside C or SciPy calls**, so a long native call finishes before the next
+cancellation check.
 
 The session cache is window-owned and bounded (WP5-6): one `NodeCache(config.COMPOSITOR_CACHE_BYTES)` instance lives
-on `window.cache` and is passed to every evaluation job, with no module-global cache. Reloading the source
-(`open_with_path`, `refresh`, `_read_source`) increments the monotonic `_source_token` and clears the cache in place
-before scheduling, so old pixels and dependents are never reused; the same `NodeCache` object stays alive. Graph
-replacing actions (successful preset load, reset to default and the shared `replace_graph` path used by future
-import/recover actions) also clear the existing cache in place and advance the evaluation generation, while
-undo/redo and ordinary edits retain cached entries and rely on fingerprint invalidation. Selecting an Output via
-`canvas.select` updates the active viewer, `window.composite`, facts and the canvas image from the stored
-`_composites` without scheduling a job, and saving passes that raw active composite directly to the writer (no proxy
-array). `_cleanup_evaluation()` releases cache ownership (`window.cache is None`); `bring_to_front` allocates a fresh
-bounded cache if the hidden window is shown again.
+on `window.cache` (config `COMPOSITOR_CACHE_BYTES` = 268435456 bytes / 256 MiB of stored output array bytes, evicted
+least-recently-used (LRU) within an exact byte budget; cache arrays are deep-copied on `get` and `put` so entries
+never share buffers) and is passed to every evaluation job, with no module-global cache. Cache keys are fingerprints
+covering node `kind`, canonical `params`, ordered input fingerprints (with absent inputs marked), `source_token` and
+source shape, `frame`, resolved `domain`, `muted` flag and evaluation `version`; changing any of those invalidates the
+affected branch while unaffected sibling branches stay cached. Reloading the source (`open_with_path`, `refresh`,
+`_read_source`) increments the monotonic `_source_token` reload token and clears the cache in place before
+scheduling, so old pixels and dependents are never reused; the same `NodeCache` object stays alive. Graph replacing
+actions (successful preset load, reset to default and the shared `replace_graph` path used by future import/recover
+actions) also clear the existing cache in place and advance the evaluation generation, while undo/redo and ordinary
+edits retain cached entries and rely on fingerprint invalidation. The cache is in-memory only: it is never stored in
+QSettings and adds no QSettings cache keys. Selecting an Output via `canvas.select` updates the active viewer,
+`window.composite`, facts and the canvas image from the stored `_composites` without scheduling a job, and saving
+passes that raw active composite directly to the writer (no proxy array). Draft proxy preview is deferred and there
+is no proxy path: evaluation and saves always use the full-resolution linear composite. `_cleanup_evaluation()`
+releases cache ownership (`window.cache is None`); `bring_to_front` allocates a fresh bounded cache if the hidden
+window is shown again.
 
 ## Image contract and alpha
 
@@ -512,7 +527,8 @@ unmuted. Opening a path in a fresh compositor restores its stored graph (or a fr
 an open compositor never resets it. Named node setups live separately under `compositor/presets` as
 `{"<name>": {…graph…}}`, independent of any source path. The window geometry is stored under `compositor/geometry`, and
 the selected display transform is stored under `compositor/display_transform`. The
-graph is not a file, not a sidecar, and does not count as "saving" in the File sense; undo history is not stored.
+graph is not a file, not a sidecar, and does not count as "saving" in the File sense; undo history is not stored,
+and the session evaluation cache is never persisted (no QSettings cache keys).
 
 ## Integration
 
@@ -561,9 +577,9 @@ tests/test_compositor_alpha.py   the shared premultiplied-alpha helpers (WP2 con
 tests/test_compositor_colour.py  sRGB transfer, colour decoding, display-transform registry, save/display boundary
 tests/test_compositor_typed.py   typed sockets, multi-port nodes, several viewers, migration
 tests/test_compositor_window.py  the window, the canvas, the panels and the render-window buttons
-tests/test_compositor_docs.py    the WP1–WP4 documentation checks (linear EXR / display wording, alpha contract, domains, WP4 migration notes)
+tests/test_compositor_docs.py    the WP1–WP5 documentation checks (linear EXR / display wording, alpha contract, domains, WP4 migration notes, WP5 async/cache/switch/mute)
 tests/test_compositor_domain.py  raster-domain policies and explicit-dimension coverage
-tests/test_compositor_async.py   the snapshot job, cache, lazy Switch, mute evaluation and window worker seams
+tests/test_compositor_async.py   the snapshot job, cache, lazy Switch, mute evaluation and window worker/cache seams
 ```
 
 The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the

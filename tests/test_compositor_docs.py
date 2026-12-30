@@ -268,3 +268,61 @@ def test_wp4_task_state_log_and_verification():
     assert "test_setting_a_new_source_keeps_the_graph_and_its_history" in ledger
     assert "test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path" in ledger
     assert "wp4-6" in ledger_lowered
+
+
+def test_wp5_docs_document_async_cache_switch_mute_and_no_proxy():
+    from fractalchemy import config
+
+    docs = _read("docs/compositor.md")
+    lowered = docs.lower()
+    flat = " ".join(docs.split()).lower()
+
+    required = [
+        "window-owned", "qthreadpool.globalinstance()", "generation", "stale", "snapshot evaluation",
+        "evaluation lifecycle", "config.compositor_eval_ms", "debounce",
+        "per node", "per input pull", "not inside c or scipy calls", "per socket", "not per socket",
+        "kind", "params", "ordered input fingerprints", "source_token", "source shape", "frame",
+        "domain", "muted", "version", "lru", "byte budget", "fingerprint invalidation",
+        "reload token", "no qsettings cache keys",
+        "lazy", "required_inputs(kind, params)", "input{index}", "no fallback", "validation",
+        "spliceable", "bypass", "kind=\"muted\"", "warning", "safe defaults",
+        "wait_for_evaluation", "evaluate_sync", "test seams", "no sleeps",
+        "draft proxy preview is deferred", "no proxy path",
+        "config.compositor_cache_bytes",
+    ]
+    missing = _has_all(docs, required)
+    assert not missing, f"docs/compositor.md WP5 notes are missing {missing}"
+
+    # Constants in the prose match the shipped configuration.
+    assert str(config.COMPOSITOR_EVAL_MS) in docs
+    assert f"{config.COMPOSITOR_EVAL_MS} ms" in docs
+    assert str(config.COMPOSITOR_CACHE_BYTES) in docs
+    assert "256 mib" in lowered or "256 mib" in flat
+    assert "256 * 1024 * 1024" not in docs or str(config.COMPOSITOR_CACHE_BYTES) == str(256 * 1024 * 1024)
+
+    # The docs describe the session cache as memory-only and the no-proxy policy explicitly.
+    assert "no qsettings cache keys" in lowered
+    assert "draft proxy preview is deferred" in flat
+    assert "no proxy path" in lowered or "no proxy array" in lowered or "no proxy" in lowered
+
+
+def test_wp5_task_state_log_and_verification_command():
+    state = _read("TASK_STATE.md")
+    sections = [section for section in state.split("\n## ")[1:]
+                if "wp5" in section.splitlines()[0].lower()]
+    assert sections, "TASK_STATE.md has no WP5 section heading"
+    section = "\n".join(sections)
+    title = sections[0].splitlines()[0].lower()
+    lowered = section.lower()
+    assert "complete" in title and "in progress" not in title
+    for task in ("wp5-1", "wp5-2", "wp5-3", "wp5-4", "wp5-5", "wp5-6", "wp5-7"):
+        assert task in lowered, f"TASK_STATE.md WP5 log is missing {task}"
+    assert "pytest" in lowered and "passed" in lowered
+    assert "QT_QPA_PLATFORM=offscreen" in section
+    for suite in ("tests/test_compositor_async.py", "tests/test_compositor_window.py",
+                  "tests/test_compositor_typed.py", "tests/test_compositor.py"):
+        assert suite in section, f"TASK_STATE.md WP5 verification is missing {suite}"
+    for token in ("worker", "cache", "switch", "mute", "teardown guard",
+                  "cooperative cancellation", "no sleeps"):
+        assert token in lowered, f"TASK_STATE.md WP5 log is missing the {token!r} decision"
+    assert "exit" in lowered
