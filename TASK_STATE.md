@@ -1624,7 +1624,7 @@ and limitation, and each intentional appearance change is stated once with cross
 
 Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
 
-## Compositor WP5 — asynchronous, incremental evaluation (WP5-5 complete)
+## Compositor WP5 — asynchronous, incremental evaluation (WP5-6 complete)
 
 * **WP5-1 (`36eb5f5`) — core snapshot evaluation job, cancellation and result model** —
   `fractalchemy/compositor/evaluate.py` adds `EVALUATION_VERSION = 1`, `EvaluationResult` (dataclass fields
@@ -1933,4 +1933,56 @@ GUI thread, `worker.py` contains no widget / timer / global-pool references, par
 timers / workers / cache idempotently, and all legacy window behaviour passes through the deterministic seams
 without sleeps. WP5-5 is complete.
 
-Next task: **WP5-6** — wire session cache lifecycle and invalidation into the window.
+
+* **WP5-6 (`144ab77`) — wire session cache lifecycle and invalidation into the window** —
+  `fractalchemy/ui/compositor/window.py` now owns one `NodeCache(config.COMPOSITOR_CACHE_BYTES)` on
+  `window.cache` and passes the same object through every `EvaluationJob` (no module-global cache).
+  Reloading a source through `_read_source` / `open_with_path` / `refresh` increments the monotonic
+  `_source_token` and clears the existing cache in place before scheduling, so input pixels and dependents are
+  recomputed while the `NodeCache` identity survives. `fractalchemy/compositor/document.py` tracks graph-replacement
+  count in `replace_graph`, and the window's `_on_changed` clears the existing cache in place whenever that shared
+  path fires: successful `_load_preset`, `reset_to_default` and future import/recover actions all clear the cache
+  and advance `_evaluation_generation`; undo/redo and ordinary edits retain entries and rely on fingerprint
+  invalidation. Active Output selection (`canvas.select`) updates `_active_viewer_id`, `window.composite`, facts,
+  status and canvas QImage from stored `_composites` without scheduling a job, and `_write` forwards the raw active
+  composite directly (no proxy). `_cleanup_evaluation()` releases cache ownership (`window.cache is None`);
+  `bring_to_front()` allocates a fresh bounded cache when a hidden window is reopened. `docs/compositor.md`
+  documents the window-owned session cache, source-token/clear invalidation, graph-replacing clears, active-viewer
+  no-reevaluation path, raw-composite save and cleanup ownership release.
+
+  New WP5-6 tests in `tests/test_compositor_async.py`:
+  `test_window_owns_session_cache_passed_to_every_job`,
+  `test_window_reuses_cached_unaffected_branch_across_edits`,
+  `test_source_reload_invalidates_input_and_dependents`,
+  `test_frame_and_source_shape_changes_never_show_stale_cache` and
+  `test_graph_replacing_actions_advance_generation_and_clear_cache_or_invalidate` (parameterised over
+  `_load_preset`, `reset_to_default`, `open_with_path` and the shared `replace_graph` path).
+  New WP5-6 tests in `tests/test_compositor_window.py`:
+  `test_active_viewer_selection_updates_composite_without_reevaluation` and
+  `test_cache_cleanup_releases_ownership_and_save_uses_raw_composite`.
+
+### Verification (WP5-6)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py \
+    tests/test_compositor_typed.py tests/test_compositor_domain.py tests/test_compositor.py \
+    tests/test_compositor_window.py
+# 312 passed, 1 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py
+# 568 passed, 6 skipped (6 optional OpenEXR checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` audit (`audit_code_quality`, architecture): `window.py`, `document.py` and both test modules have
+T-001 (secrets) and T-002 (boundaries) clean; remaining findings are pre-existing docstring/excessive-line test
+style and pre-existing missing docstrings on existing helpers. WP5-6 exit criteria verified: window owns one bounded
+`NodeCache` passed to every job with no module-global instance, unaffected branch reused across edits by processor
+call counts with uncached-equivalent outputs, source reload/refresh/reopen increments `_source_token`, clears the
+same cache object in place, reloads `load_image` and shows new pixels, frame/source-shape/resize changes never show
+stale cache, every graph-replacing action clears the cache in place, advances generation and discards the old slow
+job, active viewer selection updates composite/facts/QImage/save target without job scheduling, and cleanup releases
+ownership while save receives the raw active composite without mutating the cache. WP5-6 is complete.
+
+Next task: **WP5-7** — document asynchronous evaluation, caching, lazy Switch, and mute (WP5).
