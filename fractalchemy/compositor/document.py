@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Callable, Iterable
 
+from .effects import EffectFragment, apply_effect_to_graph
 from .graph import CompositorGraph, GraphNode, Link
 from .nodes import NODE_KINDS
 
@@ -134,6 +135,14 @@ class CompositorDocument:
         self._gesture = False
         self._gesture_recorded = False
         self._notify()
+
+    def apply_effect(self, link: Link, fragment: EffectFragment) -> list[str]:
+        """Splice an effect in place of `link` as one undo step; returns the fresh node ids.
+
+        Raises:
+            ValueError: For an invalid fragment or link; nothing is recorded or announced.
+        """
+        return self._apply(lambda: apply_effect_to_graph(self.graph, fragment, link))[0]
 
     def replace_graph(self, graph: CompositorGraph) -> bool:
         """Replace the whole graph as one undo step (loading a preset); returns whether it changed."""

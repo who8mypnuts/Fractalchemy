@@ -16,6 +16,7 @@ from .colour import (apply_display_transform, decode_colour_param, display_trans
 from .cache import EVALUATION_VERSION, CacheStats, NodeCache, fingerprint_node
 from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
 from .document import CompositorDocument
+from .effects import EffectFragment, apply_effect_to_graph, extract_effect
 from .evaluate import (EvaluationResult, GraphEvaluator, evaluate, evaluate_all, evaluate_job, recipe)
 from .graph import CompositorGraph, GraphNode, Link, parse_graph_strict, sockets_compatible
 from .images import ImageLoadError, LoadedImage, load_image
@@ -28,6 +29,9 @@ from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEN
 
 __all__ = [
     "CompositorDocument",
+    "EffectFragment",
+    "extract_effect",
+    "apply_effect_to_graph",
     "CompositorGraph",
     "GraphNode",
     "Link",
