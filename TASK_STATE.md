@@ -1624,7 +1624,7 @@ and limitation, and each intentional appearance change is stated once with cross
 
 Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
 
-## Compositor WP5 — asynchronous, incremental evaluation (WP5-6 complete)
+## Compositor WP5 — asynchronous, incremental evaluation (WP5 complete)
 
 * **WP5-1 (`36eb5f5`) — core snapshot evaluation job, cancellation and result model** —
   `fractalchemy/compositor/evaluate.py` adds `EVALUATION_VERSION = 1`, `EvaluationResult` (dataclass fields
@@ -1985,4 +1985,38 @@ stale cache, every graph-replacing action clears the cache in place, advances ge
 job, active viewer selection updates composite/facts/QImage/save target without job scheduling, and cleanup releases
 ownership while save receives the raw active composite without mutating the cache. WP5-6 is complete.
 
-Next task: **WP5-7** — document asynchronous evaluation, caching, lazy Switch, and mute (WP5).
+* **WP5-7 (`6c76eec`) — document asynchronous evaluation, caching, lazy Switch, and mute (WP5)** —
+  `docs/compositor.md` now documents the complete WP5 architecture: the window-owned single-thread worker pool
+  (never `QThreadPool.globalInstance()`), snapshot evaluation jobs with generation and source-token checks that
+  discard stale results, the debounce/evaluation lifecycle at `config.COMPOSITOR_EVAL_MS` (120 ms), and the
+  cooperative cancellation caveat (checked per node and per input pull, not inside C or SciPy calls). It records
+  per-node memoisation (explicitly not per socket), lazy Switch required sockets and validation with no fallback to
+  another wired branch, muted spliceable bypass rules (exact input Value, no processor call/copy/diagnostic) and
+  warning/defaults for muted non-spliceable or disconnected nodes. The bounded LRU session cache is documented with
+  its `config.COMPOSITOR_CACHE_BYTES` = 268435456 byte / 256 MiB budget, deep-copied arrays, fingerprint fields
+  (`kind`, canonical `params`, ordered input fingerprints, source token and shape, `frame`, `domain`, `muted`,
+  `version`), in-place invalidation on source reload/reload token and graph replacement, no QSettings cache keys,
+  the `wait_for_evaluation` / `evaluate_sync` deterministic test seams with no sleeps, and the deferred draft proxy
+  preview (no proxy path; save writes the raw active composite). `TASK_STATE.md` records WP5 completion with the
+  worker, cache, lazy Switch, mute, teardown guard (`compositor_leak_guard` / `assert_compositor_clean`),
+  cooperative-cancellation and no-sleeps decisions. New pinned doc checks in `tests/test_compositor_docs.py`:
+  `test_wp5_docs_document_async_cache_switch_mute_and_no_proxy` and
+  `test_wp5_task_state_log_and_verification_command`.
+
+### Verification (WP5-7 / WP5 exit)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py \
+    tests/test_compositor_window.py tests/test_compositor_typed.py tests/test_compositor.py \
+    tests/test_compositor_alpha.py tests/test_compositor_colour.py tests/test_compositor_domain.py \
+    tests/test_compositor_docs.py tests/test_final_render.py
+# 570 passed, 6 skipped (6 optional OpenEXR checks)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py \
+    tests/test_compositor.py tests/test_compositor_typed.py tests/test_compositor_window.py
+# passed
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP5 exit criteria verified: window-owned worker pool and deterministic test seams deliver off-GUI-thread snapshot
+evaluation with generation/source-token discard, cooperative cancellation, teardown guard cleanup, session cache
+reuse/invalidation and bounded memory, parameter-aware lazy Switch validation/evaluation, and muted bypass/warning
+semantics with raw-composite output and no proxy path. WP5 is complete.
