@@ -1,17 +1,23 @@
-"""Effect fragments: strict schema, validation, extraction, application and document undo (WP6-4)."""
+"""Effect fragments: schema, validation, extract/apply, built-ins and files (WP6-4/WP6-5)."""
 
 from __future__ import annotations
 
+import builtins
 import copy
+import importlib.resources
+import json
+import os
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from fractalchemy.compositor import (CompositorDocument, CompositorGraph, EffectFragment, GraphNode, Link,
-                                     apply_effect_to_graph, evaluate_job, extract_effect,
+from fractalchemy.compositor import (NODE_KINDS, CompositorDocument, CompositorGraph, EffectFragment, GraphNode,
+                                     Link, apply_effect_to_graph, builtin_effects, ensure_effect_extension,
+                                     evaluate_job, extract_effect, load_effect_file, save_effect_file,
                                      sockets_compatible)
 from fractalchemy.compositor.effects import (EFFECT_FORMAT, EFFECT_FORMAT_VERSION, VIRTUAL_INPUT_ID,
-                                             VIRTUAL_OUTPUT_ID)
+                                             VIRTUAL_OUTPUT_ID, _load_builtin_directory)
 
 
 def valid_fragment_dict() -> dict:
@@ -603,3 +609,249 @@ def test_effect_apply_preserves_muted_and_utility_nodes():
     viewer = graph.viewer_node()
     assert result.images[viewer.id] is not None
     assert result.images[viewer.id].shape == (3, 4, 4)
+
+
+
+# --- WP6-5: built-in effects, package loader and effect files ----------------------------------------------------
+def _real_effect_nodes(fragment: EffectFragment):
+    return [node for node in fragment.nodes if node.kind not in ("__effect_input__", "__effect_output__")]
+
+
+def test_builtin_effects_are_deterministic_nonempty_and_fully_populated(monkeypatch, tmp_path):
+    first = builtin_effects()
+    assert len(first) >= 4
+    second = builtin_effects()
+    assert [f.name for f in first] == [f.name for f in second]
+    assert [f.title for f in first] == [f.title for f in second]
+    assert [f.description for f in first] == [f.description for f in second]
+    assert [f.to_dict() for f in first] == [f.to_dict() for f in second]
+
+    monkeypatch.chdir(tmp_path)
+    assert [f.to_dict() for f in builtin_effects()] == [f.to_dict() for f in first]
+
+    names = [fragment.name for fragment in first]
+    titles = [fragment.title for fragment in first]
+    assert all(isinstance(name, str) and name.strip() for name in names) and len(set(names)) == len(names)
+    assert all(isinstance(title, str) and title.strip() for title in titles)
+    assert all(isinstance(fragment.description, str) and fragment.description.strip() for fragment in first)
+    for fragment in first:
+        assert fragment.validate() == []
+        rebuilt = EffectFragment.from_dict(fragment.to_dict())
+        assert rebuilt.to_dict() == fragment.to_dict()
+        real_nodes = _real_effect_nodes(fragment)
+        assert real_nodes
+        for node in real_nodes:
+            assert node.kind in NODE_KINDS
+            assert node.kind not in ("input", "viewer", "__effect_input__", "__effect_output__")
+
+    mutated = builtin_effects()
+    target = mutated[0]
+    target.description = "changed"
+    target.title = "changed"
+    target.nodes[-1].x = 12345.0
+    for node in _real_effect_nodes(target):
+        node.params = {}
+    fresh = builtin_effects()
+    assert fresh[0].to_dict() == first[0].to_dict()
+
+    writes: list[tuple] = []
+    real_open = builtins.open
+    real_write_text = Path.write_text
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if any(flag in mode for flag in "wax+"):
+            writes.append((str(file), mode))
+        return real_open(file, mode, *args, **kwargs)
+
+    def guarded_write_text(self, *args, **kwargs):
+        writes.append((str(self), "write_text"))
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(Path, "write_text", guarded_write_text)
+    loaded = builtin_effects()
+    assert len(loaded) >= 4
+    assert writes == []
+
+
+def test_every_builtin_validates_and_applies_to_synthetic_wire_independently():
+    for fragment in builtin_effects():
+        graph = CompositorGraph.default()
+        source, viewer = graph.input_node(), graph.viewer_node()
+        original_nodes = set(graph.nodes)
+        inserted = apply_effect_to_graph(graph, fragment, graph.links[0])
+        assert inserted and all(node_id not in original_nodes for node_id in inserted)
+        assert graph.validate() == []
+        assert len(graph.nodes) == len(original_nodes) + len(inserted)
+        assert not any(link.source == source.id and link.target == viewer.id for link in graph.links)
+        assert any(link.source == source.id and link.target == inserted[0] for link in graph.links)
+        assert any(link.source == inserted[-1] and link.target == viewer.id for link in graph.links)
+        for link in graph.links:
+            out_socket = graph.output_socket(link.source, link.source_socket)
+            in_socket = graph.input_socket(link.target, link.target_socket)
+            assert out_socket is not None and in_socket is not None
+            assert sockets_compatible(out_socket.type, in_socket.type)
+        assert fragment.title and fragment.description
+
+        other_link = next(link for link in graph.links
+                          if link.target == viewer.id and link.source == inserted[-1])
+        second_inserted = apply_effect_to_graph(graph, fragment, other_link)
+        assert graph.validate() == []
+        assert len(second_inserted) == len(inserted)
+        assert not set(second_inserted) & set(inserted)
+        assert graph.nodes[second_inserted[0]].params is not graph.nodes[inserted[0]].params
+
+        first_params = copy.deepcopy(graph.nodes[inserted[0]].params)
+        graph.nodes[second_inserted[0]].params.clear()
+        assert graph.nodes[inserted[0]].params == first_params
+        assert _real_effect_nodes(fragment)[0].params == first_params
+
+
+def test_builtin_loader_reads_package_data_not_cwd_and_corrupt_directory_fails_loudly(monkeypatch, tmp_path):
+    expected = [fragment.to_dict() for fragment in builtin_effects()]
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    assert [fragment.to_dict() for fragment in builtin_effects()] == expected
+    monkeypatch.chdir(tmp_path)
+    assert [fragment.to_dict() for fragment in builtin_effects()] == expected
+
+    package_files = importlib.resources.files("fractalchemy.compositor").joinpath("builtin_effects")
+    package_names = sorted(entry.name for entry in package_files.iterdir()
+                           if entry.name.endswith(".fxe.json"))
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError):
+        _load_builtin_directory(empty)
+    with pytest.raises(OSError):
+        _load_builtin_directory(tmp_path / "missing-dir")
+
+    corrupt_payloads = {
+        "invalid-json": "{not json",
+        "wrong-version": json.dumps({**valid_fragment_dict(), "version": 2}),
+        "wrong-format": json.dumps({**valid_fragment_dict(), "format": "other-format"}),
+    }
+    protected = valid_fragment_dict()
+    protected["nodes"][1] = {"id": "exposure-10", "kind": "input", "x": 100.0, "y": 20.0, "params": {},
+                             "title": "Input", "muted": False}
+    corrupt_payloads["protected-input"] = json.dumps(protected)
+    for case, payload in corrupt_payloads.items():
+        directory = tmp_path / case
+        directory.mkdir()
+        file_name = f"{case}.fxe.json"
+        (directory / file_name).write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError) as error:
+            _load_builtin_directory(directory)
+        assert file_name in str(error.value)
+
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    for name in package_names:
+        source_file = package_files.joinpath(name)
+        (copies / name).write_bytes(source_file.read_bytes())
+    before_files = sorted(path.name for path in copies.iterdir())
+    loaded = _load_builtin_directory(copies)
+    assert [fragment.to_dict() for fragment in loaded] == expected
+    assert sorted(path.name for path in copies.iterdir()) == before_files
+    assert [path.name for path in sorted(copies.glob("*.fxe.json"))] == package_names
+
+
+def test_effect_file_load_save_roundtrip_extension_and_strict_validation(monkeypatch, tmp_path):
+    fragment = EffectFragment.from_dict(valid_fragment_dict())
+    assert ensure_effect_extension("chain") == Path("chain.fxe.json")
+    assert ensure_effect_extension("chain.json") == Path("chain.json.fxe.json")
+    assert ensure_effect_extension("chain.fxe.json") == Path("chain.fxe.json")
+    assert ensure_effect_extension(Path("dir") / "chain") == Path("dir") / "chain.fxe.json"
+    assert ensure_effect_extension(Path("dir") / "chain.fxe.json") == Path("dir") / "chain.fxe.json"
+    assert ensure_effect_extension("chain.FXE.JSON") == Path("chain.FXE.JSON.fxe.json")
+
+    target = tmp_path / "saved.fxe.json"
+    save_effect_file(target, fragment)
+    raw = target.read_bytes()
+    assert not raw.endswith(b"\n")
+    assert raw == json.dumps(fragment.to_dict(), sort_keys=True, ensure_ascii=True,
+                             separators=(",", ":")).encode("utf-8")
+    loaded = load_effect_file(target)
+    assert loaded.to_dict() == fragment.to_dict()
+    assert loaded.to_dict() == valid_fragment_dict()
+    second = tmp_path / "saved-again.fxe.json"
+    save_effect_file(second, fragment)
+    assert second.read_bytes() == raw
+
+    missing = tmp_path / "missing.fxe.json"
+    with pytest.raises(FileNotFoundError):
+        load_effect_file(missing)
+    directory = tmp_path / "a-directory"
+    directory.mkdir()
+    with pytest.raises(OSError):
+        load_effect_file(directory)
+
+    invalid_cases: dict[str, str] = {
+        "malformed-json": "{broken",
+        "unknown-version": json.dumps({**valid_fragment_dict(), "version": 7}),
+        "unknown-format": json.dumps({**valid_fragment_dict(), "format": "unknown"}),
+    }
+    unknown_kind = valid_fragment_dict()
+    unknown_kind["nodes"][1]["kind"] = "not-a-kind"
+    invalid_cases["unknown-kind"] = json.dumps(unknown_kind)
+    protected_input = valid_fragment_dict()
+    protected_input["nodes"][1] = {"id": "exposure-10", "kind": "input", "x": 100.0, "y": 20.0, "params": {},
+                                   "title": "", "muted": False}
+    invalid_cases["protected-input"] = json.dumps(protected_input)
+    protected_viewer = valid_fragment_dict()
+    protected_viewer["nodes"][1] = {"id": "exposure-10", "kind": "viewer", "x": 100.0, "y": 20.0, "params": {},
+                                    "title": "", "muted": False}
+    invalid_cases["protected-viewer"] = json.dumps(protected_viewer)
+    bad_boundary = valid_fragment_dict()
+    bad_boundary["nodes"] = [node for node in bad_boundary["nodes"] if node["id"] != VIRTUAL_OUTPUT_ID]
+    bad_boundary["links"] = [link for link in bad_boundary["links"] if link["target"] != VIRTUAL_OUTPUT_ID]
+    invalid_cases["bad-boundary"] = json.dumps(bad_boundary)
+    missing_input = valid_fragment_dict()
+    missing_input["nodes"] = [node for node in missing_input["nodes"] if node["id"] != VIRTUAL_INPUT_ID]
+    missing_input["links"] = [link for link in missing_input["links"] if link["source"] != VIRTUAL_INPUT_ID]
+    invalid_cases["missing-virtual-input"] = json.dumps(missing_input)
+    missing_output = valid_fragment_dict()
+    missing_output["nodes"] = [node for node in missing_output["nodes"] if node["id"] != VIRTUAL_OUTPUT_ID]
+    missing_output["links"] = [link for link in missing_output["links"] if link["target"] != VIRTUAL_OUTPUT_ID]
+    invalid_cases["missing-virtual-output"] = json.dumps(missing_output)
+    for case, payload in invalid_cases.items():
+        bad_path = tmp_path / f"{case}.fxe.json"
+        bad_path.write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError) as error:
+            load_effect_file(bad_path)
+        assert str(bad_path) in str(error.value)
+
+    existing = tmp_path / "existing.fxe.json"
+    existing.write_bytes(b"original-bytes")
+    invalid_fragment = _invalid_fragment_object("disconnected")
+    with pytest.raises(ValueError):
+        save_effect_file(existing, invalid_fragment)
+    assert existing.read_bytes() == b"original-bytes"
+
+    real_replace = os.replace
+
+    def failing_replace(source, destination):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("fractalchemy.compositor.effects.os.replace", failing_replace)
+    with pytest.raises(OSError):
+        save_effect_file(existing, fragment)
+    assert existing.read_bytes() == b"original-bytes"
+    assert not [path for path in tmp_path.iterdir() if path.name.startswith(f".{existing.name}.")]
+    monkeypatch.setattr("fractalchemy.compositor.effects.os.replace", real_replace)
+
+
+def test_builtin_effect_metadata_available_for_docs_sync():
+    fragments = builtin_effects()
+    assert len(fragments) >= 4
+    names = [fragment.name for fragment in fragments]
+    titles = [fragment.title for fragment in fragments]
+    assert len(set(names)) == len(names)
+    assert len(set(titles)) == len(titles)
+    placeholders = {"", "todo", "tbd", "placeholder", "description", "test", "none"}
+    for fragment in fragments:
+        assert fragment.name and fragment.title
+        assert fragment.description and fragment.description.strip().lower() not in placeholders
+        assert len(fragment.description.strip()) >= 16
+        assert EffectFragment.from_dict(fragment.to_dict()).to_dict() == fragment.to_dict()

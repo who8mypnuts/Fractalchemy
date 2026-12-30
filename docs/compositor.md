@@ -558,6 +558,36 @@ persists it only through the normal per-source graph store; presets and the pres
 not a sidecar of a rendered image and does not count as "saving" in the File sense; undo history is not stored,
 and the session evaluation cache is never persisted (no QSettings cache keys).
 
+Effect fragments (`.fxe.json`) are reusable node snippets with exact schema keys `format` / `version` / `name` /
+`title` / `description` / `nodes` / `links`: `format` is `"fractalchemy-compositor-effect"`, `version` is integer
+`1`, nodes use the v3 node keys plus two fixed virtual boundary nodes — `__input__` kind `__effect_input__` (one
+image output `output`, title `Input`, empty params) and `__output__` kind `__effect_output__` (one image input
+`input`, title `Output`, empty params). Validation requires exactly one of each virtual boundary, at least one real
+non-Input/Viewer node with a known removable kind, unique ids, complete strictly typed parameters, known compatible
+sockets, no cycles, one Image boundary link from the virtual input and one into the virtual output, and every real
+node on a path from the virtual input or a source generator to the virtual output; muted nodes and scalar utility
+chains are allowed. `extract_effect` copies the selected induced subgraph (preserving internal links, params, titles
+and mute state, translating real positions to min `0,0`), requires exactly one external incoming and one external
+outgoing boundary link, and defaults `title` to `name` and `description` to `""`. `apply_effect_to_graph` validates
+the fragment and the live Image link before mutating anything, clones real nodes with fresh ids and deep-copied
+params/titles/mute state relative to the target, rewires the selected link through the fragment, and returns the
+inserted ids in fragment order; `CompositorDocument.apply_effect` performs it as one undo step. `load_effect_file` /
+`save_effect_file` read and atomically write canonical UTF-8 JSON (`sort_keys=True, ensure_ascii=True, compact
+separators`, no trailing newline), and `ensure_effect_extension` appends `.fxe.json` unless the name already ends
+with it (case-sensitive). Built-in effects are package data under `fractalchemy/compositor/builtin_effects/`, loaded
+in sorted file-name order with `importlib.resources` (never from the working directory and never writing files):
+
+| Name / title | Description |
+|---|---|
+| Black & White | Desaturates to Rec. 709 luma and adds a gentle contrast boost. |
+| Crisp Detail | Sharpens fine edges and tightens the black and white points. |
+| Soft Bloom | Adds a restrained highlight glow softened with light diffusion. |
+| Warm Film Grade | Warms the white balance and lifts saturation with mild contrast. |
+
+`builtin_effects()` returns fresh validated copies each call; `_load_builtin_directory` reads every `*.fxe.json` in
+a directory sorted and fails loudly with `ValueError` naming the offending file on malformed JSON/schema/validation,
+or on an empty directory (missing/read errors propagate). Loading never writes files.
+
 ## Integration
 
 * The main window owns `self.compositor = CompositorWindow(self, settings)` (eagerly, like the render window) and hides
@@ -588,6 +618,8 @@ fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 ├── graph.py                     GraphNode, typed Link, CompositorGraph, socket compatibility
 ├── evaluate.py                  GraphEvaluator, evaluate, evaluate_all, to_display_uint16, recipe
 ├── document.py                  CompositorDocument — edits, gesture undo, listeners
+├── effects.py                   EffectFragment, extract/apply effect, built-in effects and effect files
+├── builtin_effects/             packaged `*.fxe.json` built-in effects
 └── io.py                        to/from dict, per-source graphs, presets and the display-transform setting
 
 fractalchemy/ui/compositor/      the Qt window
@@ -608,6 +640,7 @@ tests/test_compositor_window.py  the window, the canvas, the panels and the rend
 tests/test_compositor_docs.py    the WP1–WP5 documentation checks (linear EXR / display wording, alpha contract, domains, WP4 migration notes, WP5 async/cache/switch/mute)
 tests/test_compositor_domain.py  raster-domain policies and explicit-dimension coverage
 tests/test_compositor_async.py   the snapshot job, cache, lazy Switch, mute evaluation and window worker/cache seams
+tests/test_compositor_effects.py effect fragment schema, validation, extraction, application and built-in/file loaders
 ```
 
 The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the

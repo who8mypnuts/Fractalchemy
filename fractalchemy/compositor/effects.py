@@ -9,8 +9,13 @@ place of a single image link.
 from __future__ import annotations
 
 import copy
+import importlib.resources
+import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable
 
 from .graph import GraphNode, Link, _strict_node, sockets_compatible
@@ -459,6 +464,98 @@ def apply_effect_to_graph(graph, fragment: EffectFragment, link: Link) -> list[s
     return ordered_ids
 
 
+def _load_builtin_directory(directory) -> tuple[EffectFragment, ...]:
+    """Load every `*.fxe.json` in `directory` in sorted file-name order, failing loudly on corruption."""
+    entries = sorted(
+        ((entry.name, entry) for entry in directory.iterdir()
+         if getattr(entry, "name", "").endswith(EFFECT_EXTENSION) and entry.is_file()),
+        key=lambda item: item[0],
+    )
+    if not entries:
+        raise ValueError(f"no effect files (*.fxe.json) found in {directory}")
+    fragments: list[EffectFragment] = []
+    for name, entry in entries:
+        try:
+            text = entry.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid effect file {name}: not valid UTF-8: {exc}") from exc
+        if isinstance(text, bytes):
+            try:
+                text = text.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Invalid effect file {name}: not valid UTF-8: {exc}") from exc
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid effect JSON in {name}: {exc}") from exc
+        try:
+            fragment = EffectFragment.from_dict(data)
+        except ValueError as exc:
+            raise ValueError(f"Invalid effect fragment in {name}: {exc}") from exc
+        problems = fragment.validate()
+        if problems:
+            raise ValueError(f"Invalid effect fragment in {name}: {'; '.join(problems)}")
+        fragments.append(fragment)
+    return tuple(fragments)
+
+
+def builtin_effects() -> tuple[EffectFragment, ...]:
+    """Fresh copies of every built-in effect shipped in package data, in sorted file-name order."""
+    directory = importlib.resources.files("fractalchemy.compositor").joinpath("builtin_effects")
+    return _load_builtin_directory(directory)
+
+
+def load_effect_file(path: str | Path) -> EffectFragment:
+    """Read and strictly validate one effect JSON file; IO errors propagate as OSError."""
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid effect file {p}: not valid UTF-8: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid effect JSON in {p}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid effect file {p}: expected a JSON object")
+    try:
+        return EffectFragment.from_dict(data)
+    except ValueError as exc:
+        raise ValueError(f"Invalid effect file {p}: {exc}") from exc
+
+
+def save_effect_file(path: str | Path, fragment: EffectFragment) -> None:
+    """Validate `fragment` and write canonical UTF-8 JSON atomically to exactly `path`."""
+    if not isinstance(fragment, EffectFragment):
+        raise ValueError("an EffectFragment is required")
+    problems = fragment.validate()
+    if problems:
+        raise ValueError("; ".join(problems))
+    p = Path(path)
+    payload = json.dumps(fragment.to_dict(), sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, p)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_effect_extension(path: str | Path) -> Path:
+    """Return `path` unchanged if its name ends with `.fxe.json`; otherwise append the extension."""
+    p = Path(path)
+    if p.name.endswith(EFFECT_EXTENSION):
+        return p
+    return p.with_name(p.name + EFFECT_EXTENSION)
+
+
 __all__ = [
     "EFFECT_FORMAT",
     "EFFECT_FORMAT_VERSION",
@@ -470,4 +567,8 @@ __all__ = [
     "EffectFragment",
     "extract_effect",
     "apply_effect_to_graph",
+    "builtin_effects",
+    "load_effect_file",
+    "save_effect_file",
+    "ensure_effect_extension",
 ]
