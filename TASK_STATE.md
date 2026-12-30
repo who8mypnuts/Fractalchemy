@@ -2085,3 +2085,56 @@ metadata, params, counter and links; tolerant reader loads v1/v2 fixtures, accep
 precedence and skips malformed entries; strict reader accepts valid dict/JSON and rejects each malformed shape
 with `ValueError` without partial results; document undo/redo/replace and QSettings/presets stay tolerant and
 never call the strict reader. WP6-1 is complete.
+
+* **WP6-2 (`d983bd1`) — embed machine-readable graph JSON in PNG, EXR and SVG and read it back** — the shared
+  `SaveOptions.graph_json` field is now forwarded by `save_image`/`save_linear_image` and the compositor save path:
+  PNG writes an additional `tEXt` chunk keyed `fractalchemy_graph` (`png_tiff.GRAPH_KEY`, ASCII, via optional
+  `png_bytes`/`write_png` argument) alongside the unchanged recipe chunk; OpenEXR writes the `fractalchemy:graph`
+  attribute alongside recipe attributes; SVG appends an exact second comment
+  `<!--fractalchemy_graph\n{svg_json}\n-->` immediately after the recipe comment, with every ASCII hyphen in
+  `svg_json` escaped as `\u002d` so XML comments never contain `--`. Empty `graph_json` produces byte-identical
+  PNG/EXR/SVG output with no graph metadata, and recipe-only formats (TIFF/JPEG/WebP/AVIF/HEIF/JXL/BMP) never carry
+  or parse a graph. `render/output.py::read_embedded_graph_json` extracts the raw metadata string whenever present
+  (including malformed JSON) or `None` for absent/unsupported formats without touching recipe readers;
+  `compositor/io.py::read_embedded_graph` strictly parses via `parse_graph_strict`, requires `validate() == []`, and
+  returns `(graph, None)` or `(None, error_text)` without raising or falling back to recipe metadata (absent and
+  unsupported messages contain "no embedded graph"/"unsupported" plus format details). `save_composite` gained the
+  additive keyword `*, graph_json=""` and embeds it on both LDR and linear paths; `window._write` forwards
+  `graph_json=json.dumps(document.graph.to_dict(), sort_keys=True, ensure_ascii=True)` alongside the six positional
+  arguments, and existing window save tests now accept keyword forwarding. `docs/compositor.md` documents the
+  metadata matrix, escaping, reader contract and unchanged recipe/absent behavior.
+
+  New WP6-2 tests: in `tests/test_final_render.py`
+  `test_save_options_graph_json_default_forwarding_replace`,
+  `test_embedded_graph_matrix_png_exr_svg_roundtrip_unicode`,
+  `test_embedded_graph_absent_no_byte_change_and_reader_none`,
+  `test_read_embedded_parameters_first_comment_behaviour_unchanged` and
+  `test_graph_json_title_with_xml_comment_double_hyphen_roundtrips`; in new `tests/test_compositor_io.py`
+  `test_recipe_only_formats_return_none_and_keep_recipe` and
+  `test_malformed_embedded_graph_json_rejected_by_strict_parser`; in `tests/test_compositor_window.py`
+  `test_save_composite_embeds_graph_json_for_compositor_saves`.
+
+### Verification (WP6-2)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_io.py tests/test_final_render.py \
+    tests/test_compositor_window.py -k "graph_json or embedded_graph or recipe_only or malformed_embedded or first_comment or save_options_graph_json or save_composite_embeds"
+# 9 passed, 162 deselected
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py
+# 587 passed, 6 skipped (6 optional OpenEXR checks)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_format_entries.py
+# 9 passed
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` context/audit (`build_project_context` and `audit_code_quality` over the workspace): T-001 security
+(0 secrets) and T-002 architectural boundaries clean; only pre-existing missing-docstring/test-style smells reported
+(e.g. existing `compositor/io.py::_write_store`) plus new tests' long-test/style smells; no new contract violations
+or hallucinated interfaces. WP6-2 exit criteria verified: graph JSON round-trips in PNG/EXR/SVG including unicode
+and `"--"` titles with valid XML, recipes remain readable and first-comment-only, absent graph_json leaves bytes
+unchanged and readers return None/no-graph error, recipe-only formats return None/unsupported without parsing
+recipe as graph, malformed present metadata is returned raw and rejected by the strict parser and compositor
+reader without exceptions, and direct/window compositor saves embed the exact canonical graph JSON keyword. WP6-2
+is complete.
