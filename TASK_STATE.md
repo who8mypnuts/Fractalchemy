@@ -2292,3 +2292,53 @@ resources independent of cwd, validate, apply independently and return fresh obj
 loading fails loudly naming corrupt/empty cases; `load_effect_file`/`save_effect_file` round-trip canonical
 deterministic bytes and reject invalid input before touching existing targets, with atomic-replace failures cleaning
 up temp files; extension handling is exact and case-sensitive. WP6-5 is complete.
+
+* **WP6-6 (`5245b92`) — add apply-effect and import-effect UI actions (no save selection yet)** —
+  `GraphCanvas` now exposes `selected_link` and `select_link(link) -> bool`: unknown links return False without
+  touching selection, valid links clear node selection and emit `selection_changed(None)` once only when the
+  selection actually changed; node selection clears the selected wire and `clear_selection` covers both;
+  link/context deletion clears or restores selection around the document edit, and Ctrl+right-drag cut clears a
+  selected wire before removing links so menu enablement refreshes. `CompositorWindow` adds `effects_menu` with one
+  action per built-in in `builtin_effects()` order (text = fragment `title`, `data()` = fragment `name`), a
+  separator, and `import_effect_action` ("Import Effect…"); built-ins and import are enabled iff
+  `canvas.selected_link is not None` and refresh on selection/document changes. The canvas context menu adds an
+  `Effects` submenu with the same built-ins, separator, and `Import Effect…` under the same enabled rule while
+  retaining node/link actions; no Save Selection as Effect action exists until WP7-8. `apply_effect_fragment(fragment)`
+  returns None with status `"Select a wire to apply an effect"` when no wire is selected; otherwise it calls
+  `document.apply_effect(link, fragment)` (core validation before mutation), selects inserted ids via
+  `canvas.set_selection(inserted)` with the primary last, sets status starting `"Applied"`, returns inserted ids,
+  and lets the existing document listener persist/re-evaluate. Core `ValueError` errors warn once with the reason,
+  put the reason in status, and leave graph, undo/redo, counter, selection/link, QSettings and evaluation untouched.
+  `Import Effect…` opens `QFileDialog.getOpenFileName` with `Effect files (*.fxe.json)`, loads via
+  `load_effect_file`, applies through the same path, is silent on cancel, and warns once on load/apply errors with
+  state unchanged. `docs/compositor.md` documents the Effects menu, context submenu, enabled rule, apply/import
+  behavior, error/cancel semantics and deferred Save Selection as Effect.
+
+  New WP6-6 tests in `tests/test_compositor_window.py`:
+  `test_selected_link_accessor_select_link_and_context_menu_effect_actions`,
+  `test_apply_builtin_effect_to_selected_wire_one_undo_persist_selects_and_evaluates`,
+  `test_apply_imported_effect_valid_and_invalid_cancel`,
+  `test_apply_effect_without_wire_and_disabled_actions_noop` and
+  `test_apply_effect_core_error_before_mutation_reports_status` (parameterized: scalar-boundary link and cyclic
+  fragment).
+
+### Verification (WP6-6)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_window.py tests/test_compositor_effects.py
+# 172 passed, 1 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py
+# 679 passed, 6 skipped (6 optional OpenEXR checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` context/audit (`build_project_context` and `audit_code_quality` over the workspace): T-001 security
+(0 secrets) and T-002 architectural boundaries clean; only pre-existing missing-docstring/test-style/complexity smells
+reported, with no new contract violations or hallucinated interfaces. WP6-6 exit criteria verified: wire selection,
+window menu and context submenu actions/order/text/data/enablement work with no save-selection action; applying a
+built-in or imported effect splices fresh nodes in one undo step, selects inserted nodes with primary last,
+persists and re-evaluates; malformed/unknown-kind/scalar/cyclic/incompatible errors warn once with reason and leave
+graph, undo/redo, counter, selection/link, QSettings and job count unchanged; dialog cancel is silent; Input→Viewer
+is a valid protected apply target; existing canvas cut/rewire/context tests remain green. WP6-6 is complete.
