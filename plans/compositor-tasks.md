@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1, WP5-2, WP5-3 and WP5-4 are complete, tested and pushed on branch `compositor`; WP5-5 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1, WP5-2, WP5-3, WP5-4 and WP5-5 are complete, tested and pushed on branch `compositor`; WP5-6 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -45,7 +45,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP5-2 — implement the bounded session cache with upstream fingerprints | Completed | `86c3fd9` |
 | WP5-3 — parameter-aware lazy Switch evaluation and validation | Completed | `6d0fb22` |
 | WP5-4 — add GraphNode.muted bypass semantics and persistence | Completed | `0806447` |
-| Remaining tasks (WP5-5 onward) | Pending | — |
+| WP5-5 — run evaluation on a window-owned Qt worker with generation tokens | Completed | `dbdad00` |
+| Remaining tasks (WP5-6 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).

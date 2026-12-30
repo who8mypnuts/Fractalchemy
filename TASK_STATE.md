@@ -1624,7 +1624,7 @@ and limitation, and each intentional appearance change is stated once with cross
 
 Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
 
-## Compositor WP5 — asynchronous, incremental evaluation (WP5-4 complete)
+## Compositor WP5 — asynchronous, incremental evaluation (WP5-5 complete)
 
 * **WP5-1 (`36eb5f5`) — core snapshot evaluation job, cancellation and result model** —
   `fractalchemy/compositor/evaluate.py` adds `EVALUATION_VERSION = 1`, `EvaluationResult` (dataclass fields
@@ -1873,4 +1873,64 @@ warning behaviour, disconnected strict raise vs isolated default/warning (valida
 and unmute recomputation, schema-v2 serialisation omission/loading, QSettings graph/preset persistence, document
 undo/redo/no-op/protected semantics and copy preservation. WP5-4 is complete.
 
-Next task: **WP5-5** — run evaluation on a window-owned Qt worker with generation tokens.
+* **WP5-5 (`dbdad00`) — window-owned Qt worker with generation tokens** —
+  new `fractalchemy/ui/compositor/worker.py` provides the widget-free `EvaluationJob(QRunnable)` /
+  `EvaluationSignals(QObject)` plumbing: the job calls the injected runner off the GUI thread with plain
+  graph/image/source-path/frame/cache/cancel/source-token arguments and reports an `EvaluationResult` (or an
+  error-wrapped result carrying one `kind="evaluation"` diagnostic) through a signal bridge.
+  `fractalchemy/ui/compositor/window.py` now owns `_timer` (single-shot, `config.COMPOSITOR_EVAL_MS`),
+  `_worker_pool` (single-thread `QThreadPool`, never `QThreadPool.globalInstance()`), monotonic
+  `_evaluation_generation`, `_source_token` / `cache` placeholders for WP5-6 and `_job_runner` defaulting to
+  `evaluate_job`. `_schedule_evaluation()` advances the generation; `_start_job()` snapshots the graph and submits
+  the job; `_apply_result(result, token)` ignores stale/closing tokens and only the newest result updates
+  `_composites`, viewer QImages, `composite`, facts, diagnostics, status and actions. Worker exceptions surface as
+  error diagnostics without crashing. `hideEvent` / `closeEvent` call idempotent `_cleanup_evaluation()`: stop the
+  timer, advance/cancel the generation, wait for the owned pool and release the cache reference; `save_state()`
+  still runs and a parented window hides. `wait_for_evaluation(timeout=5.0)` / `evaluate_sync()` remain the
+  deterministic test seams. `tests/conftest.py` adds `assert_compositor_clean`, `CompositorLeakGuard`,
+  `compositor_leak_guard` and `compositor_window` fixtures (private QSettings, register + teardown hide/close +
+  clean assertion, no duplicated offscreen setup). `docs/compositor.md` documents the worker model, generation /
+  stale-token discard, error diagnostics, cleanup and the no-sleep test seams.
+
+  Pinned-test updates: every `_evaluate_now` call site in `tests/test_compositor_window.py` (helper plus 39 call
+  sites) is replaced by `assert window.wait_for_evaluation()` / `assert reopened.wait_for_evaluation()` and the
+  helper is removed; one display-transform test now patches `window_module.evaluate_job` instead of the removed
+  `evaluate_all` re-export. New WP5-5 tests in `tests/test_compositor_async.py`:
+  `test_worker_pool_is_window_owned_single_thread_and_not_global`,
+  `test_slow_job_does_not_block_event_loop_and_newest_result_wins`,
+  `test_stale_token_results_are_ignored_directly`,
+  `test_stale_token_results_are_ignored_end_to_end` (parameterised over `edit_param`, `set_frame`,
+  `open_with_path`, `_load_preset`, `reset_to_default`, `undo`, `redo`),
+  `test_generation_advance_sets_cancel_and_cancelled_job_does_not_apply`,
+  `test_job_errors_surface_as_diagnostics_and_do_not_crash_window`,
+  `test_worker_executes_job_off_gui_thread_and_touches_no_widgets` (including a source scan of `worker.py`),
+  `test_deterministic_seam_updates_all_pinned_callers_without_sleep`,
+  `test_hide_parented_window_cleans_timers_workers_cache`,
+  `test_close_then_reopen_no_pool_or_timer_leak_under_guard`,
+  `test_debounce_coalesces_rapid_triggers` and `test_legacy_window_behaviour_through_new_seam`.
+
+### Verification (WP5-5)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py \
+    tests/test_compositor_typed.py tests/test_compositor_domain.py tests/test_compositor.py \
+    tests/test_compositor_window.py
+# 301 passed, 1 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py
+# 557 passed, 7 skipped (6 optional OpenEXR checks + 1 no-OpenGL check)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` audit (`audit_code_quality`, architecture): `worker.py` reports only one missing-`__init__`-docstring
+smell; `window.py`, `conftest.py` and the two test modules report only pre-existing / test-style missing-docstring
+and excessive-line smells, with T-001/T-002/T-003 clean everywhere. WP5-5 exit criteria verified: window-owned
+single-thread pool (not global), debounce coalescing, slow job does not block the event loop, newest result wins,
+stale tokens ignored directly and end-to-end for every pinned trigger, generation advance sets cancellation and
+cancelled jobs never apply, worker errors become diagnostics without crashing, the job and processors run off the
+GUI thread, `worker.py` contains no widget / timer / global-pool references, parented hide and top-level close clean
+timers / workers / cache idempotently, and all legacy window behaviour passes through the deterministic seams
+without sleeps. WP5-5 is complete.
+
+Next task: **WP5-6** — wire session cache lifecycle and invalidation into the window.
