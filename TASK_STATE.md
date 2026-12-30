@@ -2246,3 +2246,49 @@ rejects zero/multiple boundaries or disconnected/protected/unknown selections; a
 deep-copies mutable fields, rewires the original link and leaves graph/counter/history untouched on every invalid
 link or fragment; one document undo step restores the exact pre-apply graph and redo restores the result; muted
 and scalar utility chains validate and evaluate through `evaluate_job`. WP6-4 is complete.
+
+* **WP6-5 (`3a32c90`) — add built-in effects package data and loader** —
+  added four packaged effect files under `fractalchemy/compositor/builtin_effects/`
+  (`black-and-white.fxe.json`, `crisp-detail.fxe.json`, `soft-bloom.fxe.json`, `warm-film-grade.fxe.json`),
+  each validated through `EffectFragment` with nonempty unique names/titles/descriptions and real removable nodes
+  only (Black & White, Crisp Detail, Soft Bloom, Warm Film Grade). `effects.py` now exposes
+  `_load_builtin_directory(directory)` (reads every `*.fxe.json` in sorted file-name order via `iterdir`/
+  `read_text`, validates each with `EffectFragment.from_dict` plus `validate()`, raises `ValueError` naming the file
+  for malformed JSON/UTF-8/schema/validation and for empty directories, and lets missing/read errors propagate),
+  `builtin_effects()` (loads package data via
+  `importlib.resources.files("fractalchemy.compositor").joinpath("builtin_effects")`, fresh objects, no cwd
+  dependency, no writes), `load_effect_file(path)` (UTF-8 strict JSON then `EffectFragment.from_dict`; missing
+  path/directory IO errors propagate; parse/schema/validation errors raise `ValueError` naming the path),
+  `save_effect_file(path, fragment)` (validates first, canonical UTF-8 `sort_keys=True, ensure_ascii=True,
+  separators=(",", ":")` with no trailing newline, temp file in destination directory + fsync + `os.replace`,
+  cleanup on failure, exact path only) and `ensure_effect_extension(path)` (unchanged for case-sensitive
+  `.fxe.json`, else appends to the full name). `fractalchemy.compositor.__init__` exports `builtin_effects`,
+  `load_effect_file`, `save_effect_file` and `ensure_effect_extension`. `docs/compositor.md` documents the effect
+  fragment schema, extract/apply semantics, file API and the built-in ids/titles/descriptions (WP6-8 sync).
+
+  New WP6-5 tests in `tests/test_compositor_effects.py`:
+  `test_builtin_effects_are_deterministic_nonempty_and_fully_populated`,
+  `test_every_builtin_validates_and_applies_to_synthetic_wire_independently`,
+  `test_builtin_loader_reads_package_data_not_cwd_and_corrupt_directory_fails_loudly`,
+  `test_effect_file_load_save_roundtrip_extension_and_strict_validation` and
+  `test_builtin_effect_metadata_available_for_docs_sync`.
+
+### Verification (WP6-5)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_effects.py
+# 55 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py
+# 673 passed, 6 skipped (6 optional OpenEXR checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` context/audit (`build_project_context` and `audit_code_quality` over the workspace): T-001 security
+(0 secrets) and T-002 architectural boundaries clean; only pre-existing missing-docstring/test-style smells reported.
+WP6-5 exit criteria verified: at least four built-ins load deterministically in sorted file-name order from package
+resources independent of cwd, validate, apply independently and return fresh objects with no file writes; directory
+loading fails loudly naming corrupt/empty cases; `load_effect_file`/`save_effect_file` round-trip canonical
+deterministic bytes and reject invalid input before touching existing targets, with atomic-replace failures cleaning
+up temp files; extension handling is exact and case-sensitive. WP6-5 is complete.
