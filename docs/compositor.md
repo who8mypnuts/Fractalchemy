@@ -101,8 +101,9 @@ wired — `required_inputs(kind, params)` maps `switch` / `switch_data` to only 
 dangling links, no cycles — a cycle is refused at `connect` time), and a topological order for evaluation.
 Evaluation is **pull-based and memoised**: each node's outputs are computed once per pass, however many wires read
 them, and a split node therefore feeds two branches from one evaluation. Switch nodes pull and process only their
-selected branch, so wired unselected branches (even broken or unwired ones) stay idle and optional in validation. It runs on the GUI thread after a short
-debounce (`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output node. The toolbar carries a compact
+selected branch, so wired unselected branches (even broken or unwired ones) stay idle and optional in validation. The
+window runs each pass on a window-owned single-thread `QThreadPool` after a short debounce
+(`config.COMPOSITOR_EVAL_MS`); the linear result is cached per Output node. The toolbar carries a compact
 **Evaluation frame** control (`window.frame_spin`, 0–100000, default 0): the frame is session state (never persisted
 in QSettings), every evaluation pass carries it into the context (`window.frame` / `set_frame`), a different source
 path resets it to 0 before evaluating, and a same-path refresh keeps it; frame changes leave the graph and its undo
@@ -257,6 +258,18 @@ diagnostics in their own "Diagnostics" group, separate from the "Validation" gro
 node's diagnostics in Properties (WP4-3), so one failing branch never blanks unrelated viewers. Read Image load
 failures, domain/shape failures and processor failures all travel through the one shared `EvaluationDiagnostic`
 record.
+
+Window evaluation is asynchronous (WP5-5). `CompositorWindow` owns the debounce `_timer`, a single-thread
+`_worker_pool` (never `QThreadPool.globalInstance()`), a monotonic `_evaluation_generation` and a `_job_runner`
+callable that defaults to `evaluate_job` and is invoked off the GUI thread with a graph snapshot, the source array,
+source path, frame, cache, cancel callback and source token. Every evaluation request advances the generation, so an
+older running job is cancelled and `_apply_result(result, token)` ignores stale tokens without touching composites,
+facts, diagnostics or status. Worker exceptions become one error `EvaluationDiagnostic`
+(`kind="evaluation"`, message includes the exception) and never crash the window. `hideEvent` and `closeEvent` call
+the idempotent `_cleanup_evaluation()`: it stops the timer, advances/cancels the generation, waits for the owned pool
+and releases the cache reference. Tests use the deterministic `wait_for_evaluation(timeout=5.0)` / `evaluate_sync()`
+seams instead of sleeps; cancellation is cooperative and checked between nodes / input pulls, not inside C or SciPy
+calls.
 
 ## Image contract and alpha
 
@@ -523,12 +536,13 @@ fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 
 fractalchemy/ui/compositor/      the Qt window
 ├── __init__.py
-├── window.py                    CompositorWindow (toolbar, canvas, facts, properties, Add Viewer, saves)
+├── window.py                    CompositorWindow (toolbar, canvas, facts, properties, Add Viewer, saves, async worker seam)
 ├── add_menu.py                  AddNodeMenu — the searchable, category-aware add-node popup
 ├── canvas.py                    GraphCanvas — the painted graph, per-socket wiring and viewer images
 ├── nodes.py                     the painted node cells (typed ports, layout + hit testing)
 ├── panel.py                     FactsPanel and PropertiesPanel — source / composite facts and node editors
-└── save_dialog.py               CompositorSaveDialog and the writer wrapper
+├── save_dialog.py               CompositorSaveDialog and the writer wrapper
+└── worker.py                    EvaluationJob / EvaluationSignals — the widget-free window-owned job plumbing
 
 tests/test_compositor.py         the legacy single-image core
 tests/test_compositor_alpha.py   the shared premultiplied-alpha helpers (WP2 contract)
@@ -536,6 +550,8 @@ tests/test_compositor_colour.py  sRGB transfer, colour decoding, display-transfo
 tests/test_compositor_typed.py   typed sockets, multi-port nodes, several viewers, migration
 tests/test_compositor_window.py  the window, the canvas, the panels and the render-window buttons
 tests/test_compositor_docs.py    the WP1–WP4 documentation checks (linear EXR / display wording, alpha contract, domains, WP4 migration notes)
+tests/test_compositor_domain.py  raster-domain policies and explicit-dimension coverage
+tests/test_compositor_async.py   the snapshot job, cache, lazy Switch, mute evaluation and window worker seams
 ```
 
 The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the

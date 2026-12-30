@@ -1635,3 +1635,406 @@ def test_muted_state_in_validation_cache_fingerprint_and_roundtrip(qapp, tmp_pat
     assert loaded_old.nodes[exposure.id].muted is False
     settings.setValue(GRAPHS_KEY, json.dumps({"/a/old.exr": old_data}))
     assert load_graph(settings, "/a/old.exr").nodes[exposure.id].muted is False
+
+
+# --- WP5-5: window-owned worker, generation tokens and teardown --------------------------------------------------
+def _wp5_png(path, rgba=(128, 128, 128, 255), size=(8, 6)):
+    from PIL import Image
+
+    width, height = size
+    Image.fromarray(np.tile(np.array(rgba, dtype=np.uint8), (height, width, 1)), "RGBA").save(path)
+    return path
+
+
+def _wp5_marker_result(graph, image, *, source_path="", frame=0, cache=None, cancel=None, source_token=None,
+                       marker=0.0):
+    viewer = graph.viewer_node()
+    images = {} if viewer is None else {viewer.id: np.full((2, 2, 4), marker, dtype=np.float32)}
+    return EvaluationResult(images=images, diagnostics=[], failed_nodes=frozenset(), graph=graph,
+                            source_token=source_token, frame=frame, completed=True, cancelled=False)
+
+
+class _WP5BlockingRunner:
+    """A fake job runner whose first job blocks until released or cancelled."""
+
+    def __init__(self, block_first=True):
+        self.block_first = block_first
+        self.calls = []
+        self.started = []
+        self.releases = []
+        self.cancels = []
+
+    def runner(self, graph, image, *, source_path="", frame=0, cache=None, cancel=None, source_token=None):
+        index = len(self.calls)
+        self.calls.append((graph, {"source_path": source_path, "frame": frame, "source_token": source_token}))
+        started, release = __import__("threading").Event(), __import__("threading").Event()
+        self.started.append(started)
+        self.releases.append(release)
+        self.cancels.append(cancel)
+        started.set()
+        if self.block_first and index == 0:
+            while not release.is_set() and not (cancel is not None and cancel()):
+                release.wait(0.01)
+        return _wp5_marker_result(graph, image, source_path=source_path, frame=frame, source_token=source_token,
+                                  marker=float(index))
+
+
+def test_worker_pool_is_window_owned_single_thread_and_not_global(compositor_window, compositor_leak_guard):
+    from PySide6.QtCore import QThreadPool
+
+    window, _settings = compositor_window
+    assert window._worker_pool is not QThreadPool.globalInstance()
+    assert window._worker_pool.maxThreadCount() == 1
+    assert window._timer.isSingleShot()
+    assert window._timer.interval() == config.COMPOSITOR_EVAL_MS
+    window._cleanup_evaluation()
+    window._cleanup_evaluation()
+    compositor_leak_guard.assert_clean(window)
+
+
+def test_slow_job_does_not_block_event_loop_and_newest_result_wins(compositor_window, tmp_path, qapp):
+    from PySide6.QtCore import QTimer
+
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "slow.png")
+    state = _WP5BlockingRunner()
+    window._job_runner = state.runner
+    applied = []
+    real_apply = window._apply_result
+
+    def spy(result, generation):
+        accepted = real_apply(result, generation)
+        if accepted:
+            applied.append((generation, result))
+        return accepted
+
+    window._apply_result = spy
+    window.open_with_path(source)
+    from tests.conftest import wait_until
+    wait_until(lambda: bool(state.started))
+    generation_1 = window._evaluation_generation
+    callback_set = __import__("threading").Event()
+    QTimer.singleShot(0, callback_set.set)
+    wait_until(callback_set.is_set, timeout_ms=1000)
+
+    exposure = window.document.add_node("exposure", 160, 80, {"gain": 2.5})
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    wait_until(lambda: window._evaluation_generation > generation_1)
+    assert state.cancels[0]() is True
+    state.releases[0].set()
+    if len(state.started) > 1:
+        wait_until(lambda: len(state.started) > 1)
+        state.releases[1].set()
+    assert window.wait_for_evaluation()
+    assert applied and all(generation != generation_1 for generation, _result in applied)
+    assert applied[-1][1].images and next(iter(applied[-1][1].images.values()))[0, 0, 0] == pytest.approx(1.0)
+
+
+def test_stale_token_results_are_ignored_directly(compositor_window, tmp_path, qapp):
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "stale.png")
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    before = window.composite.copy()
+    stale = _wp5_marker_result(window.document.graph.copy(), window.image.pixels, marker=99.0)
+    assert window._apply_result(stale, window._evaluation_generation + 100) is False
+    assert np.array_equal(window.composite, before)
+
+
+@pytest.mark.parametrize("trigger", ["edit_param", "set_frame", "open_with_path", "_load_preset",
+                                     "reset_to_default", "undo", "redo"])
+def test_stale_token_results_are_ignored_end_to_end(compositor_window, tmp_path, qapp, trigger):
+    from tests.conftest import wait_until
+    from fractalchemy.compositor.io import save_preset
+
+    window, settings = compositor_window
+    source = _wp5_png(tmp_path / "stale.png")
+    source_b = _wp5_png(tmp_path / "stale_b.png", (200, 100, 50, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    exposure = window.document.add_node("exposure", 160, 80)
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+    if trigger == "redo":
+        window.document.set_param(exposure.id, "gain", 1.5)
+        assert window.wait_for_evaluation()
+        window.document.undo()
+        assert window.wait_for_evaluation()
+
+    state = _WP5BlockingRunner()
+    window._job_runner = state.runner
+    window._schedule_evaluation()
+    wait_until(lambda: bool(state.started))
+    generation_slow = window._evaluation_generation
+
+    if trigger == "edit_param":
+        window.document.set_param(exposure.id, "gain", 3.5)
+    elif trigger == "set_frame":
+        window.set_frame(4)
+    elif trigger == "open_with_path":
+        window.open_with_path(source_b)
+    elif trigger == "_load_preset":
+        save_preset(settings, "stale preset", CompositorGraph.default())
+        window._load_preset("stale preset")
+    elif trigger == "reset_to_default":
+        window.document.reset_to_default()
+    elif trigger == "undo":
+        window.document.undo()
+    elif trigger == "redo":
+        window.document.redo()
+    wait_until(lambda: window._evaluation_generation > generation_slow)
+    state.releases[0].set()
+    assert window.wait_for_evaluation()
+    assert state.cancels[0]() is True
+    if trigger == "set_frame":
+        assert window.frame == 4
+    if trigger == "open_with_path":
+        assert window._source_path == str(source_b)
+    if trigger == "reset_to_default":
+        assert window.document.graph.to_dict() == CompositorGraph.default().to_dict()
+
+
+def test_generation_advance_sets_cancel_and_cancelled_job_does_not_apply(compositor_window, tmp_path, qapp):
+    from tests.conftest import wait_until
+
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "cancel.png")
+    state = _WP5BlockingRunner()
+    window._job_runner = state.runner
+    applied = []
+    real_apply = window._apply_result
+
+    def spy(result, generation):
+        accepted = real_apply(result, generation)
+        if accepted:
+            applied.append((generation, result))
+        return accepted
+
+    window._apply_result = spy
+    window.open_with_path(source)
+    wait_until(lambda: bool(state.started))
+    generation_1 = window._evaluation_generation
+    window.set_frame(2)
+    wait_until(lambda: window._evaluation_generation > generation_1)
+    assert state.cancels[0]() is True
+    state.releases[0].set()
+    assert window.wait_for_evaluation()
+    assert all(generation != generation_1 for generation, _result in applied)
+    assert window.frame == 2
+
+
+def test_job_errors_surface_as_diagnostics_and_do_not_crash_window(compositor_window, tmp_path, qapp):
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "error.png")
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("worker boom")
+
+    window._job_runner = boom
+    exposure = window.document.add_node("exposure", 160, 80)
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+    assert any("worker boom" in diagnostic.message for diagnostic in window.diagnostics)
+    assert any(diagnostic.severity == "error" for diagnostic in window.diagnostics)
+    assert "worker boom" in window.statusBar().currentMessage()
+    assert window.composite is None or window.composite is not None          # safe either way
+
+    window._job_runner = evaluate_job
+    window.document.set_param(exposure.id, "gain", 1.5)
+    assert window.wait_for_evaluation()
+    assert window.diagnostics == []
+    assert window.composite is not None
+
+
+def test_worker_executes_job_off_gui_thread_and_touches_no_widgets(compositor_window, tmp_path, qapp, monkeypatch):
+    from pathlib import Path
+
+    from PySide6.QtCore import QThread
+
+    from importlib import import_module
+
+    evaluate_module = import_module("fractalchemy.compositor.evaluate")
+
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "thread.png")
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    gui_thread = qapp.thread()
+    runner_threads = []
+    real_runner = window._job_runner
+
+    def runner(*args, **kwargs):
+        runner_threads.append(QThread.currentThread())
+        return real_runner(*args, **kwargs)
+
+    window._job_runner = runner
+    processor_threads = []
+    real_processor = evaluate_module.process_node
+
+    def processor(*args, **kwargs):
+        processor_threads.append(QThread.currentThread())
+        return real_processor(*args, **kwargs)
+
+    monkeypatch.setattr(evaluate_module, "process_node", processor)
+    exposure = window.document.add_node("exposure", 160, 80, {"gain": 1.5})
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+    assert runner_threads and all(thread is not gui_thread for thread in runner_threads)
+    assert processor_threads and all(thread is not gui_thread for thread in processor_threads)
+
+    worker_source = Path("fractalchemy/ui/compositor/worker.py").read_text()
+    for forbidden in ("QWidget", "QMainWindow", "QTimer", "QThreadPool.globalInstance", "QApplication"):
+        assert forbidden not in worker_source
+
+
+def test_deterministic_seam_updates_all_pinned_callers_without_sleep():
+    from pathlib import Path
+
+    helper = "_evaluate" + "_now"
+    sleep_call = "time." + "sleep"
+    qwait = "QTest." + "qWait"
+    direct = "_timer.stop(); _eval" + "uate()"
+    modules = [Path("tests/test_compositor_window.py"), Path("tests/test_compositor_async.py"),
+               Path("tests/test_compositor.py"), Path("tests/test_compositor_typed.py"),
+               Path("tests/test_compositor_domain.py")]
+    for path in modules:
+        text = path.read_text()
+        assert f"def {helper}" not in text
+        assert f"{helper}(" not in text
+        assert sleep_call not in text
+        assert qwait not in text
+        assert direct not in text
+
+
+def test_hide_parented_window_cleans_timers_workers_cache(qapp, tmp_path, compositor_leak_guard):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QWidget
+
+    from fractalchemy.ui.compositor import CompositorWindow
+    from tests.conftest import wait_until
+
+    parent = QWidget()
+    parent.show()
+    qapp.processEvents()
+    settings = QSettings(str(tmp_path / "parented.ini"), QSettings.Format.IniFormat)
+    window = CompositorWindow(parent=parent, settings=settings)
+    window.show()
+    compositor_leak_guard.register(window)
+    source = _wp5_png(tmp_path / "parented.png")
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    state = _WP5BlockingRunner()
+    window._job_runner = state.runner
+    window._schedule_evaluation()
+    wait_until(lambda: bool(state.started))
+    generation = window._evaluation_generation
+    assert window._evaluation_generation == generation
+    window.hide()
+    assert not window._timer.isActive()
+    assert window._worker_pool.activeThreadCount() == 0
+    assert window.cache is None
+    window._cleanup_evaluation()
+    compositor_leak_guard.assert_clean(window)
+    assert state.cancels[0]() is True
+
+    closed = CompositorWindow(parent=parent, settings=settings)
+    closed.show()
+    compositor_leak_guard.register(closed)
+    closed.open_with_path(source)
+    assert closed.wait_for_evaluation()
+    closed.close()
+    assert closed.isHidden() and closed.cache is None
+    compositor_leak_guard.assert_clean(closed)
+    parent.close()
+
+
+def test_close_then_reopen_no_pool_or_timer_leak_under_guard(qapp, tmp_path, compositor_leak_guard):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QWidget
+
+    from fractalchemy.ui.compositor import CompositorWindow
+
+    for parented in (False, True):
+        settings = QSettings(str(tmp_path / f"leak-{parented}.ini"), QSettings.Format.IniFormat)
+        for index in range(2):
+            parent = QWidget() if parented else None
+            if parented:
+                parent.show()
+            window = CompositorWindow(parent=parent, settings=settings)
+            window.show()
+            compositor_leak_guard.register(window)
+            if parented:
+                window.hide()
+            else:
+                window.close()
+            compositor_leak_guard.assert_clean(window)
+            if parented:
+                parent.close()
+            qapp.processEvents()
+
+
+def test_debounce_coalesces_rapid_triggers(compositor_window, tmp_path, qapp):
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "debounce.png")
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    exposure = window.document.add_node("exposure", 160, 80)
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+
+    calls = []
+    real_runner = window._job_runner
+
+    def runner(job_graph, job_image, **kwargs):
+        calls.append(job_graph)
+        return real_runner(job_graph, job_image, **kwargs)
+
+    window._job_runner = runner
+    generation_before = window._evaluation_generation
+    for gain in (1.2, 1.5, 2.0, 2.5, 3.0):
+        window.document.set_param(exposure.id, "gain", gain)     # no event loop spin: one debounced job
+    assert window.wait_for_evaluation()
+    assert len(calls) == 1
+    snapshot_exposure = next(node for node in calls[0].nodes.values() if node.kind == "exposure")
+    assert snapshot_exposure.params["gain"] == pytest.approx(3.0)
+    assert window._evaluation_generation == generation_before + 5
+
+
+def test_legacy_window_behaviour_through_new_seam(compositor_window, tmp_path, qapp):
+    from PySide6.QtCore import QThread
+
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "legacy.png")
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    threads = []
+    real_runner = window._job_runner
+
+    def runner(*args, **kwargs):
+        threads.append(QThread.currentThread())
+        return real_runner(*args, **kwargs)
+
+    window._job_runner = runner
+    exposure = window.document.add_node("exposure", 160, 80, {"gain": 1.5})
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.evaluate_sync() is True
+    assert threads and all(thread is not qapp.thread() for thread in threads)
+    assert window.composite is not None
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    window.document.redo()
+    assert window.wait_for_evaluation()

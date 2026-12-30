@@ -3,8 +3,8 @@
 A tool window of the main window (closing hides it).  It is handed only the **path** of a render; the
 image is always re-read from disk (on open and on Refresh), so the compositor never carries a render's
 array.  The graph persists in QSettings keyed by that path; changing the path keeps the current node
-setup and stores it under the new path.  Editing re-evaluates on the GUI thread after a short debounce
-(`config.COMPOSITOR_EVAL_MS`); the viewer shows the composite scaled to fit.
+setup and stores it under the new path.  Editing re-evaluates on a window-owned worker thread after a short
+debounce (`config.COMPOSITOR_EVAL_MS`); the viewer shows the composite scaled to fit.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer, QThreadPool
 from PySide6.QtGui import QAction, QCloseEvent, QCursor, QKeySequence
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QInputDialog, QMainWindow, QMenu, QMessageBox,
                                QSpinBox, QSplitter, QStatusBar, QToolBar, QToolButton, QWidget)
@@ -21,7 +21,7 @@ from ... import config
 from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
 from ...compositor.diagnostics import EvaluationDiagnostic, format_diagnostic
 from ...compositor.document import CompositorDocument
-from ...compositor.evaluate import GraphEvaluator, evaluate_all, recipe, to_display_rgba8  # noqa: F401 - re-exported for callers/tests
+from ...compositor.evaluate import EvaluationResult, evaluate_job, recipe, to_display_rgba8
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
 from ...compositor.io import (delete_preset, load_display_transform, load_graph, load_presets, save_display_transform,
@@ -35,6 +35,7 @@ from .add_menu import AddNodeMenu
 from .canvas import GraphCanvas
 from .panel import FactsPanel, PropertiesPanel
 from .save_dialog import CompositorSaveDialog, save_composite
+from .worker import EvaluationJob, EvaluationSignals
 
 WINDOW_TITLE = "Compositor"
 SETTINGS_GROUP = "compositor"
@@ -70,13 +71,21 @@ class CompositorWindow(QMainWindow):
         self.failed_nodes: set[str] = set()
         self._frame = 0                                 # session state; Time nodes add it to their stored offset
         self._evaluation_done = True                   # no evaluation pending at construction
-        self._job_runner = self._run_job               # the default job; WP5-5 swaps in a window-owned worker
+        self._evaluation_generation = 0                # monotonic token; every request advances it
+        self._closing = False                          # set once a close/hide cleanup has cancelled jobs
+        self._source_token = 0                         # source identity for cache fingerprints (WP5-6 owns reloads)
+        self.cache = None                              # session cache (WP5-6 wires one in)
+        self._job_runner = evaluate_job                # the default job, invoked off the GUI thread
         self.document = CompositorDocument(CompositorGraph.default())
         self.canvas = GraphCanvas(self.document, self)
         self.panel = FactsPanel(self)
         self.properties = PropertiesPanel(self)
         self._timer = QTimer(self, singleShot=True, interval=config.COMPOSITOR_EVAL_MS)
         self._timer.timeout.connect(self._evaluate)
+        self._worker_pool = QThreadPool(self)
+        self._worker_pool.setMaxThreadCount(1)
+        self._evaluation_signals = EvaluationSignals(self)
+        self._evaluation_signals.finished.connect(self._on_job_finished)
         self._build_actions()
         self._build_layout()
         self.setStatusBar(QStatusBar(self))
@@ -248,7 +257,12 @@ class CompositorWindow(QMainWindow):
         self._set_frame_spin(0)
 
     def _schedule_evaluation(self) -> None:
-        """Request a debounced evaluation — the single path every evaluation request takes."""
+        """Request a debounced evaluation — the single path every evaluation request takes.
+
+        Each request advances the generation token, so any job already running for an older token is
+        cancelled and its result will be ignored when it finally arrives.
+        """
+        self._evaluation_generation += 1
         self._evaluation_done = False
         self._timer.start()
 
@@ -297,8 +311,8 @@ class CompositorWindow(QMainWindow):
         save_graph(self._settings, self.document.source_path, self.document.graph)
 
     def _read_source(self) -> None:
-        """(Re-)read the source file from disk and evaluate."""
-        self._timer.stop()
+        """(Re-)read the source file from disk and request a fresh evaluation."""
+        self._schedule_evaluation()
         self.canvas.clear_viewer_images()
         self._composites = {}
         self.diagnostics = []
@@ -310,7 +324,6 @@ class CompositorWindow(QMainWindow):
             self.image = None
             self._source_error = f"Source missing or unreadable: {exc}"
         self._show_facts()
-        self._evaluate()
 
     def refresh(self) -> None:
         """Re-read the source and re-evaluate (the toolbar / Ctrl+R)."""
@@ -340,79 +353,95 @@ class CompositorWindow(QMainWindow):
         self.statusBar().showMessage("Evaluating…")
         self._schedule_evaluation()
 
-    def _run_job(self, graph, image, *, source_path: str = "", frame: int = 0):
-        """One isolated evaluation pass over every Output — the default job.
-
-        Returns `(images, diagnostics, failed_nodes)`; WP5-5 replaces this callable with a
-        window-owned worker, and tests may stub `window._job_runner` and forward to the real job.
-        """
-        evaluator = GraphEvaluator(graph, image, source_path, frame, isolate=True)
-        images: dict = {}
-        try:
-            for viewer in graph.viewer_nodes():
-                images[viewer.id] = evaluator.viewer_image(viewer.id)
-        except Exception as exc:  # noqa: BLE001 - a broken graph must not take the window down
-            diagnostic = EvaluationDiagnostic(
-                severity="error", node_id="", kind="evaluation", title="Evaluation failed",
-                message=str(exc), detail=f"{type(exc).__name__}: {exc}", fatal=True)
-            return images, [diagnostic], set()
-        return images, list(evaluator.diagnostics), set(evaluator.failed_nodes)
-
-    def evaluate_sync(self) -> None:
-        """Deterministic test seam: stop the debounce timer and evaluate now on the GUI thread."""
-        self._timer.stop()
-        self._evaluation_done = False
-        self._evaluate()
+    def evaluate_sync(self) -> bool:
+        """Deterministic test seam: request an evaluation and block until the newest result is applied."""
+        self._schedule_evaluation()
+        return self.wait_for_evaluation()
 
     def wait_for_evaluation(self, timeout: float = 5.0) -> bool:
         """Deterministic test seam: run any pending debounced evaluation and wait for it to finish.
 
         Processes events until the evaluation timer is idle and the latest evaluation has completed,
-        returning whether that state was reached within `timeout` seconds.  WP5-5 keeps this seam for
-        the asynchronous worker.
+        returning whether that state was reached within `timeout` seconds.
         """
         app = QApplication.instance()
         if app is None:
             return not self._timer.isActive() and self._evaluation_done
         deadline = time.monotonic() + max(0.0, float(timeout))
-        while self._timer.isActive() or not self._evaluation_done:
+        while (self._timer.isActive() or not self._evaluation_done) and not self._closing:
             app.processEvents()
             if time.monotonic() > deadline:
                 return False
-        return True
+        return not self._timer.isActive() and self._evaluation_done
 
     def _evaluate(self) -> None:
-        """Run the graph once (GUI thread, debounced) and paint every Output node.
+        """The debounce timer's slot: start the newest snapshot job on the window-owned pool."""
+        self._start_job(self._evaluation_generation)
 
-        Evaluation is isolated per node: a failing branch records a structured diagnostic and falls
-        back to shape-correct transparent defaults, so unrelated Output nodes still render.
-        """
-        self._evaluation_done = True        # synchronous pass: the request is serviced by the time this returns
-        graph = self.document.graph
-        viewers = graph.viewer_nodes()
-        self.panel.set_problems(graph.validate())
+    def _start_job(self, generation: int) -> None:
+        """Snapshot the graph/source and submit one isolated evaluation job to the window pool."""
+        self._evaluation_done = False
+        graph = self.document.graph.copy()
+        self.panel.set_problems(self.document.graph.validate())
         if self.image is None:
-            self.composite = None
-            self._composites = {}
-            self.diagnostics = []
-            self.failed_nodes = set()
-            self.canvas.clear_viewer_images()
-            self._show_facts()
-            self._refresh_actions()
+            self._apply_result(
+                EvaluationResult(images={}, diagnostics=[], failed_nodes=frozenset(), graph=graph,
+                                 source_token=self._source_token, frame=self._frame, completed=True,
+                                 cancelled=False),
+                generation)
             return
-        images, self.diagnostics, self.failed_nodes = self._job_runner(
-            graph, self.image.pixels, source_path=self._source_path, frame=self._frame)
+        job = EvaluationJob(
+            self._job_runner,
+            graph,
+            self.image.pixels,
+            source_path=self._source_path,
+            frame=self._frame,
+            cache=self.cache,
+            source_token=self._source_token,
+            generation=generation,
+            signals=self._evaluation_signals,
+            cancel=lambda: generation != self._evaluation_generation or self._closing,
+        )
+        self._worker_pool.start(job)
+
+    def _on_job_finished(self, result, generation: int) -> None:
+        """The signal-bridge slot: apply the worker result on the GUI thread unless it is stale."""
+        self._apply_result(result, generation)
+
+    def _apply_result(self, result, generation: int) -> bool:
+        """Apply one evaluation result, ignoring results from superseded generations."""
+        if generation != self._evaluation_generation or self._closing:
+            return False
+        self._evaluation_done = True
+        if result.cancelled:
+            return True
+        graph = result.graph
+        viewers = graph.viewer_nodes()
         self.canvas.prune_viewer_images({viewer.id for viewer in viewers})
         for viewer in viewers:
-            image = images.get(viewer.id)
-            self.canvas.set_viewer_image(None if image is None else rgba_to_qimage(to_display_rgba8(image, self._display_transform)),
-                                         viewer.id)
-        self._composites = images
-        active = self.active_viewer()
-        self.composite = images.get(active.id) if active is not None else None
+            image = result.images.get(viewer.id)
+            self.canvas.set_viewer_image(
+                None if image is None else rgba_to_qimage(to_display_rgba8(image, self._display_transform)),
+                viewer.id)
+        self.diagnostics = list(result.diagnostics)
+        self.failed_nodes = set(result.failed_nodes)
+        if result.completed or result.images:
+            self._composites = result.images
+            node = graph.nodes.get(self._active_viewer_id) if self._active_viewer_id else None
+            active = node if node is not None and node.kind == "viewer" else graph.viewer_node()
+            self.composite = result.images.get(active.id) if active is not None else None
         self._show_facts()
         self._refresh_actions()
         self._refresh_status()
+        return True
+
+    def _cleanup_evaluation(self) -> None:
+        """Stop the debounce timer, cancel pending jobs, join the owned pool and release the cache."""
+        self._timer.stop()
+        self._evaluation_generation += 1
+        self._evaluation_done = True
+        self._worker_pool.waitForDone(5000)
+        self.cache = None
 
     def _refresh_status(self) -> None:
         """The status-bar line: diagnostics first, then the active Output's dimensions."""
@@ -668,17 +697,24 @@ class CompositorWindow(QMainWindow):
 
     def bring_to_front(self) -> None:
         """Show, raise and focus the window (without changing its source)."""
+        self._closing = False
         bring_to_front(self)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Save state; a child window hides (its graph is kept)."""
-        self._timer.stop()                          # no pending debounced evaluation survives the window
+        self._closing = True
+        self._cleanup_evaluation()                   # no pending debounced evaluation or job survives
         self.save_state()
         if self.parent() is not None:
             event.ignore()
             self.hide()
             return
         super().closeEvent(event)
+
+    def hideEvent(self, event) -> None:
+        """Cancel pending work whenever the window is hidden (a child close hides rather than closes)."""
+        self._cleanup_evaluation()
+        super().hideEvent(event)
 
 
 __all__ = ["CompositorWindow", "WINDOW_TITLE"]

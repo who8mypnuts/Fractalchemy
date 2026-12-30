@@ -83,9 +83,7 @@ def compositor(qapp, tmp_path):
     window.close()
 
 
-def _evaluate_now(window: CompositorWindow) -> None:
-    window._timer.stop()
-    window._evaluate()
+
 
 
 # --- the canvas ------------------------------------------------------------------------------------------------
@@ -93,7 +91,7 @@ def test_opening_a_source_sets_the_input_and_shows_the_composite(compositor, tmp
     window, _settings = compositor
     source = _png(tmp_path / "source.png", 128, (80, 64))
     window.open_with_path(source)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window.image is not None and window.image.size_text == "80 × 64"
     assert window.image.alpha == "straight" and not window.image.linear
     assert window.canvas._path == str(source) and window.panel.path_edit.text() == str(source)
@@ -106,7 +104,7 @@ def test_dragging_a_node_is_one_undo_step(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("exposure")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     original = (node.x, node.y)
     rect = cells.node_rect(node)
     start = canvas.world_to_screen(QPointF(rect.left() + 30, rect.top() + 12))
@@ -124,7 +122,7 @@ def test_a_slider_sweep_is_one_undo_step(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     track = cells.param_track_rect(cells.node_rect(node), 0)
     start = canvas.world_to_screen(QPointF(track.left() + 2, track.center().y()))
     end = canvas.world_to_screen(QPointF(track.left() + track.width() * 0.8, track.center().y()))
@@ -138,7 +136,7 @@ def test_holding_ctrl_slides_a_parameter_more_finely(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     track = cells.param_track_rect(cells.node_rect(node), 0)
     start = canvas.world_to_screen(QPointF(track.left() + 2, track.center().y()))
     end = canvas.world_to_screen(QPointF(track.left() + track.width() * 0.8, track.center().y()))
@@ -163,7 +161,7 @@ def test_double_clicking_a_value_types_an_exact_number(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("blur")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     value_field = cells.param_value_rect(cells.node_rect(node), 0)
     point = canvas.world_to_screen(value_field.center()).toPoint()
     undo_before = len(window.document._undo)
@@ -182,7 +180,7 @@ def test_typing_an_out_of_range_value_clamps_it_and_escape_cancels(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     value_field = cells.param_value_rect(cells.node_rect(node), 0)
     point = canvas.world_to_screen(value_field.center()).toPoint()
 
@@ -202,7 +200,7 @@ def test_clicking_a_value_field_opens_the_number_editor_without_jumping_the_slid
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     before = window.document.graph.nodes[node.id].params["exponent"]
     value_field = cells.param_value_rect(cells.node_rect(node), 0)
     point = canvas.world_to_screen(value_field.center())
@@ -569,7 +567,7 @@ def test_window_source_switch_keeps_setup_disables_undo_and_cannot_restore_old_e
     window.open_with_path(first)
     exposure = window.document.add_node("exposure", 220, 120)
     window.document.set_param(exposure.id, "gain", 2.5)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window.document.can_undo
 
     window.open_with_path(second, keep_graph=True)
@@ -664,7 +662,7 @@ def test_saving_writes_png_and_exr_with_the_recipe(compositor, monkeypatch, tmp_
     node = window.document.add_node("exposure", 200, 320, {"gain": 1.5})
     window.document.connect(graph.input_node().id, node.id)
     window.document.connect(node.id, graph.viewer_node().id)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     for name in ("composite.png", "composite.tiff", "composite.exr"):
         target = tmp_path / name
@@ -691,7 +689,7 @@ def test_saving_writes_png_and_exr_with_the_recipe(compositor, monkeypatch, tmp_
 def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     target = tmp_path / "chosen.png"
     defaults, written = [], []
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -708,7 +706,7 @@ def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monk
 def test_save_as_writes_versions_and_save_keeps_the_last_one(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     first, second = tmp_path / "v1.png", tmp_path / "v2.png"
     defaults, written = [], []
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -727,7 +725,7 @@ def test_save_as_writes_versions_and_save_keeps_the_last_one(compositor, monkeyp
 def test_a_new_source_asks_for_a_destination_again(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "first.png"))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     targets = iter((tmp_path / "first-out.png", tmp_path / "second-out.png"))
     built = []
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -736,7 +734,7 @@ def test_a_new_source_asks_for_a_destination_again(compositor, monkeypatch, tmp_
                         lambda _composite, path, _fmt, _options, _text, _display_transform="srgb": Path(path))
     window.save()
     window.open_with_path(_png(tmp_path / "second.png"))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     window.save()
     assert len(built) == 2
     assert window._last_saved == tmp_path / "second-out.png"
@@ -873,7 +871,7 @@ def test_window_saves_hdr_exr_with_recipe_and_selected_depth(compositor, monkeyp
     node = window.document.add_node("exposure", 200, 320, {"gain": 2.0})
     window.document.connect(graph.input_node().id, node.id)
     window.document.connect(node.id, graph.viewer_node().id)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     target = tmp_path / "hdr.exr"
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -904,7 +902,7 @@ def test_window_saves_hdr_exr_with_recipe_and_selected_depth(compositor, monkeyp
 def test_window_saves_ldr_png_display_referred_with_recipe(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     target = tmp_path / "out.png"
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda _default, _parent=None: _StubSaveDialog(target, SaveOptions(depth=16, transparent=True)))
@@ -919,7 +917,7 @@ def test_window_saves_ldr_png_display_referred_with_recipe(compositor, monkeypat
 def test_window_write_forwards_sixth_display_transform_argument(compositor, test_transform, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png8(tmp_path / "source.png", (64, 64, 64, 255)))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     window.set_display_transform(test_transform)
     assert window.display_transform == test_transform
 
@@ -949,7 +947,7 @@ def test_window_write_forwards_sixth_display_transform_argument(compositor, test
 def test_window_save_errors_surface_warning_without_marking_saved(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     target = tmp_path / "out.png"
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda _default, _parent=None: _StubSaveDialog(target))
@@ -970,7 +968,7 @@ def test_window_save_errors_surface_warning_without_marking_saved(compositor, mo
 def test_facts_panel_save_wording_is_honest(compositor, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     html = window.panel.composite_facts.text()
     assert "saved as display-referred 16-bit" not in html
     assert "scene-linear" in html and ("EXR" in html or "OpenEXR" in html)
@@ -995,7 +993,7 @@ def test_window_loads_persisted_display_transform_and_reapplies_preview_without_
         assert window.display_transform == test_transform
         source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
         window.open_with_path(source)
-        _evaluate_now(window)
+        assert window.wait_for_evaluation()
         raw = window.composite
         active = window.active_viewer()
         np.testing.assert_array_equal(_qimage_rgba(window.canvas.viewer_image(active.id)),
@@ -1007,7 +1005,7 @@ def test_window_loads_persisted_display_transform_and_reapplies_preview_without_
             evaluations.append(True)
             raise AssertionError("the graph must not re-evaluate")
 
-        monkeypatch.setattr(window_module, "evaluate_all", _no_evaluation)
+        monkeypatch.setattr(window_module, "evaluate_job", _no_evaluation, raising=False)
         window.set_display_transform("srgb")
         qapp.processEvents()
         assert not evaluations                                                  # previews were re-converted only
@@ -1034,7 +1032,7 @@ def test_window_loads_persisted_display_transform_and_reapplies_preview_without_
     try:
         assert reopened.display_transform == "srgb"
         reopened.open_with_path(source)
-        _evaluate_now(reopened)
+        assert reopened.wait_for_evaluation()
         raw2 = reopened.composite
         np.testing.assert_array_equal(_qimage_rgba(reopened.canvas.viewer_image(reopened.active_viewer().id)),
                                       to_display_rgba8(raw2, "srgb"))
@@ -1068,7 +1066,7 @@ def test_window_malformed_persisted_transform_falls_back_silently(qapp, tmp_path
     try:
         assert window.display_transform == "srgb"
         window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-        _evaluate_now(window)
+        assert window.wait_for_evaluation()
         target = tmp_path / "out.png"
         save_dialog_module.save_composite(window.composite, target, format_for_path("out.png"),
                                           SaveOptions(depth=16), "recipe")
@@ -1148,7 +1146,7 @@ def test_a_theme_change_recolours_without_losing_the_source(compositor, tmp_path
 def test_an_unreadable_source_says_so_and_keeps_the_graph(compositor, tmp_path):
     window, _settings = compositor
     window.open_with_path(tmp_path / "missing.png")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window.composite is None and "missing.png" in window.panel.source_facts.text()
     assert window.document.graph.validate() == []
 
@@ -1477,7 +1475,7 @@ def test_add_viewer_feeds_a_new_output_from_the_selection_and_evaluates_both(com
     extra = viewers[1]
     assert window.active_viewer().id == extra.id
     assert graph.incoming(extra.id).source == exposure.id
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert set(canvas._viewer_images) == {viewer.id for viewer in viewers}
     assert all(not image.isNull() for image in canvas._viewer_images.values())
     assert window.composite is not None
@@ -1490,7 +1488,7 @@ def test_selecting_an_output_makes_its_composite_the_one_that_saves(compositor, 
     white = window.document.add_node("color", 240, 360, {"color": "#ffffff"})
     extra = window.document.add_node("viewer", 520, 360)
     window.document.connect(white.id, extra.id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     primary = graph.viewer_node()
     window.canvas.select(primary.id)
     before = window.composite
@@ -1542,7 +1540,7 @@ def test_window_canvas_facts_status_and_save_use_composite_dimensions(compositor
     resize = window.document.add_node("resize", 220, 100, {"width": 16, "height": 6, "filter": "Bilinear"})
     window.document.connect(input_node.id, resize.id, "output", "input")
     window.document.connect(resize.id, graph.viewer_node().id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     assert window.composite is not None and window.composite.shape == (6, 16, 4)
     active = window.active_viewer()
@@ -1577,7 +1575,7 @@ def test_multiple_viewers_facts_and_canvas_report_each_active_viewer_dimensions(
     resized = window.document.add_node("viewer", 520, 260)
     window.document.connect(input_node.id, resize.id, "output", "input")
     window.document.connect(resize.id, resized.id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     assert window._composites[direct.id].shape == (8, 12, 4)
     assert window._composites[resized.id].shape == (4, 6, 4)
@@ -1606,7 +1604,7 @@ def test_save_uses_active_viewer_composite_not_other_viewer(compositor, monkeypa
     other = window.document.add_node("viewer", 520, 260)
     window.document.connect(input_node.id, resize.id, "output", "input")
     window.document.connect(resize.id, other.id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window._composites[primary.id].shape == (8, 12, 4)
     assert window._composites[other.id].shape == (4, 6, 4)
 
@@ -1679,7 +1677,7 @@ def test_window_shows_diagnostic_and_keeps_unaffected_viewer_previewable(composi
         raise RuntimeError("diagnostic boom")
 
     monkeypatch.setitem(node_module._PROCESSORS, "exposure", boom)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     status = window.statusBar().currentMessage()
     facts = window.panel.diagnostics.text()
@@ -1727,7 +1725,7 @@ def test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_
     graph = window.document.graph
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     # The unresolved relative path appears in the Diagnostics group and the status bar, with the
     # resolved path; the stored parameter stays relative until the user browses.
@@ -1751,7 +1749,7 @@ def test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_
                         SimpleNamespace(getOpenFileName=lambda *_args, **_kwargs: (str(picked), "")))
     window._browse_read_image(read.id, "path")
     assert graph.nodes[read.id].params["path"] == str(picked)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window.diagnostics == []
     assert window.panel.diagnostics_group.isHidden()
     assert window.properties.diagnostics_text() == ""
@@ -1767,7 +1765,7 @@ def test_window_displays_validation_and_diagnostics_as_separate_groups(composito
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
     disconnected = window.document.add_node("gamma", 220, 420)      # a validation problem only
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     assert not window.panel.problems_group.isHidden()
     assert not window.panel.diagnostics_group.isHidden()
@@ -1783,7 +1781,7 @@ def test_window_displays_validation_and_diagnostics_as_separate_groups(composito
     fixed = _png8(tmp_path / "fixed.png", (10, 200, 30, 255), size=(6, 4))
     window.document.set_param(read.id, "path", str(fixed))
     window.document.remove_node(disconnected.id)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window.diagnostics == []
     assert window.panel.diagnostics_group.isHidden()
     assert window.panel.problems_group.isHidden()
@@ -1798,7 +1796,7 @@ def test_window_status_concise_and_properties_show_selected_node_diagnostic(comp
     graph = window.document.graph
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     status = window.statusBar().currentMessage()
     assert status.startswith("1 diagnostic")
@@ -1820,7 +1818,7 @@ def test_window_status_concise_and_properties_show_selected_node_diagnostic(comp
     window.document.connect(boom.id, boom_viewer.id, "output", "input")
     healthy = window.document.add_node("viewer", 520, 460)
     window.document.connect(graph.input_node().id, healthy.id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     assert window.statusBar().currentMessage().startswith("2 diagnostics")
     facts = window.panel.diagnostics.text()
@@ -1840,7 +1838,7 @@ def test_window_theme_recolour_preserves_diagnostics_and_validation(compositor, 
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
     window.document.add_node("gamma", 220, 420)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     facts = window.panel.diagnostics.text()
     problems = window.panel.problems.text()
     assert facts and problems
@@ -1872,7 +1870,7 @@ def test_unaffected_viewer_preview_remains_after_failure(compositor, qapp, tmp_p
     healthy_viewer = window.document.add_node("viewer", 520, 340)
     window.document.connect(graph.input_node().id, invert.id, "output", "input")
     window.document.connect(invert.id, healthy_viewer.id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     # The healthy viewer still shows the exact invert output.
     preview = window.canvas.viewer_image(healthy_viewer.id)
@@ -1897,13 +1895,13 @@ def test_clean_evaluation_clears_previous_diagnostics(compositor, qapp, tmp_path
     graph = window.document.graph
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window.diagnostics and not window.panel.diagnostics_group.isHidden()
 
     fixed = _png8(tmp_path / "fixed.png", (10, 200, 30, 255), size=(6, 4))
     window.document.set_param(read.id, "path", str(fixed))
     window.canvas.select(read.id)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
 
     assert window.diagnostics == []
     assert window.panel.diagnostics.text() == "" and window.panel.diagnostics_group.isHidden()
@@ -1918,7 +1916,7 @@ def test_properties_panel_exposes_diagnostics_api_compatibly(compositor, qapp, t
     source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
     window.open_with_path(source)
     disconnected = window.document.add_node("gamma", 220, 420)
-    _evaluate_now(window)
+    assert window.wait_for_evaluation()
     assert window.panel.problems_group.title() == "Validation"
     assert "Gamma" in window.panel.problems.text()
 
@@ -2036,15 +2034,18 @@ def test_open_new_source_resets_frame_same_path_refresh_preserves(compositor, qa
     assert window.composite is not None and window.composite[..., 0].min() == 1.0     # frame 5 -> white
 
     window.open_with_path(source_b)                 # a different source resets the frame before evaluating
+    assert window.wait_for_evaluation()
     assert window.frame == 0 and window.frame_spin.value() == 0
     assert window.composite is not None and window.composite[..., 0].max() == 0.0     # evaluated at frame 0
 
     window.set_frame(5)
     assert window.wait_for_evaluation()
     window.refresh()                                # a same-path refresh keeps the current frame
+    assert window.wait_for_evaluation()
     assert window.frame == 5 and window.frame_spin.value() == 5
     assert window.composite[..., 0].min() == 1.0
     window.open_with_path(source_b)                 # re-opening the same path also keeps it
+    assert window.wait_for_evaluation()
     assert window.frame == 5 and window.frame_spin.value() == 5
 
 
