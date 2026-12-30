@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1 and WP6-2 are complete, tested and pushed on branch `compositor`; WP6-3 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1, WP6-2 and WP6-3 are complete, tested and pushed on branch `compositor`; WP6-4 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -50,7 +50,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP5-7 — document asynchronous evaluation, caching, lazy Switch, and mute | Completed | `6c76eec` |
 | WP6-1 — finalise graph schema v3 with optional metadata and split strict/tolerant readers | Completed | `c11b79f` |
 | WP6-2 — embed machine-readable graph JSON in PNG, EXR and SVG and read it back | Completed | `d983bd1` |
-| Remaining tasks (WP6-3 onward) | Pending | — |
+| WP6-3 — implement `.fcomp.json` graph export/import with validation and UI actions | Completed | `aa0705d` |
+| Remaining tasks (WP6-4 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).

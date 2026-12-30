@@ -2138,3 +2138,57 @@ unchanged and readers return None/no-graph error, recipe-only formats return Non
 recipe as graph, malformed present metadata is returned raw and rejected by the strict parser and compositor
 reader without exceptions, and direct/window compositor saves embed the exact canonical graph JSON keyword. WP6-2
 is complete.
+
+* **WP6-3 (`aa0705d`) — implement `.fcomp.json` graph export/import with validation and UI actions** —
+  `compositor/io.py` now defines and exports `GRAPH_FORMAT = "fractalchemy-compositor-graph"` and
+  `GRAPH_FORMAT_VERSION = 3` (both in `__all__`). `export_graph(path, graph)` serialises the exact
+  `{"format","version","graph"}` envelope as UTF-8 canonical JSON (`sort_keys=True`, `ensure_ascii=True`, compact
+  separators, no trailing newline) to a temporary file in the destination directory, flushes/fsyncs/closes it and
+  atomically `os.replace`s the target; on any error it removes the temp file, re-raises unchanged and leaves any
+  existing target byte-identical. It never calls `validate()` or touches Read Image paths, and repeated exports of
+  the same graph are byte-identical. `import_graph(path)` reads UTF-8, parses JSON, requires exactly the three
+  envelope keys, the exact format marker, integer `3` version (booleans and strings rejected) and a JSON-object
+  `graph`, reconstructs through `parse_graph_strict` (never tolerant `from_dict`) and requires `validate() == []`;
+  malformed/envelope/version/graph/validation failures raise `ValueError` naming the category, IO errors propagate
+  as `OSError`, and nothing is mutated. The window gained a **Graph** menu with `export_graph_action`
+  ("Export Graph…") and `import_graph_action` ("Import Graph…") using the exact filter
+  `Compositor graph (*.fcomp.json)` (`window.GRAPH_FILTER`); export appends `.fcomp.json` only when absent, writes
+  the current document graph and sets status starting "Exported", with cancel silent and errors showing one warning
+  plus error status without touching the graph/selection; import strictly validates before replacing, calls
+  `document.replace_graph` (one undo step, redo cleared, older history reachable), relies on the normal document
+  callback for persistence under the current source path and evaluation, and sets status starting "Imported";
+  cancel is silent and parse/IO/validation errors warn once and leave graph, undo/redo stacks, selection, QSettings
+  and evaluation untouched. `docs/compositor.md` documents the Graph files UI and the strict envelope/atomic-write
+  rules.
+
+  New WP6-3 tests: in `tests/test_compositor_io.py`
+  `test_export_graph_writes_deterministic_v3_envelope_and_import_roundtrips`,
+  `test_import_graph_rejects_malformed_wrong_format_version_and_invalid_graph` and
+  `test_export_graph_io_error_leaves_no_partial_file`; in `tests/test_compositor_window.py`
+  `test_window_import_replaces_graph_one_undo_step_persists_and_refreshes`,
+  `test_window_import_error_leaves_graph_history_selection_and_settings_untouched`,
+  `test_window_export_writes_current_graph_extension_and_handles_errors` and
+  `test_fcomp_constants_extensions_and_presets_unchanged`.
+
+### Verification (WP6-3)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_io.py tests/test_compositor_window.py \
+    -k "export_graph_writes_deterministic or import_graph_rejects or export_graph_io_error or window_import_replaces or window_import_error or window_export_writes or fcomp_constants"
+# 31 passed, 106 deselected (3 core tests incl. 20 rejection cases + 8 window cases)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py
+# 618 passed, 6 skipped (6 optional OpenEXR checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` context/audit (`build_project_context` and `audit_code_quality` over the workspace): T-001 security
+(0 secrets) and T-002 architectural boundaries clean; only pre-existing missing-docstring/test-style smells reported;
+no new contract violations or hallucinated interfaces. WP6-3 exit criteria verified: export/import round-trips every
+field with deterministic bytes and the exact v3 envelope; malformed JSON, wrong shapes/keys/format/versions,
+direct graph dicts, unknown kinds, bad links, duplicate ids, cycles, invalid params/enums/colours and validation
+failures are rejected without altering the file; IO failure cleans temp files and preserves existing targets;
+window import is one undo step with persistence/evaluation/status, export appends the extension only when absent,
+and cancel/error paths leave graph, history, selection, settings and evaluation untouched while presets stay
+unchanged. WP6-3 is complete.
