@@ -2192,3 +2192,57 @@ failures are rejected without altering the file; IO failure cleans temp files an
 window import is one undo step with persistence/evaluation/status, export appends the extension only when absent,
 and cancel/error paths leave graph, history, selection, settings and evaluation untouched while presets stay
 unchanged. WP6-3 is complete.
+
+* **WP6-4 (`e59dfe1`) — implement the effect fragment structure and core extract/apply operations** —
+  new `fractalchemy/compositor/effects.py` defines `EFFECT_FORMAT = "fractalchemy-compositor-effect"`,
+  `EFFECT_FORMAT_VERSION = 1`, `EFFECT_EXTENSION = ".fxe.json"`, the fixed virtual boundary ids/kinds/titles
+  (`__input__`/`__effect_input__`/"Input"/`{}` and `__output__`/`__effect_output__`/"Output"/`{}`) and
+  `EffectFragment` (exact top-level schema keys, v3 node/link keys, strict `from_dict`/`validate`, fresh `to_dict`
+  copies). Validation requires exactly one virtual input and output with image boundary sockets, at least one
+  real node, non-protected real kinds in `NODE_KINDS` (not Input/Viewer), unique ids, complete strictly typed
+  params, known compatible sockets, no cycles, one virtual-input link to a real Image input and one real Image
+  output link into the virtual output, and every real node reachable from the input or a source generator and
+  able to reach the output; muted nodes and scalar/utility chains are accepted. `extract_effect(graph, node_ids, *,
+  name, title=None, description="")` uses the selected induced subgraph, requires exactly one external incoming
+  and one external outgoing boundary link (raising `ValueError` naming direction/count otherwise), preserves
+  internal links/params/title/muted, translates real positions so min x/min y are 0, defaults title to name and
+  description to `""`, and validates before return. `apply_effect_to_graph(graph, fragment, link)` validates the
+  fragment, live link, source/target Image sockets and resulting unique target sockets/acyclicity before any
+  mutation; it allocates fresh kind-counter ids via the graph counter, deep-copies params/title/muted, places
+  nodes relative to the target, remaps internal links and boundary wiring in place of the removed original link,
+  commits counter/nodes/links atomically and returns inserted ids in fragment order. `document.apply_effect(link,
+  fragment)` wraps `apply_effect_to_graph` in one undo step with one listener notification and raises without
+  history mutation on invalid input. `fractalchemy.compositor.__init__` exports `EffectFragment`, `extract_effect`
+  and `apply_effect_to_graph`.
+
+  New WP6-4 tests in `tests/test_compositor_effects.py`:
+  `test_effect_fragment_to_from_dict_and_validation_roundtrip`,
+  `test_effect_validation_rejects_each_invalid_structure` (37 parameterized invalid cases),
+  `test_extract_effect_two_node_and_multi_input_selection`,
+  `test_extract_effect_rejects_zero_or_multiple_boundaries_and_disconnected`,
+  `test_apply_effect_to_graph_fresh_ids_positions_links_and_independence`,
+  `test_apply_effect_invalid_link_or_fragment_leaves_graph_unchanged` (7 cases),
+  `test_document_apply_effect_one_undo_step_redo_and_listener` and
+  `test_effect_apply_preserves_muted_and_utility_nodes`.
+
+### Verification (WP6-4)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_effects.py
+# 50 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py
+# 668 passed, 6 skipped (6 optional OpenEXR checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` context/audit (`build_project_context` and `audit_code_quality` over the workspace): T-001 security
+(0 secrets) and T-002 architectural boundaries clean; only pre-existing missing-docstring/test-style smells reported.
+WP6-4 exit criteria verified: effect fragment schema round-trips exactly and rejects malformed virtual boundaries,
+protected/unknown kinds, duplicates, bad params, missing/unknown sockets, incompatible types, cycles, boundary
+counts and disconnected nodes; extraction preserves induced links/titles/muted/params with relative positions and
+rejects zero/multiple boundaries or disconnected/protected/unknown selections; apply allocates fresh ids,
+deep-copies mutable fields, rewires the original link and leaves graph/counter/history untouched on every invalid
+link or fragment; one document undo step restores the exact pre-apply graph and redo restores the result; muted
+and scalar utility chains validate and evaluate through `evaluate_job`. WP6-4 is complete.
