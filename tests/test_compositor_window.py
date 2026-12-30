@@ -2261,3 +2261,101 @@ def test_multi_viewer_active_label_and_dims_in_facts(compositor, qapp, tmp_path)
     assert "Composite 16 × 12" in window.statusBar().currentMessage()
     assert window.composite is not None and window.composite.shape[:2] == (12, 16)
     assert calls == []                                                   # without an evaluation call
+
+
+# --- WP5-6: active viewer selection and raw-composite save integration ------------------------------------------
+def test_active_viewer_selection_updates_composite_without_reevaluation(compositor, monkeypatch, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    viewer_a = graph.viewer_node()
+    viewer_a.title_override = "A view"
+    viewer_b = window.document.add_node("viewer", 520, 260)
+    viewer_b.title_override = "B view"
+    resize = window.document.add_node("resize", 220, 100, {"width": 6, "height": 4, "filter": "Bilinear"})
+    window.document.connect(graph.input_node().id, resize.id, "output", "input")
+    window.document.connect(resize.id, viewer_b.id, "output", "input")
+    assert window.evaluate_sync()
+    assert window._composites[viewer_a.id].shape == (8, 12, 4)
+    assert window._composites[viewer_b.id].shape == (4, 6, 4)
+
+    calls: list[int] = []
+    real_runner = window._job_runner
+
+    def spy(job_graph, job_image, **kwargs):
+        calls.append(1)
+        return real_runner(job_graph, job_image, **kwargs)
+
+    window._job_runner = spy
+    saved: list[np.ndarray] = []
+
+    def capture_save(composite, *_args, **_kwargs):
+        saved.append(composite)
+        return None
+
+    monkeypatch.setattr(window_module, "save_composite", capture_save)
+
+    window.canvas.select(viewer_b.id)
+    assert window._active_viewer_id == viewer_b.id
+    assert window.composite is window._composites[viewer_b.id]
+    assert not calls and not window._timer.isActive()
+    np.testing.assert_array_equal(_qimage_rgba(window.canvas.viewer_image(viewer_b.id)),
+                                  to_display_rgba8(window._composites[viewer_b.id], window.display_transform))
+    facts_b = _plain_html(window.panel.composite_facts.text())
+    assert "B view" in facts_b and "6 × 4" in facts_b and "12 × 8" not in facts_b
+    assert "Composite 6 × 4" in window.statusBar().currentMessage()
+    window._write(tmp_path / "b.png", format_for_path("b.png"), SaveOptions(depth=16))
+    assert saved and saved[-1] is window._composites[viewer_b.id]
+
+    window.canvas.select(viewer_a.id)
+    assert window._active_viewer_id == viewer_a.id
+    assert window.composite is window._composites[viewer_a.id]
+    assert not calls and not window._timer.isActive()
+    np.testing.assert_array_equal(_qimage_rgba(window.canvas.viewer_image(viewer_a.id)),
+                                  to_display_rgba8(window._composites[viewer_a.id], window.display_transform))
+    facts_a = _plain_html(window.panel.composite_facts.text())
+    assert "A view" in facts_a and "12 × 8" in facts_a and "6 × 4" not in facts_a
+    assert "Composite 12 × 8" in window.statusBar().currentMessage()
+    window._write(tmp_path / "a.png", format_for_path("a.png"), SaveOptions(depth=16))
+    assert saved and saved[-1] is window._composites[viewer_a.id]
+
+
+def test_cache_cleanup_releases_ownership_and_save_uses_raw_composite(compositor, monkeypatch, tmp_path):
+    window, _settings = compositor
+    source = _png8(tmp_path / "source.png", (70, 140, 210, 255), size=(12, 8))
+    window.open_with_path(source)
+    graph = window.document.graph
+    resize = window.document.add_node("resize", 220, 100, {"width": 6, "height": 4, "filter": "Bilinear"})
+    window.document.connect(graph.input_node().id, resize.id, "output", "input")
+    window.document.connect(resize.id, graph.viewer_node().id, "output", "input")
+    assert window.evaluate_sync()
+    cache_obj = window.cache
+    assert cache_obj is not None and cache_obj.stats().entries > 0
+    stats_before = cache_obj.stats()
+    raw = window.composite
+    assert raw is not None and raw.shape == (4, 6, 4)
+    assert raw.shape[:2] != window.image.pixels.shape[:2]
+    raw_before = raw.copy()
+
+    saved: list[np.ndarray] = []
+
+    def capture_save(composite, *_args, **_kwargs):
+        saved.append(composite)
+        return None
+
+    monkeypatch.setattr(window_module, "save_composite", capture_save)
+    window._write(tmp_path / "out.png", format_for_path("out.png"), SaveOptions(depth=16))
+    assert saved and saved[-1] is raw
+    assert saved[-1].shape == (4, 6, 4)
+    assert cache_obj.stats() == stats_before
+    np.testing.assert_array_equal(raw, raw_before)
+
+    window._cleanup_evaluation()
+    assert window.cache is None
+    assert not window._timer.isActive()
+    assert window._worker_pool.activeThreadCount() == 0
+    window._cleanup_evaluation()
+    assert window.cache is None
+    window.close()
+    assert window.cache is None

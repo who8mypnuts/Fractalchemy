@@ -28,6 +28,7 @@ class CompositorDocument:
         self._listeners: list[Callable[[], None]] = []
         self._gesture = False
         self._gesture_recorded = False
+        self.graph_replace_count = 0
 
     # --- listeners ------------------------------------------------------------------------------------------
     def add_listener(self, callback: Callable[[], None]) -> None:
@@ -136,7 +137,14 @@ class CompositorDocument:
 
     def replace_graph(self, graph: CompositorGraph) -> bool:
         """Replace the whole graph as one undo step (loading a preset); returns whether it changed."""
-        return self._apply(lambda: setattr(self, "graph", graph))[1]
+        before = self.graph.to_dict()
+        self.graph = graph
+        if self.graph.to_dict() == before:
+            return False
+        self.graph_replace_count += 1
+        self._record(before)
+        self._notify()
+        return True
 
     def add_node(self, kind: str, x: float, y: float, params: dict | None = None) -> GraphNode | None:
         """Add a node; returns it (or None for an unknown kind)."""

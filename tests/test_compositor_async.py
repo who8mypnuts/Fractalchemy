@@ -2038,3 +2038,234 @@ def test_legacy_window_behaviour_through_new_seam(compositor_window, tmp_path, q
     assert window.wait_for_evaluation()
     window.document.redo()
     assert window.wait_for_evaluation()
+
+
+# --- WP5-6: window session cache lifecycle and invalidation -----------------------------------------------------
+def test_window_owns_session_cache_passed_to_every_job(compositor_window, tmp_path, monkeypatch):
+    from importlib import import_module
+
+    window, _settings = compositor_window
+    assert isinstance(window.cache, NodeCache)
+    assert window.cache.stats().limit_bytes == config.COMPOSITOR_CACHE_BYTES
+    cache_obj = window.cache
+    seen_caches = []
+    real_runner = evaluate_job
+
+    def spy(graph, image, **kwargs):
+        seen_caches.append(kwargs.get("cache"))
+        return real_runner(graph, image, **kwargs)
+
+    window._job_runner = spy
+    source = _wp5_png(tmp_path / "cache.png")
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    assert seen_caches and seen_caches[-1] is cache_obj
+
+    exposure = window.document.add_node("exposure", 160, 80, {"gain": 1.5})
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+    assert len(seen_caches) >= 2
+    assert all(passed is cache_obj for passed in seen_caches)
+    assert window.cache is cache_obj
+    assert cache_obj.stats().bytes <= cache_obj.stats().limit_bytes
+
+    window_module = import_module("fractalchemy.ui.compositor.window")
+    for module in (window_module, evaluate_module):
+        assert not any(isinstance(value, NodeCache) for value in vars(module).values())
+
+
+def test_window_reuses_cached_unaffected_branch_across_edits(compositor_window, tmp_path, monkeypatch):
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "branches.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+
+    graph = window.document.graph
+    input_node = graph.input_node()
+    viewer_a = graph.viewer_node()
+    exposure = window.document.add_node("exposure", 120, 0, {"gain": 1.5})
+    invert = window.document.add_node("invert", 120, 160)
+    viewer_b = window.document.add_node("viewer", 260, 160)
+    window.document.connect(input_node.id, exposure.id)
+    window.document.connect(exposure.id, viewer_a.id)
+    window.document.connect(input_node.id, invert.id)
+    window.document.connect(invert.id, viewer_b.id)
+
+    calls: list[str] = []
+    real_process = evaluate_module.process_node
+
+    def counting(kind, inputs, params, context):
+        calls.append(kind)
+        return real_process(kind, inputs, params, context)
+
+    monkeypatch.setattr(evaluate_module, "process_node", counting)
+    assert window.evaluate_sync()
+    assert Counter(calls)["exposure"] == 1
+    assert Counter(calls)["invert"] == 1
+
+    window.document.set_param(invert.id, "channels", "RGB and Alpha")
+    assert window.wait_for_evaluation()
+    assert Counter(calls)["exposure"] == 1
+    assert Counter(calls)["invert"] == 2
+    assert window.cache.stats().entries > 0
+
+    reference = evaluate_job(window.document.graph.copy(), window.image.pixels,
+                             source_path=window._source_path, frame=window.frame, cache=None,
+                             source_token=window._source_token)
+    for viewer_id in (viewer_a.id, viewer_b.id):
+        np.testing.assert_allclose(window._composites[viewer_id], reference.images[viewer_id],
+                                   atol=1e-6, rtol=0)
+
+
+def test_source_reload_invalidates_input_and_dependents(compositor_window, tmp_path, monkeypatch):
+    from fractalchemy.ui.compositor import window as window_module
+
+    window, _settings = compositor_window
+    source = _wp5_png(tmp_path / "reload.png", (128, 128, 128, 255), size=(8, 6))
+    loads: list[str] = []
+    real_load = window_module.load_image
+
+    def tracked_load(path):
+        loads.append(str(path))
+        return real_load(path)
+
+    monkeypatch.setattr(window_module, "load_image", tracked_load)
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    cache_obj = window.cache
+    assert cache_obj.stats().entries > 0
+    token = window._source_token
+    load_count = len(loads)
+
+    _wp5_png(source, (255, 255, 255, 255), size=(8, 6))
+    window.refresh()
+    assert window._source_token == token + 1
+    assert window.cache is cache_obj
+    assert cache_obj.stats().entries == 0 and cache_obj.stats().bytes == 0
+    assert len(loads) == load_count + 1
+    assert window.wait_for_evaluation()
+    assert loads[-1] == str(source)
+    assert window.composite is not None
+    np.testing.assert_allclose(window.composite[..., :3], 1.0, atol=1e-4, rtol=0)
+    np.testing.assert_allclose(window.composite[..., 3], 1.0, atol=1e-4, rtol=0)
+    assert cache_obj.stats().entries > 0
+
+    token_after_refresh = window._source_token
+    assert window.cache.stats().entries > 0
+    window.open_with_path(source)
+    assert window._source_token == token_after_refresh + 1
+    assert window.cache is cache_obj
+    assert cache_obj.stats().entries == 0 and cache_obj.stats().bytes == 0
+    assert window.wait_for_evaluation()
+    assert cache_obj.stats().entries > 0
+
+
+def test_frame_and_source_shape_changes_never_show_stale_cache(compositor_window, tmp_path):
+    window, _settings = compositor_window
+    source_a = _wp5_png(tmp_path / "shape_a.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source_a)
+    graph = window.document.graph
+    time_node = window.document.add_node("time", 120, 60)
+    ramp = window.document.add_node("color_ramp", 300, 60)
+    window.document.connect(time_node.id, ramp.id)
+    window.document.connect(ramp.id, graph.viewer_node().id)
+    assert window.evaluate_sync()
+    frame_zero = window.composite.copy()
+    assert frame_zero[..., 0].max() == 0.0
+
+    window.set_frame(5)
+    assert window.wait_for_evaluation()
+    fresh_five = evaluate_job(window.document.graph.copy(), window.image.pixels,
+                              source_path=window._source_path, frame=5, cache=None,
+                              source_token=window._source_token)
+    viewer_id = graph.viewer_node().id
+    np.testing.assert_allclose(window.composite, fresh_five.images[viewer_id], atol=1e-6, rtol=0)
+
+    window.set_frame(0)
+    assert window.wait_for_evaluation()
+    np.testing.assert_allclose(window.composite, frame_zero, atol=1e-6, rtol=0)
+
+    assert window.document.reset_to_default()
+    assert window.wait_for_evaluation()
+    source_b = _wp5_png(tmp_path / "shape_b.png", (40, 100, 200, 255), size=(12, 4))
+    token = window._source_token
+    window.open_with_path(source_b)
+    assert window._source_token == token + 1
+    assert window.wait_for_evaluation()
+    assert window.composite is not None and window.composite.shape == (4, 12, 4)
+    expected_input = evaluate_job(window.document.graph.copy(), window.image.pixels,
+                                  source_path=window._source_path, frame=window.frame, cache=None,
+                                  source_token=window._source_token)
+    np.testing.assert_allclose(window.composite, expected_input.images[window.document.graph.viewer_node().id],
+                               atol=1e-6, rtol=0)
+
+    graph = window.document.graph
+    resize = window.document.add_node("resize", 220, 100, {"width": 5, "height": 3, "filter": "Bilinear"})
+    window.document.connect(graph.input_node().id, resize.id, "output", "input")
+    window.document.connect(resize.id, graph.viewer_node().id, "output", "input")
+    assert window.wait_for_evaluation()
+    assert window.composite is not None and window.composite.shape == (3, 5, 4)
+    assert all(image.shape != (4, 12, 4) for image in window._composites.values())
+
+
+@pytest.mark.parametrize("trigger", ["_load_preset", "reset_to_default", "open_with_path", "replace_graph"])
+def test_graph_replacing_actions_advance_generation_and_clear_cache_or_invalidate(
+        compositor_window, tmp_path, trigger):
+    from tests.conftest import wait_until
+    from fractalchemy.compositor.io import save_preset
+
+    window, settings = compositor_window
+    source_a = _wp5_png(tmp_path / "replace_a.png", (128, 128, 128, 255), size=(8, 6))
+    source_b = _wp5_png(tmp_path / "replace_b.png", (220, 100, 40, 255), size=(10, 4))
+    if trigger == "_load_preset":
+        save_preset(settings, "fresh preset", CompositorGraph.default())
+    window.open_with_path(source_a)
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160, 80, {"gain": 1.5})
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+    cache_obj = window.cache
+    assert cache_obj.stats().entries > 0
+    token_before = window._source_token
+
+    state = _WP5BlockingRunner()
+    window._job_runner = state.runner
+    window._schedule_evaluation()
+    wait_until(lambda: bool(state.started))
+    generation_slow = window._evaluation_generation
+    window._job_runner = evaluate_job
+
+    if trigger == "_load_preset":
+        window._load_preset("fresh preset")
+    elif trigger == "reset_to_default":
+        assert window.document.reset_to_default()
+    elif trigger == "open_with_path":
+        window.open_with_path(source_b)
+    else:
+        replacement = CompositorGraph.default()
+        replacement_exposure = replacement.add_node("exposure", 150, 0, {"gain": 2.0})
+        replacement.connect(replacement.input_node().id, replacement_exposure.id)
+        replacement.connect(replacement_exposure.id, replacement.viewer_node().id)
+        assert window.document.replace_graph(replacement)
+
+    assert window._evaluation_generation > generation_slow
+    assert window.cache is cache_obj
+    stats = cache_obj.stats()
+    assert stats.entries == 0 and stats.bytes == 0
+    assert stats.limit_bytes == config.COMPOSITOR_CACHE_BYTES
+    assert window._source_token == token_before + (1 if trigger == "open_with_path" else 0)
+    assert state.cancels[0]() is True
+
+    state.releases[0].set()
+    assert window.wait_for_evaluation()
+    assert window.composite is not None and window.image is not None
+    viewer = window.document.graph.viewer_node()
+    reference = evaluate_job(window.document.graph.copy(), window.image.pixels,
+                             source_path=window._source_path, frame=window.frame, cache=None,
+                             source_token=window._source_token)
+    np.testing.assert_allclose(window.composite, reference.images[viewer.id], atol=1e-5, rtol=0)
+    assert cache_obj.stats().entries > 0
+    assert cache_obj.stats().bytes <= cache_obj.stats().limit_bytes

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QInputDialog,
                                QSpinBox, QSplitter, QStatusBar, QToolBar, QToolButton, QWidget)
 
 from ... import config
+from ...compositor.cache import NodeCache
 from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
 from ...compositor.diagnostics import EvaluationDiagnostic, format_diagnostic
 from ...compositor.document import CompositorDocument
@@ -73,10 +74,11 @@ class CompositorWindow(QMainWindow):
         self._evaluation_done = True                   # no evaluation pending at construction
         self._evaluation_generation = 0                # monotonic token; every request advances it
         self._closing = False                          # set once a close/hide cleanup has cancelled jobs
-        self._source_token = 0                         # source identity for cache fingerprints (WP5-6 owns reloads)
-        self.cache = None                              # session cache (WP5-6 wires one in)
+        self._source_token = 0                         # source identity for cache fingerprints
+        self.cache = NodeCache(config.COMPOSITOR_CACHE_BYTES)  # session cache owned by this window
         self._job_runner = evaluate_job                # the default job, invoked off the GUI thread
         self.document = CompositorDocument(CompositorGraph.default())
+        self._seen_graph_replace_count = self.document.graph_replace_count
         self.canvas = GraphCanvas(self.document, self)
         self.panel = FactsPanel(self)
         self.properties = PropertiesPanel(self)
@@ -312,6 +314,9 @@ class CompositorWindow(QMainWindow):
 
     def _read_source(self) -> None:
         """(Re-)read the source file from disk and request a fresh evaluation."""
+        self._source_token += 1
+        if self.cache is not None:
+            self.cache.clear()
         self._schedule_evaluation()
         self.canvas.clear_viewer_images()
         self._composites = {}
@@ -346,6 +351,10 @@ class CompositorWindow(QMainWindow):
 
     # --- evaluation -------------------------------------------------------------------------------------------
     def _on_changed(self) -> None:
+        if self.document.graph_replace_count != self._seen_graph_replace_count:
+            self._seen_graph_replace_count = self.document.graph_replace_count
+            if self.cache is not None:
+                self.cache.clear()
         self._persist()
         node = self.document.graph.nodes.get(self.canvas.selected) if self.canvas.selected else None
         self.properties.set_node(node)
@@ -698,6 +707,8 @@ class CompositorWindow(QMainWindow):
     def bring_to_front(self) -> None:
         """Show, raise and focus the window (without changing its source)."""
         self._closing = False
+        if self.cache is None:
+            self.cache = NodeCache(config.COMPOSITOR_CACHE_BYTES)
         bring_to_front(self)
 
     def closeEvent(self, event: QCloseEvent) -> None:

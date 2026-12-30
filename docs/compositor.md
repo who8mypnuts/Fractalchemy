@@ -271,6 +271,18 @@ and releases the cache reference. Tests use the deterministic `wait_for_evaluati
 seams instead of sleeps; cancellation is cooperative and checked between nodes / input pulls, not inside C or SciPy
 calls.
 
+The session cache is window-owned and bounded (WP5-6): one `NodeCache(config.COMPOSITOR_CACHE_BYTES)` instance lives
+on `window.cache` and is passed to every evaluation job, with no module-global cache. Reloading the source
+(`open_with_path`, `refresh`, `_read_source`) increments the monotonic `_source_token` and clears the cache in place
+before scheduling, so old pixels and dependents are never reused; the same `NodeCache` object stays alive. Graph
+replacing actions (successful preset load, reset to default and the shared `replace_graph` path used by future
+import/recover actions) also clear the existing cache in place and advance the evaluation generation, while
+undo/redo and ordinary edits retain cached entries and rely on fingerprint invalidation. Selecting an Output via
+`canvas.select` updates the active viewer, `window.composite`, facts and the canvas image from the stored
+`_composites` without scheduling a job, and saving passes that raw active composite directly to the writer (no proxy
+array). `_cleanup_evaluation()` releases cache ownership (`window.cache is None`); `bring_to_front` allocates a fresh
+bounded cache if the hidden window is shown again.
+
 ## Image contract and alpha
 
 Every `Value` travelling between processors is a **linear, straight-alpha `(H, W, 4)` float32 image** (or a typed
