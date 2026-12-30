@@ -14,8 +14,9 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..render.output import format_for_path, read_embedded_graph_json
 from .colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
-from .graph import CompositorGraph
+from .graph import CompositorGraph, parse_graph_strict
 
 if TYPE_CHECKING:                                    # the core stays importable without Qt; persistence needs it
     from PySide6.QtCore import QSettings
@@ -119,6 +120,39 @@ def delete_preset(settings: QSettings, name: str) -> bool:
     return True
 
 
-__all__ = ["GRAPHS_KEY", "PRESETS_KEY", "DISPLAY_TRANSFORM_KEY", "graph_key", "load_display_transform",
-           "save_display_transform", "load_graph", "save_graph", "forget_graph", "load_presets", "save_preset",
-           "delete_preset"]
+EMBEDDED_GRAPH_SUFFIXES = (".png", ".exr", ".svg")
+
+
+def read_embedded_graph(path: str | Path) -> tuple[CompositorGraph | None, str | None]:
+    """Read, strictly parse and validate an embedded compositor graph from a PNG / EXR / SVG.
+
+    Returns `(graph, None)` on success or `(None, error_text)` for unsupported formats, missing
+    metadata, read/decode failures, malformed JSON/shape or validation problems.  Never raises for
+    those cases and never falls back to recipe metadata.
+    """
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix not in EMBEDDED_GRAPH_SUFFIXES:
+        fmt = format_for_path(p)
+        label = f"{fmt.label} ({suffix})" if fmt is not None else (suffix or "(none)")
+        return None, (f"Unsupported format {label} for embedded graph recovery "
+                      f"(recipe-only formats do not carry graphs); supported formats are PNG, EXR and SVG")
+    try:
+        raw = read_embedded_graph_json(p)
+    except Exception as exc:  # noqa: BLE001 - recover helper must report read/decode failures, never raise
+        return None, f"Could not read {p}: {exc}"
+    if not raw:
+        return None, f"No embedded graph found in {p}"
+    try:
+        graph = parse_graph_strict(raw)
+    except Exception as exc:  # noqa: BLE001 - helper must report malformed graphs, never raise
+        return None, f"Embedded graph parse error in {p}: {exc}"
+    problems = graph.validate()
+    if problems:
+        return None, f"Embedded graph validation failed in {p}: {'; '.join(problems)}"
+    return graph, None
+
+
+__all__ = ["GRAPHS_KEY", "PRESETS_KEY", "DISPLAY_TRANSFORM_KEY", "EMBEDDED_GRAPH_SUFFIXES", "graph_key",
+           "load_display_transform", "save_display_transform", "load_graph", "save_graph", "forget_graph",
+           "load_presets", "save_preset", "delete_preset", "read_embedded_graph"]

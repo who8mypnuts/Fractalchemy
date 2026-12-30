@@ -503,6 +503,16 @@ boundary by format:
   silently).
 * **Recipe** — the grading recipe (the node list in order with its parameters, plus the source path) is embedded as
   plain text on both paths (PNG text chunk, JPEG comment, TIFF description, EXR attribute / parameters block).
+* **Machine-readable graph** — compositor saves also embed the schema-v3 graph JSON via the additive
+  `SaveOptions.graph_json` field (`save_composite(..., *, graph_json=...)`, forwarded by the window):
+  PNG `tEXt` keyword `fractalchemy_graph`, EXR attribute `fractalchemy:graph`, and an SVG comment
+  `<!--fractalchemy_graph\n{json}\n-->` immediately after the recipe comment (every ASCII hyphen in the SVG JSON is
+  escaped as `\u002d` so an XML comment can never contain `--`). The JSON is always `sort_keys=True,
+  ensure_ascii=True`; recipe-only formats (TIFF, JPEG, WebP, AVIF, HEIF, JXL, BMP) never carry or return it, and an
+  empty `graph_json` leaves bytes identical to the pre-baseline writer. `render/output.read_embedded_graph_json(path)`
+  returns the raw metadata string whenever present (even malformed) or `None`; `compositor/io.read_embedded_graph`
+  parses it with `parse_graph_strict`, validates connectivity and returns `(graph, None)` or `(None, error_text)`
+  without raising or falling back to recipe data. Existing recipe readers still read only the first comment/chunk.
 * **Renderer output unchanged** — render windows keep their own `OutputPanel` defaults (16-bit, display-referred)
   and shared `save_image` colour pipeline; the compositor's linear EXR path is additive and does not alter what the
   renderer writes.

@@ -13,13 +13,13 @@ from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLineEdit, QSpinBox, QWidget
 
-from fractalchemy.compositor import CompositorGraph, evaluate
+from fractalchemy.compositor import CompositorGraph, evaluate, parse_graph_strict
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.diagnostics import EvaluationDiagnostic
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.io import (DISPLAY_TRANSFORM_KEY, load_display_transform, load_graph, load_presets,
-                                        save_display_transform)
+                                        read_embedded_graph, save_display_transform)
 from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS
 from fractalchemy.fragments.animation import AnimationSettings
 from fractalchemy.fragments.gl.final import FragFinalResult
@@ -28,8 +28,8 @@ from fractalchemy.render.exr import read_exr_attributes, write_exr
 from fractalchemy.render.final_engine import FinalResult
 from fractalchemy.render.final_service import FinalOutcome
 from fractalchemy.render.final_settings import FinalRenderSettings
-from fractalchemy.render.output import (SaveOptions, format_for_path, output_format, read_embedded_parameters,
-                                        save_image)
+from fractalchemy.render.output import (SaveOptions, format_for_path, output_format,
+                                        read_embedded_graph_json, read_embedded_parameters, save_image)
 from fractalchemy.solid.hdri import read_exr_planes
 from fractalchemy.ui.animation_document import AnimationDocument
 from fractalchemy.ui.animation_render_window import AnimationRenderWindow
@@ -686,6 +686,80 @@ def test_saving_writes_png_and_exr_with_the_recipe(compositor, monkeypatch, tmp_
     np.testing.assert_allclose(planes["R"], expected, rtol=1e-3, atol=1e-6)
 
 
+
+def test_save_composite_embeds_graph_json_for_compositor_saves(compositor, monkeypatch, tmp_path):
+    """WP6-2: direct save_composite and window._write embed the v3 graph JSON on LDR and linear saves."""
+    import json
+
+    composite = np.full((2, 2, 4), (0.5, 0.25, 0.125, 1.0), dtype=np.float32)
+    recipe_text = "Fractalchemy compositor recipe\n- Exposure: gain=1.5\n"
+    graph = CompositorGraph.default()
+    graph.title = "Café -- 東京"
+    assert graph.validate() == []
+    graph_json = json.dumps(graph.to_dict(), sort_keys=True, ensure_ascii=True)
+
+    # direct calls: graph_json embeds alongside the recipe on PNG / EXR / SVG, and the default embeds none
+    for key, filename, depth in (("png", "direct.png", 16), ("exr", "direct.exr", 32), ("svg", "direct.svg", 8)):
+        path = tmp_path / filename
+        fmt = output_format(key)
+        options = SaveOptions(depth=depth)
+        assert save_dialog_module.save_composite(composite, path, fmt, options, recipe_text,
+                                                 graph_json=graph_json) == path
+        raw = read_embedded_graph_json(path)
+        assert raw == (graph_json.replace("-", "\\u002d") if key == "svg" else graph_json)
+        assert parse_graph_strict(raw).to_dict() == graph.to_dict()
+        assert read_embedded_parameters(path, "compositor") == recipe_text
+        recovered, error = read_embedded_graph(path)
+        assert error is None and recovered is not None and recovered.to_dict() == graph.to_dict()
+
+        bare = tmp_path / f"bare.{key}"
+        save_dialog_module.save_composite(composite, bare, fmt, options, recipe_text)
+        assert read_embedded_graph_json(bare) is None
+        assert read_embedded_parameters(bare, "compositor") == recipe_text
+
+    # window._write forwards exactly six positional args plus the exact graph_json keyword
+    window, _settings = compositor
+    window.open_with_path(_png(tmp_path / "source.png"))
+    node = window.document.add_node("exposure", 200, 320, {"gain": 1.5})
+    window.document.connect(window.document.graph.input_node().id, node.id)
+    window.document.connect(node.id, window.document.graph.viewer_node().id)
+    window.document.graph.title = "Café -- 東京"
+    assert window.wait_for_evaluation()
+    expected_window_json = json.dumps(window.document.graph.to_dict(), sort_keys=True, ensure_ascii=True)
+    calls = []
+
+    def fake_save_composite(*args, **kwargs):
+        calls.append((args, kwargs))
+        return Path(args[1])
+
+    monkeypatch.setattr(window_module, "save_composite", fake_save_composite)
+    window._write(tmp_path / "forward.png", output_format("png"), SaveOptions(depth=16))
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert len(args) == 6
+    assert args[1] == tmp_path / "forward.png" and args[2].key == "png" and args[3].depth == 16
+    assert kwargs == {"graph_json": expected_window_json}
+    assert parse_graph_strict(kwargs["graph_json"]).to_dict() == window.document.graph.to_dict()
+
+    # window save paths (LDR PNG/SVG and linear EXR) embed graph and recipe on disk
+    monkeypatch.undo()
+    for key, filename, options in (("png", "window.png", SaveOptions(depth=16)),
+                                   ("exr", "window.exr", SaveOptions(depth=32)),
+                                   ("svg", "window.svg", SaveOptions(quality=95))):
+        target = tmp_path / filename
+        monkeypatch.setattr(window_module, "CompositorSaveDialog",
+                            lambda _default, _parent=None, t=target, o=options: _StubSaveDialog(t, o))
+        window.save_as()
+        assert target.exists()
+        raw = read_embedded_graph_json(target)
+        assert raw == (expected_window_json.replace("-", "\\u002d") if key == "svg" else expected_window_json)
+        assert parse_graph_strict(raw).to_dict() == window.document.graph.to_dict()
+        assert "Exposure" in read_embedded_parameters(target, "compositor")
+        assert "gain=1.5" in read_embedded_parameters(target, "compositor")
+        recovered, error = read_embedded_graph(target)
+        assert error is None and recovered is not None and recovered.to_dict() == window.document.graph.to_dict()
+
+
 def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
@@ -695,7 +769,7 @@ def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monk
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda default, _parent=None: defaults.append(default) or _StubSaveDialog(target))
     monkeypatch.setattr(window_module, "save_composite",
-                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb":
+                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb", **_kwargs:
                         written.append(Path(path)) or Path(path))
     window.save()
     window.save()
@@ -713,7 +787,7 @@ def test_save_as_writes_versions_and_save_keeps_the_last_one(compositor, monkeyp
                         lambda default, _parent=None: defaults.append(default)
                         or _StubSaveDialog(second if len(defaults) == 2 else first))
     monkeypatch.setattr(window_module, "save_composite",
-                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb":
+                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb", **_kwargs:
                         written.append(Path(path)) or Path(path))
     window.save_as()
     window.save_as()
@@ -731,7 +805,8 @@ def test_a_new_source_asks_for_a_destination_again(compositor, monkeypatch, tmp_
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda default, _parent=None: built.append(default) or _StubSaveDialog(next(targets)))
     monkeypatch.setattr(window_module, "save_composite",
-                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb": Path(path))
+                        lambda _composite, path, _fmt, _options, _text, _display_transform="srgb", **_kwargs:
+                        Path(path))
     window.save()
     window.open_with_path(_png(tmp_path / "second.png"))
     assert window.wait_for_evaluation()
@@ -1611,9 +1686,9 @@ def test_save_uses_active_viewer_composite_not_other_viewer(compositor, monkeypa
     real_save = window_module.save_composite
     composites: list[np.ndarray] = []
 
-    def recording_save(composite, path, fmt, options, text, display_transform="srgb"):
+    def recording_save(composite, path, fmt, options, text, display_transform="srgb", **kwargs):
         composites.append(composite)
-        return real_save(composite, path, fmt, options, text, display_transform)
+        return real_save(composite, path, fmt, options, text, display_transform, **kwargs)
 
     monkeypatch.setattr(window_module, "save_composite", recording_save)
     window.canvas.select(primary.id)

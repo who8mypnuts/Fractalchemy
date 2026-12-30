@@ -133,7 +133,7 @@ class SaveOptions:
         parameters: Flame XML to embed ("" = none).
         attributes: Extra metadata (name → text) for formats with free-form headers (OpenEXR).
         parameters_key: The PNG text keyword / EXR attribute the parameters go under (`flame`; `frAg` for fragments).
-        graph_json: A compositor graph document to embed in OpenEXR (`fractalchemy:graph`; "" = none).
+        graph_json: A compositor graph JSON document to embed in PNG / OpenEXR / SVG; "" = none.
     """
     depth: int = 8
     transparent: bool = False
@@ -168,11 +168,11 @@ def save_image(image: np.ndarray, path: str | Path, fmt: OutputFormat, options: 
     if fmt.key == "exr":
         _write_exr_image(path, image, alpha, options)
     elif fmt.key == "png":
-        write_png(path, image, alpha, depth16, options.parameters, options.parameters_key)
+        write_png(path, image, alpha, depth16, options.parameters, options.parameters_key, options.graph_json)
     elif fmt.key == "tiff" and depth16:
         write_tiff16(path, image, alpha, options.parameters)
     elif fmt.key == "svg":
-        _write_svg(path, image, alpha, options.parameters)
+        _write_svg(path, image, alpha, options.parameters, options.graph_json)
     else:
         _write_pillow(path, image, fmt, alpha, options)
 
@@ -296,10 +296,14 @@ def save_linear_image(image: np.ndarray, path: str | Path, fmt: OutputFormat, op
 
 
 # --- SVG ------------------------------------------------------------------------------------------
-def _write_svg(path: Path, image: np.ndarray, alpha: bool, parameters: str) -> None:
+def _write_svg(path: Path, image: np.ndarray, alpha: bool, parameters: str, graph_json: str = "") -> None:
     height, width = image.shape[:2]
     png = base64.b64encode(png_bytes(image, alpha, False, "")).decode("ascii")
     comment = f"<!--\n{_xml_comment_safe(parameters)}\n-->\n" if parameters else ""
+    if graph_json:
+        # Contract escape: every ASCII hyphen becomes \u002d so the XML comment can never contain "--".
+        svg_json = graph_json.replace("-", "\\u002d")
+        comment += f"<!--fractalchemy_graph\n{svg_json}\n-->\n"
     svg = (f'<?xml version="1.0" encoding="UTF-8"?>\n{comment}'
            f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
            f'width="{width}" height="{height}" viewBox="0 0 {width} {height}">\n'
@@ -336,6 +340,40 @@ def read_embedded_parameters(path: str | Path, key: str = PARAMETERS_KEY) -> str
     return None
 
 
+PNG_GRAPH_KEY = "fractalchemy_graph"
+EXR_GRAPH_KEY = "fractalchemy:graph"
+SVG_GRAPH_MARKER = "<!--fractalchemy_graph\n"
+
+
+def read_embedded_graph_json(path: str | Path) -> str | None:
+    """The raw embedded compositor graph JSON from a PNG / EXR / SVG, or None when absent or unsupported.
+
+    The string is returned verbatim (even if malformed JSON); validate it with `parse_graph_strict`.
+    Recipe-only formats never return a graph from their recipe metadata.
+    """
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix == ".exr":
+        return read_exr_attributes(p).get(EXR_GRAPH_KEY)
+    if suffix == ".svg":
+        text = p.read_text(encoding="utf-8", errors="replace")
+        start = text.find(SVG_GRAPH_MARKER)
+        if start < 0:
+            return None
+        value_start = start + len(SVG_GRAPH_MARKER)
+        end = text.find("\n-->", value_start)
+        return text[value_start:end] if end >= 0 else None
+    if suffix == ".png":
+        with Image.open(p) as im:
+            value = im.info.get(PNG_GRAPH_KEY)
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        return value if isinstance(value, str) else None
+    return None
+
+
 __all__ = ["OutputFormat", "FORMATS", "FORMAT_BY_KEY", "DEPTH_LABELS", "FLOAT_DEPTH_LABELS", "output_format", "format_for_path",
            "with_extension", "size_problem",
-           "SaveOptions", "save_image", "save_linear_image", "write_sidecar", "parameters_text", "read_embedded_parameters"]
+           "SaveOptions", "save_image", "save_linear_image", "write_sidecar", "parameters_text",
+           "read_embedded_parameters", "read_embedded_graph_json", "PNG_GRAPH_KEY", "EXR_GRAPH_KEY",
+           "SVG_GRAPH_MARKER"]

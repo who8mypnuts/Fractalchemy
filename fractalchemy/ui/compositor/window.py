@@ -9,6 +9,7 @@ debounce (`config.COMPOSITOR_EVAL_MS`); the viewer shows the composite scaled to
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -686,8 +687,9 @@ class CompositorWindow(QMainWindow):
             options = SaveOptions()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
+            graph_json = json.dumps(self.document.graph.to_dict(), sort_keys=True, ensure_ascii=True)
             save_composite(self.composite, path, fmt, options, recipe(self.document.graph, self._source_path),
-                           self._display_transform)
+                           self._display_transform, graph_json=graph_json)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, WINDOW_TITLE, f"Could not save the composite:\n{exc}")
             return

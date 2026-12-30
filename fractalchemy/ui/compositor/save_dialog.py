@@ -140,14 +140,14 @@ class CompositorSaveDialog(QDialog):
 
 
 def save_composite(composite, path: str | Path, fmt, options: SaveOptions, recipe_text: str,
-                   display_transform: str = "srgb") -> Path:
+                   display_transform: str = "srgb", *, graph_json: str = "") -> Path:
     """Write a linear straight-alpha composite through the shared writer; returns the file path.
 
     OpenEXR keeps the composite scene-linear (no uint16 quantisation, HDR values preserved); the
     display-referred formats are converted through `display_transform` first, exactly as before.
     """
     path = Path(path)
-    options = replace(options, parameters=recipe_text, parameters_key="compositor",
+    options = replace(options, parameters=recipe_text, parameters_key="compositor", graph_json=graph_json,
                       attributes={**options.attributes, "fractalchemy:recipe": recipe_text})
     if fmt.key == "exr":
         save_linear_image(composite, path, fmt, options)
