@@ -14,14 +14,15 @@ from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QLineEdit, QSpinBox, QWidget
 
-from fractalchemy.compositor import CompositorGraph, evaluate, io as io_module, parse_graph_strict
+from fractalchemy.compositor import (CompositorGraph, EffectFragment, GraphNode, Link, builtin_effects,
+                                     evaluate, io as io_module, parse_graph_strict)
 from fractalchemy.compositor import nodes as node_module
 from fractalchemy.compositor.colour import to_display_rgba8, to_display_uint16
 from fractalchemy.compositor.diagnostics import EvaluationDiagnostic
 from fractalchemy.compositor.images import load_image
 from fractalchemy.compositor.io import (DISPLAY_TRANSFORM_KEY, load_display_transform, load_graph, load_presets,
                                         read_embedded_graph, save_display_transform)
-from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS
+from fractalchemy.compositor.nodes import ADDABLE_KINDS, NODE_KINDS, default_params
 from fractalchemy.fragments.animation import AnimationSettings
 from fractalchemy.fragments.gl.final import FragFinalResult
 from fractalchemy.fragments.gl.final_job import FragOutcome
@@ -2682,3 +2683,415 @@ def test_fcomp_constants_extensions_and_presets_unchanged(compositor_window, mon
     assert load_graph(settings, source).to_dict() == window.document.graph.to_dict()
     assert {name: graph.to_dict() for name, graph in load_presets(settings).items()} == presets_before
     assert "exported.fcomp.json" not in load_presets(settings)
+
+
+# --- WP6-6: apply-effect and import-effect UI actions ------------------------------------------------------------
+def _job_spy(window):
+    """Count evaluation jobs submitted through the window's runner."""
+    jobs = []
+    real_runner = window._job_runner
+
+    def spy(*args, **kwargs):
+        jobs.append(1)
+        return real_runner(*args, **kwargs)
+
+    window._job_runner = spy
+    return jobs
+
+
+def _settings_snapshot(settings):
+    settings.sync()
+    return {key: settings.value(key) for key in settings.allKeys()}
+
+
+def _state_snapshot(window, settings, jobs):
+    settings.sync()
+    return {
+        "graph": window.document.graph.to_dict(),
+        "undo": [dict(step) for step in window.document._undo],
+        "redo": [dict(step) for step in window.document._redo],
+        "counter": window.document.graph._counter,
+        "selection": window.canvas.selected,
+        "link": window.canvas.selected_link,
+        "settings": {key: settings.value(key) for key in settings.allKeys()},
+        "generation": window._evaluation_generation,
+        "jobs": len(jobs),
+    }
+
+
+def _effects_submenu(menu):
+    matches = [action.menu() for action in menu.actions()
+               if action.menu() is not None and action.text() == "Effects"]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def _builtin_actions(menu):
+    actions = [action for action in menu.actions() if not action.isSeparator()]
+    builtins = list(builtin_effects())
+    assert [action.text() for action in actions] == [f.title for f in builtins] + ["Import Effect…"]
+    assert [action.data() for action in actions[:-1]] == [f.name for f in builtins]
+    return actions
+
+
+def _bw_cyclic_fragment():
+    """An otherwise well-formed fragment whose two merge nodes form a cycle."""
+    return EffectFragment(
+        name="Cyclic", title="Cyclic",
+        nodes=[
+            GraphNode("__input__", "__effect_input__", 0.0, 0.0, {}, "Input", False),
+            GraphNode("a", "merge", 100.0, 0.0, default_params("merge"), "", False),
+            GraphNode("b", "merge", 220.0, 0.0, default_params("merge"), "", False),
+            GraphNode("__output__", "__effect_output__", 340.0, 0.0, {}, "Output", False),
+        ],
+        links=[
+            Link("__input__", "a", "output", "a"),
+            Link("a", "b", "output", "a"),
+            Link("b", "a", "output", "b"),
+            Link("b", "__output__", "output", "input"),
+        ],
+    )
+
+
+def test_selected_link_accessor_select_link_and_context_menu_effect_actions(compositor_window, monkeypatch):
+    window, _settings = compositor_window
+    canvas = window.canvas
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 140.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    link = next(link for link in graph.links if link.source == exposure.id)
+    assert canvas.selected is None and canvas.selected_link is None
+
+    events = []
+    canvas.selection_changed.connect(events.append)
+    assert canvas.select_link(link) is True
+    assert canvas.selected_link == link and canvas.selected is None
+    assert events == [None]
+    assert canvas.select_link(link) is True and events == [None]       # already selected: no duplicate signal
+
+    selectable = cells.node_rect(graph.nodes[exposure.id])
+    mouse_press(canvas, canvas.world_to_screen(selectable.center()))
+    mouse_release(canvas, canvas.world_to_screen(selectable.center()))
+    assert canvas.selected == exposure.id and canvas.selected_link is None
+    assert events[-1] == exposure.id
+    events.clear()
+    assert canvas.select_link(link) is True and events == [None]
+    assert canvas.select_link(Link("missing-1", "missing-2")) is False
+    assert canvas.selected_link == link and events == [None]
+
+    builtins = list(builtin_effects())
+    assert [action.text() for action in window.effects_menu.actions() if not action.isSeparator()] == \
+        [f.title for f in builtins] + ["Import Effect…"]
+    menu_actions = _builtin_actions(window.effects_menu)
+    assert window.import_effect_action is menu_actions[-1]
+    assert window.effects_menu.actions()[len(builtins)].isSeparator()
+    assert all(action.isEnabled() for action in menu_actions)
+
+    menus = []
+    real_menu = canvas_module.QMenu
+
+    class CapturingMenu(real_menu):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            menus.append(self)
+
+        def exec(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(canvas_module, "QMenu", CapturingMenu)
+    canvas._context_menu(canvas.world_to_screen(_wire_midpoint(graph, link)))
+    link_menu = menus[-1]
+    assert "Delete link" in [action.text() for action in link_menu.actions()]
+    effects = _effects_submenu(link_menu)
+    context_actions = _builtin_actions(effects)
+    assert all(action.isEnabled() for action in context_actions)
+    assert any(action.isSeparator() for action in effects.actions())
+    assert not any("save selection" in action.text().lower()
+                   for action in link_menu.actions() + effects.actions())
+
+    canvas._context_menu(canvas.world_to_screen(selectable.center()))
+    node_menu = menus[-1]
+    node_texts = [action.text() for action in node_menu.actions()]
+    assert {"Collapse Node", "Duplicate", "Delete"}.issubset(node_texts)
+    node_effects = _effects_submenu(node_menu)
+    node_actions = _builtin_actions(node_effects)
+    assert all(not action.isEnabled() for action in node_actions)
+    assert not any("save selection" in action.text().lower()
+                   for action in node_menu.actions() + node_effects.actions())
+
+    # With a node selected (no wire), the window actions are disabled and triggering them is a no-op.
+    canvas.select(exposure.id)
+    assert all(not action.isEnabled() for action in menu_actions)
+    before = (graph.to_dict(), len(window.document._undo), len(window.document._redo),
+              window._evaluation_generation)
+    dialogs = []
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                        lambda *args, **kwargs: dialogs.append(args) or ("", ""))
+    for action in menu_actions:
+        action.trigger()
+    assert dialogs == []
+    assert (graph.to_dict(), len(window.document._undo), len(window.document._redo),
+            window._evaluation_generation) == before
+
+    # Clicking a wire selects it and enables the actions.
+    monkeypatch.setattr(canvas_module, "QMenu", real_menu)
+    mouse_press(canvas, canvas.world_to_screen(_wire_midpoint(graph, link)))
+    mouse_release(canvas, canvas.world_to_screen(_wire_midpoint(graph, link)))
+    assert canvas.selected_link == link
+    assert all(action.isEnabled() for action in menu_actions)
+
+    # Disabled context-menu actions do not emit or release a built-in on a no-wire click.
+    menus.clear()
+    monkeypatch.setattr(canvas_module, "QMenu", CapturingMenu)
+    canvas.select(exposure.id)
+    emitted = []
+    canvas.effect_requested.connect(emitted.append)
+    canvas.import_effect_requested.connect(lambda: emitted.append("import"))
+    canvas._context_menu(canvas.world_to_screen(selectable.center()))
+    for action in _builtin_actions(_effects_submenu(menus[-1])):
+        assert not action.isEnabled()
+        action.trigger()
+    assert emitted == []
+
+
+def test_apply_builtin_effect_to_selected_wire_one_undo_persist_selects_and_evaluates(compositor_window, tmp_path):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (192, 64, 32, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    link = graph.links[0]
+    before_graph = graph.to_dict()
+    before_nodes = set(graph.nodes)
+    before_composite = window.composite.copy()
+    assert window.canvas.select_link(link) is True
+
+    actions = _builtin_actions(window.effects_menu)
+    action = next(item for item in actions if item.data() == "Black & White")
+    assert action.isEnabled()
+    undo_before = len(window.document._undo)
+    action.trigger()
+    assert window.wait_for_evaluation()
+
+    inserted = [node_id for node_id in graph.nodes if node_id not in before_nodes]
+    fragment = next(f for f in builtin_effects() if f.name == "Black & White")
+    real_nodes = [node for node in fragment.nodes if node.kind not in ("__effect_input__", "__effect_output__")]
+    assert [graph.nodes[node_id].kind for node_id in inserted] == [node.kind for node in real_nodes]
+    assert link not in graph.links and graph.validate() == []
+    assert window.canvas.selected == inserted[-1]
+    assert window.canvas.selected_link is None
+    assert len(window.document._undo) == undo_before + 1 and not window.document.can_redo
+    assert window.statusBar().currentMessage().startswith("Applied")
+    assert load_graph(settings, source).to_dict() == graph.to_dict()
+    assert window.composite is not None and not window.canvas._viewer_image.isNull()
+    assert not np.allclose(window.composite, before_composite)
+    np.testing.assert_allclose(window.composite[..., 0], window.composite[..., 1], atol=1e-4)
+    np.testing.assert_allclose(window.composite[..., 1], window.composite[..., 2], atol=1e-4)
+    after_graph = graph.to_dict()
+
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == before_graph
+    window.document.redo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == after_graph
+    assert load_graph(settings, source).to_dict() == after_graph
+
+
+def test_apply_imported_effect_valid_and_invalid_cancel(compositor_window, monkeypatch, tmp_path):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (160, 100, 50, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    jobs = _job_spy(window)
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    opened = {"path": "", "filter": None}
+
+    def fake_open(_parent, _caption, _start, filter_text, *_args, **_kwargs):
+        opened["filter"] = filter_text
+        return (opened["path"], "")
+
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
+    graph = window.document.graph
+    baseline_link = graph.links[0]
+    assert window.canvas.select_link(baseline_link) is True
+    valid_file = tmp_path / "imported.fxe.json"
+    fragment_data = builtin_effects()[0].to_dict()
+    fragment_data["name"] = "Imported Test"
+    fragment_data["title"] = "Imported Test"
+
+    # Cancel: silent, no state change or evaluation.
+    baseline = _state_snapshot(window, settings, jobs)
+    status = window.statusBar().currentMessage()
+    opened["path"] = ""
+    window.import_effect_action.trigger()
+    assert opened["filter"] == window_module.EFFECT_FILTER == "Effect files (*.fxe.json)"
+    assert warnings == [] and jobs == [] and window.statusBar().currentMessage() == status
+    assert _state_snapshot(window, settings, jobs) == baseline
+
+    # Malformed JSON: one warning, state untouched, original link still selected.
+    bad = tmp_path / "malformed.fxe.json"
+    bad.write_text("{not json", encoding="utf-8")
+    opened["path"] = str(bad)
+    warnings.clear()
+    window.import_effect_action.trigger()
+    assert len(warnings) == 1 and "json" in warnings[0][2].lower()
+    assert "json" in window.statusBar().currentMessage().lower()
+    assert _state_snapshot(window, settings, jobs) == baseline
+    assert window.canvas.selected_link == baseline_link
+    assert window.canvas.selected is None and jobs == []
+
+    # Successful retry on the same path after the error.
+    valid_file.write_text(json.dumps(fragment_data), encoding="utf-8")
+    opened["path"] = str(valid_file)
+    warnings.clear()
+    graph = window.document.graph
+    before_nodes = set(graph.nodes)
+    undo_before = len(window.document._undo)
+    window.import_effect_action.trigger()
+    assert window.wait_for_evaluation()
+    assert warnings == []
+    inserted = [node_id for node_id in graph.nodes if node_id not in before_nodes]
+    assert inserted and window.canvas.selected == inserted[-1]
+    assert graph.validate() == []
+    assert baseline_link not in graph.links
+    assert len(window.document._undo) == undo_before + 1
+    assert not window.canvas._viewer_image.isNull()
+    assert window.statusBar().currentMessage().startswith("Applied")
+    assert load_graph(settings, source).to_dict() == graph.to_dict()
+
+    # Undo back to the baseline, re-select its wire, and test unknown-kind and non-image failures.
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == baseline["graph"]
+    baseline_link = window.document.graph.links[0]
+    assert window.canvas.select_link(baseline_link) is True
+    jobs.clear()
+
+    unknown = tmp_path / "unknown.fxe.json"
+    unknown_data = dict(fragment_data)
+    unknown_data["nodes"] = [dict(node) for node in fragment_data["nodes"]]
+    unknown_data["nodes"][1]["kind"] = "definitely_unknown"
+    unknown.write_text(json.dumps(unknown_data), encoding="utf-8")
+    before = _state_snapshot(window, settings, jobs)
+    opened["path"] = str(unknown)
+    warnings.clear()
+    window.import_effect_action.trigger()
+    assert len(warnings) == 1 and "unknown" in warnings[0][2].lower()
+    assert _state_snapshot(window, settings, jobs) == before
+    assert window.canvas.selected_link == baseline_link and jobs == []
+
+    scalar_graph = CompositorGraph()
+    time_node = scalar_graph.add_node("time", 0.0, 0.0)
+    math_node = scalar_graph.add_node("math", 200.0, 0.0)
+    scalar_graph.connect(time_node.id, math_node.id, "output", "input")
+    scalar_link = scalar_graph.links[0]
+    window.document.replace_graph(scalar_graph)
+    assert window.wait_for_evaluation()
+    assert window.canvas.select_link(scalar_link) is True
+    jobs.clear()
+    before = _state_snapshot(window, settings, jobs)
+    opened["path"] = str(valid_file)
+    warnings.clear()
+    undo_before = len(window.document._undo)
+    window.import_effect_action.trigger()
+    assert len(warnings) == 1 and "image link" in warnings[0][2].lower()
+    assert "image link" in window.statusBar().currentMessage().lower()
+    assert _state_snapshot(window, settings, jobs) == before
+    assert window.canvas.selected_link == scalar_link and len(window.document._undo) == undo_before
+    assert jobs == []
+
+
+def test_apply_effect_without_wire_and_disabled_actions_noop(compositor_window, monkeypatch, tmp_path):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (140, 90, 40, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    jobs = _job_spy(window)
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    dialog_calls = []
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                        lambda *args, **kwargs: dialog_calls.append(args) or ("", ""))
+    fragment = builtin_effects()[0]
+    actions = _builtin_actions(window.effects_menu)
+    assert window.import_effect_action is actions[-1]
+    assert all(not action.isEnabled() for action in actions)
+
+    baseline = _state_snapshot(window, settings, jobs)
+    assert window.apply_effect_fragment(fragment) is None
+    assert window.statusBar().currentMessage() == "Select a wire to apply an effect"
+    assert _state_snapshot(window, settings, jobs) == baseline
+    assert warnings == [] and jobs == []
+
+    for action in actions:
+        action.trigger()
+    assert dialog_calls == [] and warnings == [] and jobs == []
+    assert _state_snapshot(window, settings, jobs)["graph"] == baseline["graph"]
+    assert _state_snapshot(window, settings, jobs)["undo"] == baseline["undo"]
+    assert _state_snapshot(window, settings, jobs)["redo"] == baseline["redo"]
+
+    window.canvas.select(window.document.graph.viewer_node().id)
+    assert all(not action.isEnabled() for action in actions)
+    baseline = _state_snapshot(window, settings, jobs)
+    assert window.apply_effect_fragment(fragment) is None
+    assert window.statusBar().currentMessage() == "Select a wire to apply an effect"
+    for action in actions:
+        action.trigger()
+    assert dialog_calls == [] and _state_snapshot(window, settings, jobs) == baseline
+
+    # Input -> Viewer is protected but still a valid apply target.
+    graph = window.document.graph
+    link = graph.links[0]
+    before_nodes = set(graph.nodes)
+    assert window.canvas.select_link(link) is True
+    assert all(action.isEnabled() for action in actions)
+    undo_before = len(window.document._undo)
+    builtin_action = next(action for action in actions if action.data() == fragment.name)
+    builtin_action.trigger()
+    assert window.wait_for_evaluation()
+    inserted = [node_id for node_id in graph.nodes if node_id not in before_nodes]
+    assert graph.validate() == [] and link not in graph.links and inserted
+    assert window.canvas.selected == inserted[-1] and window.canvas.selected_link is None
+    assert len(window.document._undo) == undo_before + 1
+    assert window.statusBar().currentMessage().startswith("Applied")
+    assert warnings == [] and not window.canvas._viewer_image.isNull()
+    assert load_graph(settings, source).to_dict() == graph.to_dict()
+
+
+@pytest.mark.parametrize("case", ["scalar-link", "cyclic-fragment"])
+def test_apply_effect_core_error_before_mutation_reports_status(compositor_window, monkeypatch, tmp_path, case):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 96, 64, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    jobs = _job_spy(window)
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    if case == "scalar-link":
+        scalar_graph = CompositorGraph()
+        time_node = scalar_graph.add_node("time", 0.0, 0.0)
+        math_node = scalar_graph.add_node("math", 200.0, 0.0)
+        scalar_graph.connect(time_node.id, math_node.id, "output", "input")
+        scalar_link = scalar_graph.links[0]
+        window.document.replace_graph(scalar_graph)
+        assert window.wait_for_evaluation()
+        assert window.canvas.select_link(scalar_link) is True
+        fragment = builtin_effects()[0]
+        expected = "image link"
+    else:
+        link = window.document.graph.links[0]
+        assert window.canvas.select_link(link) is True
+        fragment = _bw_cyclic_fragment()
+        assert any("cycle" in problem for problem in fragment.validate())
+        expected = "cycle"
+
+    jobs.clear()
+    before = _state_snapshot(window, settings, jobs)
+    assert window.apply_effect_fragment(fragment) is None
+    assert len(warnings) == 1 and expected in warnings[0][2].lower()
+    assert expected in window.statusBar().currentMessage().lower()
+    assert _state_snapshot(window, settings, jobs) == before
+    assert jobs == [] and not window._timer.isActive()

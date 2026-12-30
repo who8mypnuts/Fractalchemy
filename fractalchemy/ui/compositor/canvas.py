@@ -15,6 +15,7 @@ from PySide6.QtGui import QFont, QImage, QKeyEvent, QMouseEvent, QPainter, QPain
 from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QWidget
 
 from ...compositor.document import CompositorDocument
+from ...compositor.effects import builtin_effects
 from ...compositor.graph import GraphNode, Link, sockets_compatible
 from ...compositor.nodes import NODE_KINDS, ParamSpec
 from ...widgets.theming import theme_color
@@ -63,11 +64,15 @@ class GraphCanvas(QWidget):
             empty-canvas context menu; the window shows the searchable Add popup there).
         browse_requested(): The input node's Browse button was clicked.
         status(str): A one-line remark for the status bar.
+        effect_requested(object): A built-in effect chosen from the context menu.
+        import_effect_requested(): Import Effect… chosen from the context menu.
     """
     selection_changed = Signal(object)
     add_requested = Signal(QPointF)
     browse_requested = Signal()
     status = Signal(str)
+    effect_requested = Signal(object)
+    import_effect_requested = Signal()
 
     def __init__(self, document: CompositorDocument, parent: QWidget | None = None):
         super().__init__(parent)
@@ -180,17 +185,44 @@ class GraphCanvas(QWidget):
         """The selected node id, if any."""
         return self._selected
 
+    @property
+    def selected_link(self) -> Link | None:
+        """The selected wire, if any."""
+        return self._selected_link
+
+    def select_link(self, link: Link) -> bool:
+        """Select `link` (clearing node selection); False when it is not in the graph."""
+        if link not in self.document.graph.links:
+            return False
+        changed = self._selected_link != link or self._selected is not None
+        self._selected = None
+        self._selected_link = link
+        if changed:
+            self.selection_changed.emit(None)
+            self.update()
+        return True
+
     def select(self, node_id: str | None) -> None:
         """Select a node (None clears the selection and the selected link)."""
+        had_link = self._selected_link is not None
         if node_id != self._selected:
             self._selected = node_id
             self._selected_link = None
             self.selection_changed.emit(node_id)
             self.update()
+        elif had_link:
+            self._selected_link = None
+            self.selection_changed.emit(node_id)
+            self.update()
+
+    def set_selection(self, node_ids) -> None:
+        """Select `node_ids` with the last id as the primary node."""
+        ids = list(node_ids)
+        self.select(ids[-1] if ids else None)
 
     def clear_selection(self) -> None:
         """Clear both the selected node and the selected link (after the graph is replaced)."""
-        had_selection = self._selected is not None
+        had_selection = self._selected is not None or self._selected_link is not None
         self._selected = None
         self._selected_link = None
         if had_selection:
@@ -231,9 +263,11 @@ class GraphCanvas(QWidget):
     def delete_selected(self) -> None:
         """Delete the selected node (unless protected) or link."""
         if self._selected_link is not None:
-            if self.document.remove_link(self._selected_link):
-                self._selected_link = None
-                self.update()
+            link = self._selected_link
+            self._selected_link = None
+            if not self.document.remove_link(link):
+                self._selected_link = link
+            self.update()
             return
         if self._selected is None:
             return
@@ -558,10 +592,7 @@ class GraphCanvas(QWidget):
             return
         link = self._link_at(world)
         if link is not None:
-            self._selected = None
-            self._selected_link = link
-            self.selection_changed.emit(None)
-            self.update()
+            self.select_link(link)
             return
         node = self._node_at(world)
         if node is not None:
@@ -746,9 +777,9 @@ class GraphCanvas(QWidget):
         if not links:
             self.status.emit("No links cut")
             return 0
-        count = self.document.remove_links(links)
         if self._selected_link in links:
             self._selected_link = None
+        count = self.document.remove_links(links)
         self.status.emit(f"Cut {count} link{'s' if count != 1 else ''}")
         return count
 
@@ -831,15 +862,36 @@ class GraphCanvas(QWidget):
                 action = menu.addAction(f"The {node.title} node cannot be deleted")
                 action.setEnabled(False)
         elif link is not None:
+            self.select_link(link)
             menu.addAction("Delete link", lambda: self._delete_link(link))
         else:
             menu.addAction("Add node…", lambda: self.add_requested.emit(world))
+        if callable(getattr(menu, "addMenu", None)):
+            if callable(getattr(menu, "addSeparator", None)):
+                menu.addSeparator()
+            effects = menu.addMenu("Effects")
+            has_link = self._selected_link is not None
+            for fragment in builtin_effects():
+                action = effects.addAction(fragment.title)
+                action.setData(fragment.name)
+                action.setEnabled(has_link)
+                action.triggered.connect(lambda _checked=False, chosen=fragment:
+                                         self.effect_requested.emit(chosen))
+            if callable(getattr(effects, "addSeparator", None)):
+                effects.addSeparator()
+            import_action = effects.addAction("Import Effect…")
+            import_action.setEnabled(has_link)
+            import_action.triggered.connect(lambda _checked=False: self.import_effect_requested.emit())
         menu.exec(self.mapToGlobal(position.toPoint()))
 
     def _delete_link(self, link: Link) -> None:
-        if self.document.remove_link(link):
+        selected = self._selected_link == link
+        if selected:
             self._selected_link = None
-            self.update()
+        if not self.document.remove_link(link):
+            if selected:
+                self._selected_link = link
+        self.update()
 
 
 def _distance(a: QPointF, b: QPointF) -> float:

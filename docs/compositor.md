@@ -50,6 +50,16 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   appended when missing); *Graph ▸ Import Graph…* replaces the graph from such a file in one undo step, keeps it
   persisted under the current source path and re-evaluates. Import strictly validates the file before touching the
   graph; errors show one warning and leave the graph, history, selection, settings and evaluation unchanged.
+* **Effects** — *Effects ▾* lists the built-in effects (Black & White, Crisp Detail, Soft Bloom, Warm Film Grade, in
+  package file-name order) followed by *Import Effect…*. Clicking a wire selects it; node selection clears the wire
+  selection. Effect actions are enabled only while a wire is selected, and the canvas right-click menu offers the
+  same built-ins and *Import Effect…* under its *Effects* submenu (alongside the existing node/link actions).
+  Applying a built-in or an imported `.fxe.json` (open-filter `Effect files (*.fxe.json)`) strictly validates the
+  fragment and the selected Image link before mutating anything, splices the cloned nodes with fresh ids into that
+  wire as one undo step, selects the inserted nodes with the last as primary, persists and re-evaluates, and reports
+  status starting `Applied`. Invalid or incompatible effects warn once with the reason and leave the graph, undo
+  history, selection, saved settings and evaluation unchanged; an import-dialog cancel is silent. Saving the
+  current selection as an effect is deferred until multi-selection lands (WP7-8).
 * **Wiring** — drag from an output socket to an input socket to wire or rewire; drop on a node body and the first
   free compatible input takes the wire. Drag an unwired, single-image-in/out node onto a wire to splice it in
   (`source → node → target`, one undo step; the wire highlights while the drop is valid). A node with several ports

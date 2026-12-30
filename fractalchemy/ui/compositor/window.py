@@ -23,6 +23,7 @@ from ...compositor.cache import NodeCache
 from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
 from ...compositor.diagnostics import EvaluationDiagnostic, format_diagnostic
 from ...compositor.document import CompositorDocument
+from ...compositor.effects import EffectFragment, builtin_effects, load_effect_file
 from ...compositor.evaluate import EvaluationResult, evaluate_job, recipe, to_display_rgba8
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
@@ -43,6 +44,7 @@ WINDOW_TITLE = "Compositor"
 SETTINGS_GROUP = "compositor"
 GEOMETRY_KEY = f"{SETTINGS_GROUP}/geometry"
 GRAPH_FILTER = "Compositor graph (*.fcomp.json)"
+EFFECT_FILTER = "Effect files (*.fxe.json)"
 IMAGE_FILTER = ";;".join([f"{f.label} (*{' *'.join(f.extensions)})" for f in FORMATS if f.key != "svg"]
                          + ["All images (*.png *.tif *.tiff *.jpg *.jpeg *.bmp *.webp *.exr)"])
 
@@ -164,6 +166,21 @@ class CompositorWindow(QMainWindow):
         self.graph_menu.addAction(self.export_graph_action)
         self.graph_menu.addAction(self.import_graph_action)
 
+        self._builtin_effects = tuple(builtin_effects())
+        self.effects_menu = self.menuBar().addMenu("Effects")
+        self._effect_actions: list[QAction] = []
+        for fragment in self._builtin_effects:
+            action = QAction(fragment.title, self)
+            action.setData(fragment.name)
+            action.triggered.connect(lambda _checked=False, chosen=fragment:
+                                     self.apply_effect_fragment(chosen))
+            self.effects_menu.addAction(action)
+            self._effect_actions.append(action)
+        self.effects_menu.addSeparator()
+        self.import_effect_action = QAction("Import Effect…", self)
+        self.import_effect_action.triggered.connect(self._import_effect)
+        self.effects_menu.addAction(self.import_effect_action)
+
         self.toolbar = QToolBar("Compositor", self)
         self.toolbar.setMovable(False)
         self.toolbar.addWidget(self.add_button)
@@ -203,6 +220,8 @@ class CompositorWindow(QMainWindow):
         self.canvas.browse_requested.connect(self._browse)
         self.canvas.status.connect(lambda message: self.statusBar().showMessage(message, 6000))
         self.canvas.selection_changed.connect(self._on_selection_changed)
+        self.canvas.effect_requested.connect(self.apply_effect_fragment)
+        self.canvas.import_effect_requested.connect(self._import_effect)
         self.panel.browse_requested.connect(self._browse)
         self.panel.path_changed.connect(self._set_source_path)
         self.properties.changed.connect(self._on_property_changed)
@@ -555,6 +574,10 @@ class CompositorWindow(QMainWindow):
         self.redo_action.setEnabled(self.document.can_redo)
         self.save_action.setEnabled(self.composite is not None)
         self.save_as_action.setEnabled(self.composite is not None)
+        has_link = self.canvas.selected_link is not None
+        for action in self._effect_actions:
+            action.setEnabled(has_link)
+        self.import_effect_action.setEnabled(has_link)
         self.setWindowTitle(f"{WINDOW_TITLE} — {Path(self._source_path).name}" if self._source_path else WINDOW_TITLE)
 
     def _recolour(self, _theme=None) -> None:
@@ -639,6 +662,38 @@ class CompositorWindow(QMainWindow):
         self.properties.set_node(None)
         if self.document.replace_graph(graph):
             self.statusBar().showMessage(f"Loaded preset {name}", 5000)
+
+    # --- effects (.fxe.json) ----------------------------------------------------------------------------------
+    def apply_effect_fragment(self, fragment: EffectFragment) -> list[str] | None:
+        """Splice `fragment` into the selected wire as one undo step and select the inserted nodes."""
+        link = self.canvas.selected_link
+        if link is None:
+            self.statusBar().showMessage("Select a wire to apply an effect", 6000)
+            return None
+        try:
+            inserted = self.document.apply_effect(link, fragment)
+        except ValueError as exc:
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not apply the effect:\n{exc}")
+            self.statusBar().showMessage(f"Apply effect failed: {exc}", 8000)
+            return None
+        self.canvas.set_selection(inserted)
+        message = f"Applied {fragment.title or fragment.name}"
+        self._status_after_evaluation = message
+        self.statusBar().showMessage(message, 6000)
+        return inserted
+
+    def _import_effect(self) -> None:
+        """Load a validated effect file and apply it to the selected wire."""
+        chosen, _selected = QFileDialog.getOpenFileName(self, "Import Effect", "", EFFECT_FILTER)
+        if not chosen:
+            return
+        try:
+            fragment = load_effect_file(chosen)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not load the effect:\n{exc}")
+            self.statusBar().showMessage(f"Import effect failed: {exc}", 8000)
+            return
+        self.apply_effect_fragment(fragment)
 
     # --- graph files (.fcomp.json) ----------------------------------------------------------------------------
     def _export_graph(self) -> None:
