@@ -2020,3 +2020,68 @@ WP5 exit criteria verified: window-owned worker pool and deterministic test seam
 evaluation with generation/source-token discard, cooperative cancellation, teardown guard cleanup, session cache
 reuse/invalidation and bounded memory, parameter-aware lazy Switch validation/evaluation, and muted bypass/warning
 semantics with raw-composite output and no proxy path. WP5 is complete.
+
+## Compositor WP6 — portable graphs, reusable effects and built-in looks (in progress)
+
+* **WP6-1 (`c11b79f`) — finalise graph schema v3 with optional metadata and split strict/tolerant readers** —
+  `CompositorGraph.to_dict()` now emits schema version 3 with the exact top-level keys
+  `{"version", "counter", "title", "nodes", "links"}`, node keys `{"id", "kind", "x", "y", "params", "title",
+  "muted"}` (on-disk `"title"` remains the dataclass `title_override`, and `muted` is always a bool) and link keys
+  `{"source", "target", "source_socket", "target_socket"}`. `CompositorGraph.title` defaults to `""` and is
+  preserved by `copy()`, `to_dict()`, `from_dict()`, document `replace_graph()` and undo/redo snapshots. The
+  tolerant `CompositorGraph.from_dict()` stays in use for QSettings graphs, presets, document undo/redo and copies:
+  it loads v1/v2/v3 data, ignores unknown extra fields, skips malformed nodes/links, accepts the legacy node
+  `title_override` alias only when `"title"` is absent (`"title"` wins when both exist), coerces non-string
+  titles to `""`, defaults missing muted to `False`, migrates v1 socket-less links onto the primary image sockets,
+  and sets `_counter = max(counter, max node-id suffix)`. The new strict `parse_graph_strict(data_or_json)`
+  (exported from `fractalchemy.compositor`) accepts only exact schema-v3 mappings or JSON strings and raises
+  `ValueError` with a clear reason for malformed JSON/scalars/non-objects, missing or extra top-level/node/link
+  keys, wrong version/counter/title/list types (including bool for numeric fields), duplicate/empty node ids,
+  unknown kinds, non-finite or bool coordinates, unknown or invalid params (missing declared params filled from
+  defaults; ParamSpec type/range/enum/colour/text/file validation), non-string titles or non-bool muted, missing
+  nodes/sockets, incompatible sockets, self-links, cycles and duplicate target sockets. It never returns a partial
+  graph or mutates input, deliberately leaves connectivity checks (`graph.validate()`) to callers that require a
+  runnable graph, and is not used by QSettings, presets, undo or document copies.
+
+  Existing schema-version assertions were updated deliberately: `tests/test_compositor_typed.py` pinned
+  `test_serialisation_keeps_every_socket_and_round_trips` now asserts `version == 3` and the exact new keys, the
+  WP5-4 mute serialisation test now expects always-present `muted`, and the frozen default graph in
+  `tests/test_compositor_domain.py` is v3 (`title: ""`, every node `muted: False`). New WP6-1 tests in
+  `tests/test_compositor_typed.py`:
+  `test_schema_v3_exact_shape_keys_and_full_roundtrip`,
+  `test_graph_title_api_copy_replace_and_default_empty`,
+  `test_v1_v2_fixtures_load_with_defaults_and_tolerant_malformed_skip`,
+  `test_tolerant_from_dict_accepts_title_override_alias`,
+  `test_document_undo_redo_replaces_preserve_v3_metadata`,
+  `test_parse_graph_strict_accepts_valid_v3_and_returns_independent_graph`,
+  `test_parse_graph_strict_rejects_each_malformed_shape_without_partial_graph` and
+  `test_strict_reader_does_not_apply_to_qsettings_undo_tolerance` (monkeypatches strict parsing to explode while
+  document undo, preset/graph persistence tolerance and corrupt-entry skipping still pass). New preset round-trip
+  coverage `test_preset_round_trip_preserves_v3_metadata` in `tests/test_compositor.py` pins graph title, node title,
+  mute state, params and complete v3 equality. `docs/compositor.md` documents the exact v3 shape, tolerant versus
+  strict reader split, alias precedence, v1 migration and connectivity boundary.
+
+### Verification (WP6-1)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py
+# 579 passed, 6 skipped (6 optional OpenEXR checks)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_typed.py \
+    tests/test_compositor_domain.py -k "serialisation or muted or wp61 or schema or title or v1_v2 or tolerant or parse_graph or document_undo"
+# 12 passed, 103 deselected
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_typed.py \
+    tests/test_compositor_domain.py tests/test_compositor_docs.py
+# 166 passed
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` context/audit (`build_project_context` tree, `audit_code_quality` on `graph.py` and
+`tests/test_compositor_typed.py`): T-001 security and T-002 boundaries clean, no hallucinated interface
+contracts; only pre-existing missing-docstring smells in `graph.py` plus test-style missing-docstring and
+long-test-function smells in the test module. WP6-1 exit criteria verified: v3 round-trip preserves graph/node
+metadata, params, counter and links; tolerant reader loads v1/v2 fixtures, accepts the title alias with `title`
+precedence and skips malformed entries; strict reader accepts valid dict/JSON and rejects each malformed shape
+with `ValueError` without partial results; document undo/redo/replace and QSettings/presets stay tolerant and
+never call the strict reader. WP6-1 is complete.
