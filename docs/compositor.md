@@ -517,13 +517,18 @@ Graphs live in `QSettings` under `compositor/graphs`:
 ```
 
 Every edit writes the current graph under its source path; switching the source stores the kept setup under the new
-path too. Graphs serialise as version 2: each link records its `source_socket` / `target_socket` and each node may carry
-a `title_override`. A version-1 graph (socket-less links) is migrated on load by attaching each link to its nodes'
-primary image sockets, so old sessions and presets keep opening. `GraphNode.to_dict()` writes `"muted": true` only when
-the node is muted and omits the key when false; `GraphNode.from_dict()` (and `CompositorGraph.from_dict()`) reads a
-missing key as `False`, tolerates unknown fields, and loads `true` as muted. `save_graph` / `load_graph` and
-`save_preset` / `load_presets` therefore preserve mute state, while graphs and presets saved before mute existed load
-unmuted. Opening a path in a fresh compositor restores its stored graph (or a fresh one), while changing the source of
+path too. Graphs serialise as schema version 3 with exact keys: top level `version` (3), `counter`, `title`,
+`nodes` and `links`; each node `id`, `kind`, `x`, `y`, `params`, `title` and `muted`; each link `source`, `target`,
+`source_socket` and `target_socket`. The tolerant reader (`CompositorGraph.from_dict`, used by QSettings, presets and
+undo snapshots) loads v1/v2/v3 graphs, ignores unknown fields, skips malformed entries, accepts the legacy node
+`title_override` alias (the on-disk `title` wins when both are present), coerces non-string titles to empty, defaults
+missing muted to `False`, and migrates socket-less version-1 links onto the primary image sockets, so old sessions and
+presets keep opening. The strict reader `parse_graph_strict` (for future imports, effects and embedded graphs) accepts
+only exact schema-v3 objects/JSON, validates node kinds/coordinates/complete params and typed link sockets,
+self-links/cycles/duplicate target sockets, and raises `ValueError` without returning a partial graph; it deliberately
+leaves connectivity checks to `validate()`. `save_graph` / `load_graph` and `save_preset` / `load_presets` preserve
+graph titles, node titles, mute state, counter and explicit sockets while graphs and presets saved before those fields
+existed load with empty titles and unmuted nodes. Opening a path in a fresh compositor restores its stored graph (or a fresh one), while changing the source of
 an open compositor never resets it. Named node setups live separately under `compositor/presets` as
 `{"<name>": {…graph…}}`, independent of any source path. The window geometry is stored under `compositor/geometry`, and
 the selected display transform is stored under `compositor/display_transform`. The

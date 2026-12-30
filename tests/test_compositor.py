@@ -567,6 +567,24 @@ def test_named_presets_round_trip_and_are_independent_of_source_paths(qapp, tmp_
     assert not delete_preset(settings, "Warm look")
 
 
+def test_preset_round_trip_preserves_v3_metadata(qapp, tmp_path):
+    settings = QSettings(str(tmp_path / "v3.ini"), QSettings.Format.IniFormat)
+    graph = CompositorGraph.default()
+    graph.title = "Look with metadata"
+    exposure = graph.add_node("exposure", 200.5, 300.5, {"gain": 1.25})
+    exposure.title_override = "Warm grade"
+    exposure.muted = True
+    graph.connect(graph.input_node().id, exposure.id, "output", "input")
+    graph.connect(exposure.id, graph.viewer_node().id, "output", "input")
+    save_preset(settings, "Metadata look", graph)
+    loaded = load_presets(settings)["Metadata look"]
+    assert loaded.title == "Look with metadata"
+    assert loaded.nodes[exposure.id].title_override == "Warm grade"
+    assert loaded.nodes[exposure.id].muted is True
+    assert loaded.to_dict() == graph.to_dict()
+    assert graph.copy().to_dict() == graph.to_dict()
+
+
 def test_replacing_the_graph_is_one_undo_step():
     document = CompositorDocument()
     replacement = CompositorGraph.default()

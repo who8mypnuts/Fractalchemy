@@ -12,8 +12,10 @@ The legacy node-level helpers (`connect(source, target)`, `incoming(target)`, `s
 
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Any, Iterable
 
 from .nodes import NODE_KINDS, NodeKind, SocketSpec, SocketType, default_params, parse_colour, required_inputs
 
@@ -69,33 +71,39 @@ class GraphNode:
         return GraphNode(self.id, self.kind, self.x, self.y, dict(self.params), self.title_override, self.muted)
 
     def to_dict(self) -> dict:
-        """A JSON-ready node entry; ``muted`` is written only when true (graph schema v2)."""
-        data = {
+        """A JSON-ready node entry (graph schema v3; ``title``/``muted`` always present)."""
+        return {
             "id": self.id,
             "kind": self.kind,
             "x": self.x,
             "y": self.y,
             "params": dict(self.params),
             "title": self.title_override,
+            "muted": bool(self.muted),
         }
-        if self.muted:
-            data["muted"] = True
-        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "GraphNode":
-        """Rebuild a node from a serialised entry; missing ``muted`` defaults to false."""
+        """Rebuild a node from a serialised entry tolerantly (missing title/muted default empty/false)."""
         if not isinstance(data, dict):
             raise TypeError("node entry must be a mapping")
         raw_params = data.get("params", {})
         params = dict(raw_params) if isinstance(raw_params, dict) else {}
+        x = _finite_coordinate(data.get("x", 0.0), "node x")
+        y = _finite_coordinate(data.get("y", 0.0), "node y")
+        if "title" in data:
+            title = data["title"] if isinstance(data["title"], str) else ""
+        elif "title_override" in data:
+            title = data["title_override"] if isinstance(data["title_override"], str) else ""
+        else:
+            title = ""
         return cls(
             str(data["id"]),
             str(data["kind"]),
-            float(data.get("x", 0.0)),
-            float(data.get("y", 0.0)),
+            float(x),
+            float(y),
             params,
-            str(data.get("title", "") or ""),
+            title,
             bool(data.get("muted", False)),
         )
 
@@ -145,6 +153,7 @@ class CompositorGraph:
             self.nodes[node.id] = node
         self.links: list[Link] = list(links or ())
         self._counter = 0
+        self.title = ""
 
     # --- construction --------------------------------------------------------------------------------------
     @classmethod
@@ -509,10 +518,11 @@ class CompositorGraph:
 
     # --- serialisation -------------------------------------------------------------------------------------
     def to_dict(self) -> dict:
-        """A JSON-ready description (ids preserved, so undo and persistence round-trip)."""
+        """A JSON-ready description (schema v3; ids preserved so undo and persistence round-trip)."""
         return {
-            "version": 2,
+            "version": 3,
             "counter": self._counter,
+            "title": self.title,
             "nodes": [n.to_dict() for n in self.nodes.values()],
             "links": [{"source": link.source, "target": link.target,
                        "source_socket": link.source_socket, "target_socket": link.target_socket}
@@ -521,15 +531,31 @@ class CompositorGraph:
 
     @classmethod
     def from_dict(cls, data: dict) -> "CompositorGraph":
-        """Rebuild a graph from `to_dict` output (v1 graphs are migrated; bad entries skipped)."""
-        version = int(data.get("version", 1) or 1)
-        graph = cls()
-        for raw in data.get("nodes", ()):
+        """Rebuild a graph tolerantly from v1/v2/v3 data (bad entries skipped; unknown fields ignored)."""
+        if not isinstance(data, dict):
+            raise TypeError("graph entry must be a mapping")
+        raw_version = data.get("version", 1)
+        if isinstance(raw_version, bool):
+            version = 1
+        else:
             try:
-                kind = str(raw["kind"])
-                if kind not in NODE_KINDS:
+                version = int(raw_version or 1)
+            except (TypeError, ValueError):
+                version = 1
+        graph = cls()
+        raw_title = data.get("title", "")
+        graph.title = raw_title if isinstance(raw_title, str) else ""
+        raw_nodes = data.get("nodes", ())
+        for raw in raw_nodes if isinstance(raw_nodes, (list, tuple)) else ():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                kind = raw["kind"]
+                if not isinstance(kind, str) or kind not in NODE_KINDS:
                     continue
                 node = GraphNode.from_dict(raw)
+                if not node.id or node.id in graph.nodes:
+                    continue
                 node.kind = kind
                 node.params = default_params(kind)
                 raw_params = raw.get("params", {})
@@ -540,22 +566,38 @@ class CompositorGraph:
                 graph.nodes[node.id] = node
             except (KeyError, TypeError, ValueError):
                 continue
-        for raw in data.get("links", ()):
+        raw_links = data.get("links", ())
+        for raw in raw_links if isinstance(raw_links, (list, tuple)) else ():
             try:
                 link = cls._link_from_dict(raw, version, graph)
             except (KeyError, TypeError, ValueError):
                 continue
             if link.source in graph.nodes and link.target in graph.nodes:
                 graph.links.append(link)
-        graph._counter = max(int(data.get("counter", 0)), _max_suffix(graph.nodes))
+        raw_counter = data.get("counter", 0)
+        try:
+            counter = 0 if isinstance(raw_counter, bool) else int(raw_counter)
+        except (TypeError, ValueError):
+            counter = 0
+        graph._counter = max(0, counter, _max_suffix(graph.nodes))
         return graph
 
     @staticmethod
     def _link_from_dict(raw: dict, version: int, graph: "CompositorGraph") -> Link:
         """One serialised link, mapping v1 (socketless) links onto the primary image sockets."""
-        source, target = str(raw["source"]), str(raw["target"])
+        if not isinstance(raw, dict):
+            raise TypeError("link entry must be a mapping")
+        source, target = raw["source"], raw["target"]
+        if not isinstance(source, str) or not isinstance(target, str) or not source or not target:
+            raise ValueError("link endpoints must be non-empty strings")
         if version >= 2 and "source_socket" in raw and "target_socket" in raw:
-            return Link(source, target, str(raw["source_socket"]), str(raw["target_socket"]))
+            source_socket, target_socket = raw["source_socket"], raw["target_socket"]
+            if not isinstance(source_socket, str) or not isinstance(target_socket, str):
+                raise ValueError("link sockets must be strings")
+            return Link(source, target, source_socket, target_socket)
+        for key in ("source_socket", "target_socket"):
+            if key in raw and not isinstance(raw[key], str):
+                raise ValueError("link sockets must be strings")
         source_node, target_node = graph.nodes.get(source), graph.nodes.get(target)
         source_socket = source_node.outputs[0].key if source_node is not None and source_node.outputs else "output"
         target_socket = target_node.inputs[0].key if target_node is not None and target_node.inputs else "input"
@@ -564,6 +606,13 @@ class CompositorGraph:
     def copy(self) -> "CompositorGraph":
         """An independent copy."""
         return CompositorGraph.from_dict(self.to_dict())
+
+
+def _finite_coordinate(value: Any, name: str) -> int | float:
+    """A finite int/float coordinate (bool rejected) for the tolerant reader."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be a finite number")
+    return value
 
 
 def _max_suffix(nodes: dict[str, GraphNode]) -> int:
@@ -576,4 +625,154 @@ def _max_suffix(nodes: dict[str, GraphNode]) -> int:
     return highest
 
 
-__all__ = ["CompositorGraph", "GraphNode", "Link", "sockets_compatible"]
+_GRAPH_KEYS = frozenset({"version", "counter", "title", "nodes", "links"})
+_NODE_KEYS = frozenset({"id", "kind", "x", "y", "params", "title", "muted"})
+_LINK_KEYS = frozenset({"source", "target", "source_socket", "target_socket"})
+
+
+def _strict_param_value(spec, value: Any) -> Any:
+    """Validate one present v3 param value strictly (no clamping or silent coercion)."""
+    if spec.kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"parameter {spec.name!r} must be a bool")
+        return value
+    if spec.kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"parameter {spec.name!r} must be an integer")
+        if value < spec.minimum or value > spec.maximum:
+            raise ValueError(f"parameter {spec.name!r} is outside [{spec.minimum}, {spec.maximum}]")
+        return value
+    if spec.kind == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError(f"parameter {spec.name!r} must be a finite number")
+        if value < spec.minimum or value > spec.maximum:
+            raise ValueError(f"parameter {spec.name!r} is outside [{spec.minimum}, {spec.maximum}]")
+        return float(value)
+    if spec.kind == "enum":
+        if not isinstance(value, str) or value not in spec.choices:
+            raise ValueError(f"parameter {spec.name!r} must be one of {spec.choices}")
+        return value
+    if spec.kind == "color":
+        if not isinstance(value, str):
+            raise ValueError(f"parameter {spec.name!r} must be a colour hex string")
+        normalised = parse_colour(value, "")
+        if not normalised:
+            raise ValueError(f"parameter {spec.name!r} must be a valid colour hex string")
+        return normalised
+    if spec.kind in ("text", "file"):
+        if not isinstance(value, str):
+            raise ValueError(f"parameter {spec.name!r} must be a string")
+        return value
+    raise ValueError(f"parameter {spec.name!r} has an unsupported kind {spec.kind!r}")
+
+
+def _strict_node(raw: Any, seen_ids: set[str]) -> GraphNode:
+    """Validate and rebuild one exact v3 node entry."""
+    if not isinstance(raw, dict):
+        raise ValueError("node entry must be a JSON object")
+    if set(raw) != _NODE_KEYS:
+        raise ValueError(f"node keys must be exactly {sorted(_NODE_KEYS)}")
+    node_id = raw["id"]
+    if not isinstance(node_id, str) or not node_id:
+        raise ValueError("node id must be a non-empty string")
+    if node_id in seen_ids:
+        raise ValueError(f"duplicate node id {node_id!r}")
+    kind = raw["kind"]
+    if not isinstance(kind, str) or kind not in NODE_KINDS:
+        raise ValueError(f"unknown node kind {kind!r}")
+    x = _finite_coordinate(raw["x"], "node x")
+    y = _finite_coordinate(raw["y"], "node y")
+    raw_params = raw["params"]
+    if not isinstance(raw_params, dict):
+        raise ValueError(f"params of node {node_id!r} must be an object")
+    declared = {spec.name: spec for spec in NODE_KINDS[kind].params}
+    unknown = set(raw_params) - set(declared)
+    if unknown:
+        raise ValueError(f"unknown parameter(s) {sorted(unknown)} for node {node_id!r}")
+    params = default_params(kind)
+    for name, value in raw_params.items():
+        params[name] = _strict_param_value(declared[name], value)
+    title = raw["title"]
+    if not isinstance(title, str):
+        raise ValueError(f"title of node {node_id!r} must be a string")
+    muted = raw["muted"]
+    if not isinstance(muted, bool):
+        raise ValueError(f"muted of node {node_id!r} must be a bool")
+    seen_ids.add(node_id)
+    return GraphNode(node_id, kind, x, y, params, title, muted)
+
+
+def parse_graph_strict(data_or_json: dict | str) -> CompositorGraph:
+    """Parse an exact schema-v3 graph strictly (for imports, effects and embedded graphs).
+
+    Connectivity is intentionally *not* checked here (`CompositorGraph.validate()` does that for
+    callers that need a runnable graph). Malformed input raises ``ValueError`` without returning a
+    partial graph; the input mapping/list is never mutated and the returned graph is independent.
+    """
+    if isinstance(data_or_json, str):
+        try:
+            data = json.loads(data_or_json)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid graph JSON: {exc}") from exc
+    else:
+        data = data_or_json
+    if not isinstance(data, dict):
+        raise ValueError("graph must be a JSON object")
+    if set(data) != _GRAPH_KEYS:
+        missing = sorted(_GRAPH_KEYS - set(data))
+        extra = sorted(set(data) - _GRAPH_KEYS)
+        raise ValueError(f"graph keys must be exactly {sorted(_GRAPH_KEYS)}; missing={missing}, extra={extra}")
+    version = data["version"]
+    if isinstance(version, bool) or not isinstance(version, int) or version != 3:
+        raise ValueError("graph version must be integer 3")
+    counter = data["counter"]
+    if isinstance(counter, bool) or not isinstance(counter, int) or counter < 0:
+        raise ValueError("graph counter must be a non-negative integer")
+    title = data["title"]
+    if not isinstance(title, str):
+        raise ValueError("graph title must be a string")
+    raw_nodes, raw_links = data["nodes"], data["links"]
+    if not isinstance(raw_nodes, list) or not isinstance(raw_links, list):
+        raise ValueError("graph nodes and links must be lists")
+
+    graph = CompositorGraph()
+    graph.title = title
+    seen_ids: set[str] = set()
+    for raw in raw_nodes:
+        node = _strict_node(raw, seen_ids)
+        graph.nodes[node.id] = node
+    for raw in raw_links:
+        if not isinstance(raw, dict):
+            raise ValueError("link entry must be a JSON object")
+        if set(raw) != _LINK_KEYS:
+            raise ValueError(f"link keys must be exactly {sorted(_LINK_KEYS)}")
+        source, target = raw["source"], raw["target"]
+        source_socket, target_socket = raw["source_socket"], raw["target_socket"]
+        if not all(isinstance(value, str) for value in (source, target, source_socket, target_socket)):
+            raise ValueError("link source, target and socket keys must be strings")
+        if source not in graph.nodes or target not in graph.nodes:
+            raise ValueError(f"link points at a missing node ({source!r} -> {target!r})")
+        if source == target:
+            raise ValueError(f"self-link on node {source!r}")
+        source_node, target_node = graph.nodes[source], graph.nodes[target]
+        output_spec = source_node.spec.output(source_socket)
+        input_spec = target_node.spec.input(target_socket)
+        if output_spec is None:
+            raise ValueError(f"node {source!r} has no output socket {source_socket!r}")
+        if input_spec is None:
+            raise ValueError(f"node {target!r} has no input socket {target_socket!r}")
+        if not sockets_compatible(output_spec.type, input_spec.type):
+            raise ValueError(f"incompatible link sockets {source_socket!r} -> {target_socket!r}")
+        if any(link.source == source and link.source_socket == source_socket
+               and link.target == target and link.target_socket == target_socket for link in graph.links):
+            raise ValueError(f"duplicate link {source!r}:{source_socket} -> {target!r}:{target_socket}")
+        if any(link.target == target and link.target_socket == target_socket for link in graph.links):
+            raise ValueError(f"duplicate target socket {target!r}:{target_socket}")
+        if graph._reaches(target, source):
+            raise ValueError(f"link {source!r} -> {target!r} would create a cycle")
+        graph.links.append(Link(source, target, source_socket, target_socket))
+    graph._counter = counter
+    return graph
+
+
+__all__ = ["CompositorGraph", "GraphNode", "Link", "parse_graph_strict", "sockets_compatible"]

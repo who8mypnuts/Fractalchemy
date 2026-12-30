@@ -64,13 +64,14 @@ PINNED_DOMAIN_INPUTS = {
     "texture_overlay": "input", "math": "input", "scalar_mix": "input", "compare": "input", "combine_rgba": "r",
     "combine_rgb": "r", "combine_pass": "r", "combine_hsva": "h", "switch": "input1", "switch_data": "input1",
 }
-# The frozen pre-WP3 serialisation of a fresh graph (v2 fields/keys only).
+# The frozen default-graph serialisation (WP6-1 schema v3 exact shape).
 FROZEN_DEFAULT_GRAPH = {
-    "version": 2,
+    "version": 3,
     "counter": 2,
+    "title": "",
     "nodes": [
-        {"id": "input-1", "kind": "input", "x": 40.0, "y": 140.0, "params": {}, "title": ""},
-        {"id": "viewer-2", "kind": "viewer", "x": 480.0, "y": 100.0, "params": {}, "title": ""},
+        {"id": "input-1", "kind": "input", "x": 40.0, "y": 140.0, "params": {}, "title": "", "muted": False},
+        {"id": "viewer-2", "kind": "viewer", "x": 480.0, "y": 100.0, "params": {}, "title": "", "muted": False},
     ],
     "links": [{"source": "input-1", "target": "viewer-2", "source_socket": "output", "target_socket": "input"}],
 }

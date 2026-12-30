@@ -8,6 +8,8 @@ kind actually runs.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 from pathlib import Path
 
@@ -16,8 +18,8 @@ import pytest
 from PIL import Image
 
 from fractalchemy.compositor import (CompositorDocument, CompositorGraph, EvaluationDiagnostic, EvaluationError,
-                                     GraphEvaluator, GraphNode, Link, evaluate, evaluate_all, is_spliceable, recipe,
-                                     required_inputs, sockets_compatible)
+                                     GraphEvaluator, GraphNode, Link, evaluate, evaluate_all, is_spliceable,
+                                     parse_graph_strict, recipe, required_inputs, sockets_compatible)
 from fractalchemy.compositor import images as compositor_images
 from fractalchemy.compositor.graph import CompositorGraph as GraphAlias
 from fractalchemy.compositor.images import load_image
@@ -612,11 +614,19 @@ def test_validation_accepts_unselected_unwired_switch_sockets_and_reports_select
 # --- serialisation --------------------------------------------------------------------------------------------
 def test_serialisation_keeps_every_socket_and_round_trips():
     graph = CompositorGraph.default()
-    mix = graph.add_node("mix", 200, 200)
+    graph.title = "Typed graph"
+    exposure = graph.add_node("exposure", 200, 200, {"gain": 1.5})
+    exposure.title_override = "Grade"
+    exposure.muted = True
+    mix = graph.add_node("mix", 300, 200)
     graph.connect(graph.input_node().id, mix.id, "output", "fg")
     graph.connect(graph.input_node().id, mix.id, "output", "bg")
     data = graph.to_dict()
-    assert data["version"] == 2
+    assert data["version"] == 3
+    assert set(data) == {"version", "counter", "title", "nodes", "links"}
+    assert data["title"] == "Typed graph"
+    assert all(set(entry) == {"id", "kind", "x", "y", "params", "title", "muted"}
+               for entry in data["nodes"])
     assert all("source_socket" in link and "target_socket" in link for link in data["links"])
     assert CompositorGraph.from_dict(data).to_dict() == data
 
@@ -717,7 +727,8 @@ def test_graph_node_muted_default_copy_and_serialisation():
     node = GraphNode("exposure-2", "exposure", 10.0, 20.0, {"gain": 2.0}, "Custom exposure")
     assert node.muted is False
     data = node.to_dict()
-    assert "muted" not in data
+    assert set(data) == {"id", "kind", "x", "y", "params", "title", "muted"}
+    assert data["muted"] is False
     assert data["title"] == "Custom exposure"
     assert GraphNode.from_dict(data).muted is False
     assert GraphNode.from_dict(data).to_dict() == data
@@ -740,11 +751,11 @@ def test_graph_node_muted_default_copy_and_serialisation():
     exposure = graph.add_node("exposure", 200, 100, {"gain": 2.0})
     exposure.muted = True
     serialised = graph.to_dict()
-    assert serialised["version"] == 2
+    assert serialised["version"] == 3
     by_id = {entry["id"]: entry for entry in serialised["nodes"]}
     assert by_id[exposure.id]["muted"] is True
-    assert "muted" not in by_id[graph.input_node().id]
-    assert "muted" not in by_id[graph.viewer_node().id]
+    assert by_id[graph.input_node().id]["muted"] is False
+    assert by_id[graph.viewer_node().id]["muted"] is False
     graph_copy = graph.copy()
     assert graph_copy is not graph
     assert graph_copy.nodes[exposure.id].muted is True
@@ -753,8 +764,8 @@ def test_graph_node_muted_default_copy_and_serialisation():
     loaded = CompositorGraph.from_dict(serialised)
     assert loaded.nodes[exposure.id].muted is True
     assert loaded.to_dict() == serialised
-    assert CompositorGraph.default().to_dict()["version"] == 2
-    assert all("muted" not in entry for entry in CompositorGraph.default().to_dict()["nodes"])
+    assert CompositorGraph.default().to_dict()["version"] == 3
+    assert all(entry["muted"] is False for entry in CompositorGraph.default().to_dict()["nodes"])
 
 
 def test_document_set_muted_toggle_undo_redo_noop_and_protected():
@@ -829,3 +840,476 @@ def test_is_spliceable_predicate_matches_specs_for_every_kind():
     for kind in ("input", "viewer", "gradient", "mix", "porter_duff", "luma_key", "noise", "separate_rgba",
                  "time", "mask_blur", "combine_rgba", "value"):
         assert is_spliceable(kind) is False, kind
+
+
+
+# --- WP6-1: schema v3, tolerant/strict readers and metadata preservation ----------------------------------------
+def _wp61_valid_graph_data() -> dict:
+    graph = CompositorGraph.default()
+    graph.title = "Strict fixture"
+    exposure = graph.add_node("exposure", 120.5, 40.25, {"gain": 1.75})
+    exposure.title_override = "Grade"
+    exposure.muted = True
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, graph.viewer_node().id)
+    data = graph.to_dict()
+    return copy.deepcopy(data)
+
+
+def test_schema_v3_exact_shape_keys_and_full_roundtrip():
+    data = _wp61_valid_graph_data()
+    assert set(data) == {"version", "counter", "title", "nodes", "links"}
+    assert data["version"] == 3 and type(data["counter"]) is int
+    assert data["title"] == "Strict fixture"
+    for entry in data["nodes"]:
+        assert set(entry) == {"id", "kind", "x", "y", "params", "title", "muted"}
+        assert isinstance(entry["muted"], bool)
+        assert isinstance(entry["title"], str)
+        assert "title_override" not in entry
+    for link in data["links"]:
+        assert set(link) == {"source", "target", "source_socket", "target_socket"}
+
+    loaded = CompositorGraph.from_dict(data)
+    assert loaded.title == "Strict fixture"
+    assert loaded._counter == data["counter"]
+    assert loaded.links == CompositorGraph.from_dict(data).links
+    for entry in data["nodes"]:
+        node = loaded.nodes[entry["id"]]
+        assert node.kind == entry["kind"]
+        assert node.x == entry["x"] and node.y == entry["y"]
+        assert node.params == entry["params"] and node.params is not entry["params"]
+        assert node.title_override == entry["title"]
+        assert node.muted is entry["muted"]
+    assert loaded.to_dict() == data
+    assert CompositorGraph.from_dict(data).to_dict() == data
+    assert CompositorGraph.from_dict(data).copy().to_dict() == data
+
+
+def test_graph_title_api_copy_replace_and_default_empty():
+    assert CompositorGraph().title == ""
+    assert CompositorGraph.default().title == ""
+    assert CompositorGraph.default().to_dict()["title"] == ""
+    for raw in ({"title": None}, {"title": 123}, {"title": ["x"]}, {"title": True}):
+        assert CompositorGraph.from_dict(raw).title == ""
+    assert CompositorGraph.from_dict({}).title == ""
+
+    graph = CompositorGraph.default()
+    graph.title = "Look A"
+    copied = graph.copy()
+    assert copied.title == "Look A" and copied is not graph
+    copied.title = "Look B"
+    assert graph.title == "Look A"
+
+    document = CompositorDocument(graph)
+    replacement = CompositorGraph.default()
+    replacement.title = "Look C"
+    assert document.replace_graph(replacement) is True
+    assert document.graph.title == "Look C"
+    assert document.undo() is True
+    assert document.graph.title == "Look A"
+    assert document.redo() is True
+    assert document.graph.title == "Look C"
+
+
+def test_v1_v2_fixtures_load_with_defaults_and_tolerant_malformed_skip():
+    legacy = {
+        "counter": 4,
+        "nodes": [
+            {"id": "input-1", "kind": "input", "x": 0, "y": 0, "params": {}},
+            {"id": "gamma-2", "kind": "gamma", "x": 100.5, "y": 2.5, "params": {"exponent": 2.2},
+             "title_override": "Legacy title"},
+            {"id": "viewer-3", "kind": "viewer", "x": 300, "y": 0, "params": {}},
+        ],
+        "links": [{"source": "input-1", "target": "gamma-2"},
+                  {"source": "gamma-2", "target": "viewer-3"}],
+    }
+    v1 = CompositorGraph.from_dict(legacy)
+    assert v1.title == ""
+    assert v1.nodes["gamma-2"].muted is False
+    assert v1.nodes["gamma-2"].title_override == "Legacy title"
+    assert [link.source_socket for link in v1.links] == ["output", "output"]
+    assert [link.target_socket for link in v1.links] == ["input", "input"]
+    assert v1._counter == 4
+
+    v2 = {
+        "version": 2,
+        "counter": 2,
+        "extra_top": "ignored",
+        "nodes": [
+            {"id": "input-1", "kind": "input", "x": 0, "y": 0, "params": {}},
+            {"id": "exposure-6", "kind": "exposure", "x": 10.5, "y": 20.5,
+             "params": {"gain": 2.0, "junk": 9}, "title": "Warm", "muted": True,
+             "extra_node": "ignored"},
+            {"id": "viewer-8", "kind": "viewer", "x": 30.5, "y": 40.5, "params": {}},
+            {"id": "bad-kind", "kind": "not-a-kind", "x": 0, "y": 0, "params": {}},
+            {"kind": "exposure", "x": 0, "y": 0, "params": {}},
+            {"id": "bad-x", "kind": "exposure", "x": "nope", "y": 0, "params": {}},
+            "not-a-node",
+        ],
+        "links": [
+            {"source": "input-1", "target": "exposure-6", "source_socket": "output",
+             "target_socket": "input", "extra_link": "ignored"},
+            {"source": "exposure-6", "target": "viewer-8", "source_socket": "output",
+             "target_socket": "input"},
+            {"source": "input-1"},
+            {"source": 123, "target": "viewer-8", "source_socket": "output", "target_socket": "input"},
+            {"source": "input-1", "target": "viewer-8", "source_socket": 5, "target_socket": "input"},
+            "not-a-link",
+        ],
+    }
+    graph = CompositorGraph.from_dict(v2)
+    assert set(graph.nodes) == {"input-1", "exposure-6", "viewer-8"}
+    assert graph.title == ""
+    exposure = graph.nodes["exposure-6"]
+    assert exposure.muted is True and exposure.title_override == "Warm"
+    assert exposure.params["gain"] == pytest.approx(2.0)
+    assert set(exposure.params) == set(default_params("exposure"))
+    assert len(graph.links) == 2
+    assert graph._counter == 8
+
+    for bad in (None, [], "not a mapping", 42):
+        with pytest.raises((TypeError, ValueError)):
+            CompositorGraph.from_dict(bad)
+
+
+def test_tolerant_from_dict_accepts_title_override_alias():
+    base = {"id": "exposure-1", "kind": "exposure", "x": 0.0, "y": 0.0,
+            "params": {"gain": 1.0}, "muted": False, "title_override": "Alias"}
+    loaded = GraphNode.from_dict(base)
+    assert loaded.title_override == "Alias"
+    assert loaded.to_dict()["title"] == "Alias"
+    assert "title_override" not in loaded.to_dict()
+
+    graph_data = _wp61_valid_graph_data()
+    alias_node = {"id": "exposure-9", "kind": "exposure", "x": 5.0, "y": 6.0,
+                  "params": {"gain": 1.25}, "muted": False, "title_override": "Graph alias"}
+    graph_data["nodes"].append(alias_node)
+    graph = CompositorGraph.from_dict(graph_data)
+    assert graph.nodes["exposure-9"].title_override == "Graph alias"
+    assert graph.to_dict()["nodes"][-1]["title"] == "Graph alias"
+
+    assert GraphNode.from_dict({**base, "title": "Primary"}).title_override == "Primary"
+    assert GraphNode.from_dict({**base, "title": 123, "title_override": "Alias"}).title_override == ""
+    for bad_title in (None, 123, ["x"], True):
+        assert GraphNode.from_dict({**base, "title": bad_title}).title_override == ""
+    alias_only = {key: value for key, value in base.items() if key != "title_override"}
+    for bad_alias in (None, 123, ["x"], True):
+        assert GraphNode.from_dict({**alias_only, "title_override": bad_alias}).title_override == ""
+
+
+def test_document_undo_redo_replaces_preserve_v3_metadata():
+    graph = CompositorGraph.default()
+    graph.title = "Session look"
+    exposure = graph.add_node("exposure", 120.5, 40.25, {"gain": 1.5})
+    exposure.title_override = "Grade"
+    exposure.muted = True
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, graph.viewer_node().id)
+    document = CompositorDocument(graph)
+    initial_counter = document.graph._counter
+
+    added = document.add_node("invert", 220.0, 220.0)
+    assert added is not None
+    assert document.undo() is True
+    assert added.id not in document.graph.nodes
+    assert document.graph._counter == initial_counter
+    assert document.redo() is True
+    assert added.id in document.graph.nodes
+    assert document.graph.title == "Session look"
+    assert document.graph.nodes[exposure.id].title_override == "Grade"
+    assert document.graph.nodes[exposure.id].muted is True
+
+    assert document.set_param(exposure.id, "gain", 2.5) is True
+    assert document.undo() is True
+    assert document.graph.nodes[exposure.id].params["gain"] == pytest.approx(1.5)
+    assert document.graph.title == "Session look"
+    assert document.redo() is True
+    assert document.graph.nodes[exposure.id].params["gain"] == pytest.approx(2.5)
+    assert document.graph.nodes[exposure.id].title_override == "Grade"
+    assert document.graph.nodes[exposure.id].muted is True
+    document.undo()
+    document.undo()
+
+    replacement = CompositorGraph.default()
+    replacement.title = "Replacement look"
+    replacement_node = replacement.add_node("gamma", 150.5, 80.5, {"exponent": 1.8})
+    replacement_node.title_override = "Replacement grade"
+    replacement_node.muted = True
+    replacement.connect(replacement.input_node().id, replacement_node.id)
+    replacement.connect(replacement_node.id, replacement.viewer_node().id)
+    assert document.replace_graph(replacement) is True
+    assert document.graph.title == "Replacement look"
+    assert document.graph.nodes[replacement_node.id].title_override == "Replacement grade"
+    assert document.graph.nodes[replacement_node.id].muted is True
+    assert document.undo() is True
+    assert document.graph.title == "Session look"
+    assert document.graph.nodes[exposure.id].title_override == "Grade"
+    assert document.graph.nodes[exposure.id].muted is True
+    assert document.redo() is True
+    assert document.graph.title == "Replacement look"
+    assert document.graph.nodes[replacement_node.id].muted is True
+
+
+def test_parse_graph_strict_accepts_valid_v3_and_returns_independent_graph():
+    data = _wp61_valid_graph_data()
+    original = copy.deepcopy(data)
+    parsed = parse_graph_strict(data)
+    assert data == original
+    assert parsed.to_dict() == data
+    assert parse_graph_strict(json.dumps(data)).to_dict() == data
+    assert parsed.links == CompositorGraph.from_dict(data).links
+
+    # Input mutations after parsing do not leak into the returned graph.
+    exposure_entry = next(entry for entry in data["nodes"] if entry["kind"] == "exposure")
+    exposure_entry["params"]["gain"] = 7.5
+    exposure_entry["title"] = "Mutated"
+    data["title"] = "Mutated"
+    assert parsed.title == "Strict fixture"
+    node = next(node for node in parsed.nodes.values() if node.kind == "exposure")
+    assert node.params["gain"] == pytest.approx(1.75)
+    assert node.title_override == "Grade"
+
+    # Missing declared params are filled with defaults; connectivity is not checked by the strict reader.
+    minimal = copy.deepcopy(original)
+    for entry in minimal["nodes"]:
+        if entry["kind"] == "exposure":
+            entry["params"] = {}
+    minimal["links"] = []
+    minimal_graph = parse_graph_strict(minimal)
+    minimal_exposure = next(node for node in minimal_graph.nodes.values() if node.kind == "exposure")
+    assert minimal_exposure.params == default_params("exposure")
+    assert minimal_graph.validate() != []
+
+
+def test_parse_graph_strict_rejects_each_malformed_shape_without_partial_graph():
+    def expect_bad(mutated: dict) -> None:
+        snapshot = copy.deepcopy(mutated)
+        with pytest.raises(ValueError):
+            parse_graph_strict(mutated)
+        assert mutated == snapshot
+
+    # Top-level shape and primitive types.
+    for key in ("version", "counter", "title", "nodes", "links"):
+        data = _wp61_valid_graph_data()
+        del data[key]
+        expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["extra"] = 1
+    expect_bad(data)
+    for bad_version in (2, True, "3", 3.0, None):
+        data = _wp61_valid_graph_data()
+        data["version"] = bad_version
+        expect_bad(data)
+    for bad_counter in (-1, True, 1.0, "1", None):
+        data = _wp61_valid_graph_data()
+        data["counter"] = bad_counter
+        expect_bad(data)
+    for bad_title in (None, 123, ["x"], True):
+        data = _wp61_valid_graph_data()
+        data["title"] = bad_title
+        expect_bad(data)
+    for bad_list in ({}, "x", None):
+        data = _wp61_valid_graph_data()
+        data["nodes"] = bad_list
+        expect_bad(data)
+        data = _wp61_valid_graph_data()
+        data["links"] = bad_list
+        expect_bad(data)
+
+    # Node shape and primitive types.
+    data = _wp61_valid_graph_data()
+    data["nodes"][1]["extra"] = 1
+    expect_bad(data)
+    for key in ("id", "kind", "x", "y", "params", "title", "muted"):
+        data = _wp61_valid_graph_data()
+        del data["nodes"][1][key]
+        expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["nodes"][1]["title_override"] = "Alias"
+    expect_bad(data)
+    for bad_id in ("", 5, None):
+        data = _wp61_valid_graph_data()
+        data["nodes"][1]["id"] = bad_id
+        expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["nodes"][2]["id"] = data["nodes"][1]["id"]
+    expect_bad(data)
+    for bad_kind in ("not-a-kind", 5, None):
+        data = _wp61_valid_graph_data()
+        data["nodes"][1]["kind"] = bad_kind
+        expect_bad(data)
+    for bad_coord in (True, "1", float("inf"), float("nan"), None):
+        data = _wp61_valid_graph_data()
+        data["nodes"][1]["x"] = bad_coord
+        expect_bad(data)
+        data = _wp61_valid_graph_data()
+        data["nodes"][1]["y"] = bad_coord
+        expect_bad(data)
+    for bad_params in ([], "x", None):
+        data = _wp61_valid_graph_data()
+        data["nodes"][1]["params"] = bad_params
+        expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["nodes"][1]["params"]["bogus"] = 1
+    expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["nodes"][1]["params"]["gain"] = True
+    expect_bad(data)
+    for bad_gain in ("1.0", None, 0.0, 8.1, float("nan")):
+        data = _wp61_valid_graph_data()
+        data["nodes"][1]["params"]["gain"] = bad_gain
+        expect_bad(data)
+    for bad_muted in (1, 0, "false", None):
+        data = _wp61_valid_graph_data()
+        data["nodes"][1]["muted"] = bad_muted
+        expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["nodes"][1]["title"] = 123
+    expect_bad(data)
+
+    # ParamSpec validation for int, bool, enum, colour, text/file kinds.
+    def graph_data_with_node(kind: str, params: dict) -> dict:
+        graph = CompositorGraph.default()
+        node = graph.add_node(kind, 10.0, 20.0, params)
+        data = graph.to_dict()
+        entry = next(e for e in data["nodes"] if e["id"] == node.id)
+        entry["params"].update(params)
+        return data
+
+    int_data = graph_data_with_node("time", {"frame": 1})
+    int_entry = next(entry for entry in int_data["nodes"] if entry["kind"] == "time")
+    for bad in (True, 1.5, "1", -1, 100001):
+        mutated = copy.deepcopy(int_data)
+        next(entry for entry in mutated["nodes"] if entry["kind"] == "time")["params"]["frame"] = bad
+        expect_bad(mutated)
+    assert int_entry["kind"] == "time"
+
+    bool_data = graph_data_with_node("tile", {"mirror": True})
+    for bad in (1, 0, "true", None):
+        mutated = copy.deepcopy(bool_data)
+        next(entry for entry in mutated["nodes"] if entry["kind"] == "tile")["params"]["mirror"] = bad
+        expect_bad(mutated)
+
+    enum_data = graph_data_with_node("mix", {"blend": "Screen"})
+    for bad in ("Bogus", 1, None):
+        mutated = copy.deepcopy(enum_data)
+        next(entry for entry in mutated["nodes"] if entry["kind"] == "mix")["params"]["blend"] = bad
+        expect_bad(mutated)
+
+    colour_data = graph_data_with_node("shape", {"color": "#ff8800"})
+    for bad in ("not-a-colour", "#12345", 123, None):
+        mutated = copy.deepcopy(colour_data)
+        next(entry for entry in mutated["nodes"] if entry["kind"] == "shape")["params"]["color"] = bad
+        expect_bad(mutated)
+
+    file_data = graph_data_with_node("read_image", {"path": "a.png"})
+    for bad in (123, None, ["a.png"]):
+        mutated = copy.deepcopy(file_data)
+        next(entry for entry in mutated["nodes"] if entry["kind"] == "read_image")["params"]["path"] = bad
+        expect_bad(mutated)
+
+    # Link shape, endpoints, sockets, compatibility, duplicates, self-links and cycles.
+    data = _wp61_valid_graph_data()
+    data["links"][0]["extra"] = 1
+    expect_bad(data)
+    for key in ("source", "target", "source_socket", "target_socket"):
+        data = _wp61_valid_graph_data()
+        del data["links"][0][key]
+        expect_bad(data)
+    for index, key in (("source", "source"), ("target", "target"),
+                       ("source_socket", "source_socket"), ("target_socket", "target_socket")):
+        data = _wp61_valid_graph_data()
+        data["links"][0][key] = 5
+        expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["links"][0]["source"] = "missing-1"
+    expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["links"][0]["target_socket"] = "no-such-socket"
+    expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["links"][0]["source_socket"] = "no-such-socket"
+    expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["links"].append({"source": "input-1", "target": "viewer-2",
+                          "source_socket": "output", "target_socket": "input"})
+    expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["links"].append({"source": "exposure-3", "target": "viewer-2",
+                          "source_socket": "output", "target_socket": "input"})
+    # Duplicate target socket even from another source.
+    expect_bad(data)
+    data = _wp61_valid_graph_data()
+    data["links"].append({"source": "exposure-3", "target": "exposure-3",
+                          "source_socket": "output", "target_socket": "input"})
+    expect_bad(data)
+    cycle = CompositorGraph.default()
+    first = cycle.add_node("exposure", 10, 10)
+    second = cycle.add_node("invert", 20, 20)
+    cycle.connect(cycle.input_node().id, first.id)
+    cycle.connect(first.id, second.id)
+    cycle.connect(second.id, cycle.viewer_node().id)
+    cycle_data = cycle.to_dict()
+    cycle_data["links"].append({"source": second.id, "target": first.id,
+                                "source_socket": "output", "target_socket": "input"})
+    expect_bad(cycle_data)
+
+    # Non-JSON and non-object JSON inputs raise ValueError.
+    for bad_text in ("{bad json", "", "[]", "123", "null"):
+        with pytest.raises(ValueError):
+            parse_graph_strict(bad_text)
+    for bad_value in (None, [], 123):
+        with pytest.raises(ValueError):
+            parse_graph_strict(bad_value)
+
+
+def test_strict_reader_does_not_apply_to_qsettings_undo_tolerance(monkeypatch, tmp_path):
+    from PySide6.QtCore import QSettings
+
+    import fractalchemy.compositor as compositor_package
+    import fractalchemy.compositor.graph as graph_module
+    from fractalchemy.compositor.io import load_graph, load_presets, save_graph, save_preset
+
+    def explode(*_args, **_kwargs):
+        raise AssertionError("strict reader must not be used for QSettings/presets/undo")
+
+    monkeypatch.setattr(graph_module, "parse_graph_strict", explode)
+    monkeypatch.setattr(compositor_package, "parse_graph_strict", explode)
+
+    graph = CompositorGraph.default()
+    graph.title = "Tolerant session"
+    exposure = graph.add_node("exposure", 120.0, 80.0, {"gain": 1.5})
+    exposure.title_override = "Warm"
+    exposure.muted = True
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, graph.viewer_node().id)
+
+    document = CompositorDocument(graph)
+    assert document.set_muted(exposure.id, False) is True
+    assert document.undo() is True
+    assert document.graph.nodes[exposure.id].muted is True
+    assert document.graph.title == "Tolerant session"
+    assert document.set_param(exposure.id, "gain", 2.5) is True
+    assert document.undo() is True
+    assert document.graph.nodes[exposure.id].params["gain"] == pytest.approx(1.5)
+
+    settings = QSettings(str(tmp_path / "tolerant.ini"), QSettings.Format.IniFormat)
+    save_graph(settings, "/a/muted.exr", graph)
+    save_preset(settings, "Tolerant preset", graph)
+    corrupted = graph.to_dict()
+    corrupted["extra"] = {"still": "tolerated"}
+    for entry in corrupted["nodes"]:
+        entry["extra_node"] = 1
+        entry.pop("muted", None)
+    corrupted["nodes"].append({"id": "bad", "kind": "nope", "x": 0, "y": 0, "params": {}})
+    corrupted["links"].append({"source": "missing", "target": "viewer-2"})
+    import json
+    settings.setValue("compositor/graphs", json.dumps({"/a/corrupt.exr": corrupted}))
+    settings.setValue("compositor/presets", json.dumps({"Corrupt preset": corrupted}))
+
+    loaded = load_graph(settings, "/a/corrupt.exr")
+    assert "bad" not in loaded.nodes
+    assert all(node.muted is False for node in loaded.nodes.values())
+    presets = load_presets(settings)
+    assert list(presets) == ["Corrupt preset"]
+    assert "bad" not in presets["Corrupt preset"].nodes

@@ -17,7 +17,7 @@ from .cache import EVALUATION_VERSION, CacheStats, NodeCache, fingerprint_node
 from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
 from .document import CompositorDocument
 from .evaluate import (EvaluationResult, GraphEvaluator, evaluate, evaluate_all, evaluate_job, recipe)
-from .graph import CompositorGraph, GraphNode, Link, sockets_compatible
+from .graph import CompositorGraph, GraphNode, Link, parse_graph_strict, sockets_compatible
 from .images import ImageLoadError, LoadedImage, load_image
 from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEND_MODES, DOMAIN_POLICIES,
                     DOMAIN_POLICY_KINDS, MAX_IMAGE_DIMENSION, DomainPolicy, EvalContext, NODE_KINDS, NodeKind,
@@ -31,6 +31,7 @@ __all__ = [
     "CompositorGraph",
     "GraphNode",
     "Link",
+    "parse_graph_strict",
     "sockets_compatible",
     "ImageLoadError",
     "LoadedImage",
