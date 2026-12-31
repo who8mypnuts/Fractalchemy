@@ -517,7 +517,9 @@ boundary by format:
   `to_display_uint16(composite, display_transform)` and then written by the renderer's `save_image`. Both the canvas
   preview (`to_display_rgba8`) and LDR saves go through the **display-transform registry** in
   `compositor/colour.py`, whose initial registered transform is `"srgb"` labelled *Standard sRGB*; changing the
-  transform re-converts cached linear composites for preview without re-evaluating the graph. The selected id is
+  transform re-converts cached linear composites for preview without re-evaluating the graph. The toolbar's
+  display-transform selector (`display_transform_combo`) lists every registered transform (label as text, id as
+  data); changing it re-renders the previews from the stored raw arrays and persists immediately. The selected id is
   persisted under the settings key `compositor/display_transform` (unknown or malformed values fall back to sRGB
   silently).
 * **Recipe** — the grading recipe (the node list in order with its parameters, plus the source path) is embedded as

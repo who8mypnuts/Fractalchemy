@@ -15,12 +15,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer, QThreadPool
 from PySide6.QtGui import QAction, QCloseEvent, QCursor, QKeySequence
-from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QInputDialog, QMainWindow, QMenu, QMessageBox,
-                               QSpinBox, QSplitter, QStatusBar, QToolBar, QToolButton, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QInputDialog, QMainWindow, QMenu,
+                               QMessageBox, QSpinBox, QSplitter, QStatusBar, QToolBar, QToolButton, QWidget)
 
 from ... import config
 from ...compositor.cache import NodeCache
-from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids
+from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids, display_transform_label
 from ...compositor.diagnostics import EvaluationDiagnostic, format_diagnostic
 from ...compositor.document import CompositorDocument
 from ...compositor.effects import EffectFragment, builtin_effects, load_effect_file
@@ -192,6 +192,14 @@ class CompositorWindow(QMainWindow):
         self.toolbar.addSeparator()
         self.toolbar.addWidget(self.frame_spin)
         self.toolbar.addSeparator()
+        self.display_transform_combo = QComboBox(self)
+        self.display_transform_combo.setObjectName("display_transform_combo")
+        self.display_transform_combo.setToolTip("Display transform for the preview and display-referred saves")
+        for transform_id in display_transform_ids():
+            self.display_transform_combo.addItem(display_transform_label(transform_id), transform_id)
+        self.display_transform_combo.currentIndexChanged.connect(self._on_display_transform_changed)
+        self.toolbar.addWidget(self.display_transform_combo)
+        self.toolbar.addSeparator()
         self.toolbar.addAction(self.add_viewer_action)
         self.toolbar.addSeparator()
         for action in (self.undo_action, self.redo_action):
@@ -239,6 +247,7 @@ class CompositorWindow(QMainWindow):
         except (TypeError, ValueError):
             pass
         self._display_transform = load_display_transform(self._settings)
+        self._sync_display_transform_combo()
 
     # --- display transform ----------------------------------------------------------------------------------------
     @property
@@ -250,10 +259,34 @@ class CompositorWindow(QMainWindow):
         """Use `transform_id` for the preview and display-referred saves; an unknown id falls back to sRGB.
 
         The raw composites are unchanged, so the viewers are re-converted for the new curve without
-        re-evaluating the graph.
+        re-evaluating the graph; the choice is persisted through the shared helper and the inspect
+        viewer (when present) follows.
         """
-        self._display_transform = transform_id if transform_id in display_transform_ids() else DEFAULT_DISPLAY_TRANSFORM_ID
+        resolved = transform_id if transform_id in display_transform_ids() else DEFAULT_DISPLAY_TRANSFORM_ID
+        self._display_transform = resolved
+        self._sync_display_transform_combo()
+        save_display_transform(self._settings, resolved)
+        inspect_viewer = getattr(self, "_inspect_viewer", None)   # shortcut: the attribute arrives with WP7-2
+        if inspect_viewer is not None:
+            inspect_viewer.set_display_transform(resolved)
         self._repaint_previews()
+
+    def _sync_display_transform_combo(self) -> None:
+        """Point the combo at the active transform without bouncing the change back through the setter."""
+        combo = self.display_transform_combo
+        index = combo.findData(self._display_transform)
+        if index >= 0 and combo.currentIndex() != index:
+            combo.blockSignals(True)
+            try:
+                combo.setCurrentIndex(index)
+            finally:
+                combo.blockSignals(False)
+
+    def _on_display_transform_changed(self, index: int) -> None:
+        """The combo delegates to `set_display_transform`; the item data carries the transform id."""
+        transform_id = self.display_transform_combo.itemData(index)
+        if transform_id is not None:
+            self.set_display_transform(transform_id)
 
     def _repaint_previews(self) -> None:
         """Re-convert every cached composite through the current display transform and repaint the viewers."""
