@@ -2422,3 +2422,35 @@ metadata with strict readers rejecting malformed input without mutation; graph e
 extract/apply behave as pinned (validation before mutation, fresh ids, one undo step, virtual I/O); built-ins load
 from package data and validate; embedded-graph recovery is explicit-only and recipe metadata is never parsed as a
 graph. WP6 is complete; WP7-1 (display-transform selector) is next.
+
+## Compositor WP7 — inspect viewer and editor conveniences (in progress)
+
+* **WP7-1 — add the shared display-transform selector and wire viewer/LDR export** (impl `18d9bcc`) —
+  `CompositorWindow` gains the visible toolbar combo `display_transform_combo` (object name pinned), populated
+  from `colour.display_transform_ids()` in registry order with `display_transform_label(id)` text and the id as
+  item data; `currentIndexChanged` delegates to `set_display_transform`, which now also syncs the combo, persists
+  through the shared `save_display_transform` helper on every change (unknown ids resolving to sRGB), follows the
+  future inspect viewer via a guarded `_inspect_viewer` attribute, and re-renders the canvas previews from the
+  stored raw arrays without touching the evaluation generation, the debounce timer, the job runner, the graph,
+  undo or the graph/preset settings keys. `_load_settings` mirrors the persisted id into the combo (blocked
+  signals, no write on load). New `tests/test_compositor_inspect.py` pins the five WP7-1 contracts: registry
+  population and setting reflection (default window shows only *Standard sRGB*), preview/LDR update without
+  evaluation (canvas matches `to_display_rgba8`, raw composites unchanged, a raising runner never invoked, 16-bit
+  PNG matches `to_display_uint16`, EXR planes identical under both transforms), persistence with unknown-id
+  fallback, async results applied through the selected transform exactly once, and no graph/undo/settings side
+  effects. `docs/compositor.md` documents the selector.
+
+### Verification (WP7-1)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_inspect.py   # 5 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_window.py    # 129 passed, 1 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py
+# 699 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-1 is complete; WP7-2 (the dedicated inspect viewer widget) is next.
