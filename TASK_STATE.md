@@ -2342,3 +2342,54 @@ built-in or imported effect splices fresh nodes in one undo step, selects insert
 persists and re-evaluates; malformed/unknown-kind/scalar/cyclic/incompatible errors warn once with reason and leave
 graph, undo/redo, counter, selection/link, QSettings and job count unchanged; dialog cancel is silent; Input→Viewer
 is a valid protected apply target; existing canvas cut/rewire/context tests remain green. WP6-6 is complete.
+
+* **WP6-7 (`226e66f`) — recover an embedded graph from a saved image through the UI/API** —
+  `compositor/io.py::read_embedded_graph` (WP6-2) is the strict core reader and is unchanged: `.png` / `.exr` /
+  `.svg` only (case-insensitive), absent/empty metadata → "no embedded graph", strict parse plus `validate() == []`,
+  unsupported formats named, read failures report the path, never recipe fallback, never raises, never mutates.
+  `CompositorWindow` adds `recover_graph_action` ("Recover Graph from Image…") in the Graph menu and
+  `_recover_graph()`: `QFileDialog.getOpenFileName` with caption "Recover Graph" and
+  `RECOVER_FILTER = "Compositor images (*.png *.exr *.svg)"` (no other image extensions); cancel is silent; a
+  reader error shows `QMessageBox.warning` once with the reason and status "Recover failed: …" leaving graph,
+  undo/redo, counter, selection/link, QSettings, timer and evaluation untouched; success replaces via
+  `document.replace_graph` (one undo step), resets derived views through the new shared
+  `_reset_after_graph_replace()` (also used by `_import_graph`, behaviour unchanged), persists under the current
+  source path and re-evaluates through the document listener, with status starting "Recovered". Recovery is
+  explicit-only: `open_with_path` never reads embedded graphs. `docs/compositor.md` documents the action, filter,
+  one-undo/persist/evaluate behaviour, explicit-only rule and error semantics.
+
+  New WP6-7 tests: in `tests/test_compositor_io.py`
+  `test_read_embedded_graph_core_returns_graph_or_error_without_recipe_fallback` (valid PNG/EXR/SVG unicode
+  round-trip without file mutation, recipe-only `<flame>` no-fallback, malformed JSON / unknown kind /
+  validates-fail errors, missing files, directory, unsupported suffixes). In `tests/test_compositor_window.py`
+  `test_window_recover_recovers_png_exr_svg_as_one_undo_step_and_persists` (parameterized png/exr/svg: exact
+  graph fields, one undo step, undo/redo, QSettings, re-evaluation, caption/filter, "Recovered" status),
+  `test_recover_errors_and_cancel_leave_graph_history_selection_settings_untouched` (parameterized no-metadata /
+  recipe-only / malformed / invalid-graph / unsupported / missing / cancel: warning once with reason, full state
+  snapshot unchanged, no jobs, no files written), `test_recover_file_filter_supported_formats_and_no_auto_recovery`
+  (filter/caption capture, silent cancel, `open_with_path` on an embedded PNG never auto-recovers, explicit action
+  works afterwards) and `test_recovered_graph_muted_title_counter_roundtrip_evaluates` (title/counter/muted node
+  round-trip, WP5-4 muted pass-through, fresh ids above the recovered counter, undo toggling and re-recovery).
+
+### Verification (WP6-7)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_window.py -k recover
+# 12 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py
+# 692 passed, 6 skipped (6 optional OpenEXR checks)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+`tzero-mcp` context/audit (`build_project_context` and `audit_code_quality` over the workspace): T-001 security
+(0 secrets) and T-002 architectural boundaries clean; only pre-existing missing-docstring/test-style/complexity
+smells, no new contract violations. WP6-7 exit criteria verified: PNG/EXR/SVG recovery round-trips the full v3
+graph (nodes/links/positions/params/titles/muted/counter/title) as one undo step with persistence and
+re-evaluation; absent/recipe-only/malformed/invalid/unsupported/missing inputs warn once with a clear reason and
+leave graph, history, selection, counter, QSettings and job count unchanged; dialog cancel is silent; the filter
+lists only the three supported formats; `open_with_path` never auto-recovers; no leaks. Note: `git push origin`
+(now) fails because every local SSH key authenticates as the `obsidian-vault-backup` deploy key; pushes go through
+`git -c credential.helper='!gh auth git-credential' push https://github.com/who8mypnuts/Fractalchemy.git compositor`
+until the deploy key is fixed. WP6-7 is complete.
