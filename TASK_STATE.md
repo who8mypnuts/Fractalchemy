@@ -2485,3 +2485,32 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-2 is complete; WP7-3 (inspect pixel readout) is next.
+
+* **WP7-3 — add the inspect pixel readout with linear and display values** (impl `0dcd252`) —
+  `InspectViewer` gains `pixel_readout(widget_pos) -> dict` with the pinned keys `inside, side, x, y, label,
+  linear, display, luma_linear, display_luma, channel, text` plus `readout_text(widget_pos)`. The readout maps
+  the widget point through the floor rule of the active side (fit/100%/pan/resize all included), reports
+  `linear` as unclipped HDR float RGBA from the raw array, `display` as `apply_display_transform` RGB with the
+  raw alpha clipped to `[0, 1]`, `luma_linear` as Rec.709 on the raw linear RGB and `display_luma` as the
+  selected transform applied to the grey linear luma (never Rec.709 of the display RGB). `label` is
+  `"A (Source)"` / `"B (Output)"`; `channel` echoes the mode and the text adds that channel's display value
+  (six significant digits minimum); outside the image the value fields are exactly None and the text says
+  "outside". Every call computes fresh from the current raw array/transform/channel — no conversion cache, no
+  evaluator, no timers or threads. Five pinned tests cover the floor mapping in both zoom modes with pan and
+  resize, HDR/transform/luma ordering (including the explicit Rec.709-of-display-RGB discrimination and the
+  test-invert switch), the channel/text contract, A/B labels with array/transform refresh, and the logical
+  HiDPI/no-quantisation rules.
+
+### Verification (WP7-3)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_inspect.py   # 17 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py
+# 711 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-3 is complete; WP7-4 (integrating the inspect viewer into the window) is next.
