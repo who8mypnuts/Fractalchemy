@@ -326,3 +326,98 @@ def test_wp5_task_state_log_and_verification_command():
                   "cooperative cancellation", "no sleeps"):
         assert token in lowered, f"TASK_STATE.md WP5 log is missing the {token!r} decision"
     assert "exit" in lowered
+
+
+def test_wp6_docs_document_schema_v3_metadata_matrix_and_effects():
+    from fractalchemy.compositor.effects import builtin_effects
+
+    docs = _read("docs/compositor.md")
+    lowered = docs.lower()
+    flat = " ".join(docs.split()).lower()
+
+    # Schema v3: exact top-level and node keys, the title key with its legacy alias, and both readers.
+    assert "schema version 3" in flat
+    assert "top level `version` (3), `counter`, `title`, `nodes` and `links`" in flat
+    assert "each node `id`, `kind`, `x`, `y`, `params`, `title` and `muted`" in flat
+    assert "title_override" in flat and "on-disk `title`" in flat
+    assert "from_dict" in flat and "parse_graph_strict" in flat
+    assert "tolerant reader" in flat and "strict reader" in flat
+
+    # QSettings keys are documented and unchanged by graph files / effects.
+    assert "compositor/graphs" in flat and "compositor/presets" in flat
+    assert "presets and the preset store are untouched" in flat
+
+    # The .fcomp.json envelope: exact format marker and integer version 3.
+    assert ".fcomp.json" in flat
+    assert "fractalchemy-compositor-graph" in flat
+    assert "`version` is integer `3`" in flat
+
+    # Embedded-graph metadata matrix: exactly PNG / EXR / SVG with the pinned keys.
+    assert "png `text` keyword `fractalchemy_graph`" in flat
+    assert "exr attribute `fractalchemy:graph`" in flat
+    assert "<!--fractalchemy_graph" in flat
+    assert "after the recipe comment" in flat
+    assert "recipe-only formats (tiff, jpeg, webp, avif, heif, jxl, bmp) never carry or return it" in flat
+    assert "read only the first comment/chunk" in flat
+
+    # Effect fragment format: .fxe.json, the format marker, version 1, virtual I/O, fresh ids, one undo step.
+    assert ".fxe.json" in flat
+    assert "fractalchemy-compositor-effect" in flat
+    assert "`version` is integer `1`" in flat
+    assert "__effect_input__" in flat and "__effect_output__" in flat
+    assert "fresh ids" in flat and "one undo step" in flat
+    assert "exactly one external incoming and one external outgoing boundary link" in flat
+
+    # Built-ins: package data, loaded/validated, never written; the table lists every name and title.
+    assert "builtin_effects()" in flat
+    assert "fresh validated copies" in flat
+    assert "never writing files" in flat and "loading never writes files" in flat
+    for fragment in builtin_effects():
+        assert fragment.validate() == []
+        assert fragment.name.lower() in lowered, f"docs miss built-in name {fragment.name!r}"
+        assert fragment.title.lower() in lowered, f"docs miss built-in title {fragment.title!r}"
+
+    # Recovery is explicit-only, and Save Selection as Effect is deferred to WP7-8.
+    assert "recovery is explicit-only" in flat
+    assert "never reads embedded graphs or auto-recovers" in flat
+    assert "wp7-8" in flat and "deferred" in flat
+
+    # No claim that a recipe-only format embeds graph JSON.
+    for fmt in ("tiff", "jpeg", "webp", "avif", "heif", "jxl", "bmp"):
+        claim = re.search(rf"\b{fmt}\b[^.]*\bembed[^.]*\bgraph\b", flat)
+        assert claim is None, f"docs/compositor.md claims {fmt} embeds graph JSON: {claim.group(0)!r}"
+
+
+def test_wp6_task_state_log_and_docs_builtin_names_synchronised():
+    from fractalchemy.compositor.effects import builtin_effects
+
+    state = _read("TASK_STATE.md")
+    sections = [section for section in state.split("\n## ")[1:]
+                if "wp6" in section.splitlines()[0].lower()]
+    assert sections, "TASK_STATE.md has no WP6 section heading"
+    section = "\n".join(sections)
+    title = sections[0].splitlines()[0].lower()
+    assert "complete" in title and "in progress" not in title
+    lowered = section.lower()
+    for task in ("wp6-1", "wp6-2", "wp6-3", "wp6-4", "wp6-5", "wp6-6", "wp6-7", "wp6-8"):
+        assert task in lowered, f"TASK_STATE.md WP6 log is missing {task}"
+    assert "pytest" in lowered and "passed" in lowered
+    assert "QT_QPA_PLATFORM=offscreen" in section
+    assert "exit" in lowered
+    for suite in ("tests/test_compositor_io.py", "tests/test_compositor_effects.py",
+                  "tests/test_compositor_window.py", "tests/test_compositor.py",
+                  "tests/test_compositor_typed.py", "tests/test_final_render.py"):
+        assert suite in section, f"TASK_STATE.md WP6 verification is missing {suite}"
+
+    # The docs list every built-in name/title returned by builtin_effects(), and every built-in validates.
+    docs = " ".join(_read("docs/compositor.md").split()).lower()
+    for fragment in builtin_effects():
+        assert fragment.name.lower() in docs, f"docs miss built-in name {fragment.name!r}"
+        assert fragment.title.lower() in docs, f"docs miss built-in title {fragment.title!r}"
+        assert fragment.validate() == [], f"built-in {fragment.name!r} does not validate"
+    assert "fresh validated copies" in docs
+
+    # The docs never claim a recipe-only format embeds graph JSON.
+    for fmt in ("tiff", "jpeg", "webp", "avif", "heif", "jxl", "bmp"):
+        claim = re.search(rf"\b{fmt}\b[^.]*\bembed[^.]*\bgraph\b", docs)
+        assert claim is None, f"docs/compositor.md claims {fmt} embeds graph JSON: {claim.group(0)!r}"

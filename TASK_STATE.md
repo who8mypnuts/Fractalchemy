@@ -2021,7 +2021,7 @@ evaluation with generation/source-token discard, cooperative cancellation, teard
 reuse/invalidation and bounded memory, parameter-aware lazy Switch validation/evaluation, and muted bypass/warning
 semantics with raw-composite output and no proxy path. WP5 is complete.
 
-## Compositor WP6 — portable graphs, reusable effects and built-in looks (in progress)
+## Compositor WP6 — portable graphs, reusable effects and built-in looks (WP6 complete)
 
 * **WP6-1 (`c11b79f`) — finalise graph schema v3 with optional metadata and split strict/tolerant readers** —
   `CompositorGraph.to_dict()` now emits schema version 3 with the exact top-level keys
@@ -2393,3 +2393,32 @@ lists only the three supported formats; `open_with_path` never auto-recovers; no
 (now) fails because every local SSH key authenticates as the `obsidian-vault-backup` deploy key; pushes go through
 `git -c credential.helper='!gh auth git-credential' push https://github.com/who8mypnuts/Fractalchemy.git compositor`
 until the deploy key is fixed. WP6-7 is complete.
+
+* **WP6-8 — document schema v3, metadata matrix, export/import/effects, and record WP6 completion** —
+  `tests/test_compositor_docs.py` gains the two pinned WP6 doc checks:
+  `test_wp6_docs_document_schema_v3_metadata_matrix_and_effects` (schema-v3 exact top-level/node keys with the
+  `title` / `title_override` alias, tolerant `from_dict` vs strict `parse_graph_strict`, `compositor/graphs` and
+  `compositor/presets` unchanged, the `.fcomp.json` envelope `fractalchemy-compositor-graph` version 3, the exact
+  PNG/EXR/SVG metadata matrix with `fractalchemy_graph` / `fractalchemy:graph` / `<!--fractalchemy_graph` keys and
+  recipe-only TIFF/JPEG/WebP/AVIF/HEIF/JXL/BMP never carrying graph JSON, the `.fxe.json` fragment format with
+  version 1, virtual I/O, fresh ids, one undo step and the one-in/one-out boundary rule, built-ins as validated
+  package data that is never written, explicit-only recovery, and the WP7-8 Save-Selection-as-Effect deferral) and
+  `test_wp6_task_state_log_and_docs_builtin_names_synchronised` (this WP6 log records wp6-1–wp6-8 with the
+  verification suites and exit criteria; the docs table lists every `builtin_effects()` name/title and every
+  built-in validates). `docs/compositor.md` already documented all of it across WP6-1–WP6-7, so no doc changes were
+  needed; the WP6 heading is now marked complete.
+
+### Verification (WP6-8 / WP6 exit)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_final_render.py
+# 316 passed, 6 skipped (6 optional OpenEXR checks)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py   # 12 passed
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP6 exit criteria verified: schema v3 round-trips through QSettings, `.fcomp.json` and PNG/EXR/SVG embedded
+metadata with strict readers rejecting malformed input without mutation; graph export/import and effect
+extract/apply behave as pinned (validation before mutation, fresh ids, one undo step, virtual I/O); built-ins load
+from package data and validate; embedded-graph recovery is explicit-only and recipe metadata is never parsed as a
+graph. WP6 is complete; WP7-1 (display-transform selector) is next.
