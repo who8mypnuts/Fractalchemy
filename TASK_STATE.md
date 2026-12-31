@@ -2514,3 +2514,36 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-3 is complete; WP7-4 (integrating the inspect viewer into the window) is next.
+
+* **WP7-4 — integrate the inspect viewer into the compositor window without a second evaluation** (impl `337d849`) —
+  `CompositorWindow` gains the checkable `inspect_action` ("Inspect Viewer") in a new *View* menu, the lazily
+  created non-modal floating `_InspectDialog` (`inspect_dialog`, parented with the `Qt.Window` flag) and its
+  `inspect_viewer` child (None until first show). `show_inspect_viewer()` / `hide_inspect_viewer()` / the action
+  toggle own the lifecycle; hiding the dialog (close included) unchecks the action without deleting the viewer,
+  and `closeEvent`/`hideEvent` clean the dialog before the parented early return so no orphan top-level window
+  survives (state saving on close is unchanged). `_update_inspect_viewer()` routes A = `window.image.pixels`
+  (None before source) and B = `_composites[active_viewer().id]` (None when unwired/absent) plus the current
+  transform into the viewer, and is called from `_read_source`, `_on_selection_changed`, `_apply_result`,
+  `_reset_after_graph_replace` (import/recover/reset), the wrapped `_undo`/`_redo` actions and
+  `set_display_transform` — always from the stored raw arrays, never calling the evaluator/job runner, advancing
+  the generation, starting the debounce timer, editing the graph, adding undo entries or writing settings.
+  Seven pinned tests in `tests/test_compositor_inspect.py` cover the action/dialog/viewer lifecycle and toggle,
+  updates on active-viewer/transform/result/source/undo without jobs, empty/unwired/no-composite states, fully
+  inert inspect interactions (counting runner + timer-start spy + graph/undo snapshots), the ignored stale async
+  result with stable raw arrays after cache/composite eviction, top-level close and parented-hide cleanup with no
+  orphans (leak guard, saved state, working reopen), and the transform change through the open viewer's combo.
+  `docs/compositor.md` documents the viewer, its files and its test module.
+
+### Verification (WP7-4)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_inspect.py   # 24 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py
+# 718 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-4 is complete; WP7-5 (canvas multi-selection) is next.
