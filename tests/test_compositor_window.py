@@ -3095,3 +3095,231 @@ def test_apply_effect_core_error_before_mutation_reports_status(compositor_windo
     assert expected in window.statusBar().currentMessage().lower()
     assert _state_snapshot(window, settings, jobs) == before
     assert jobs == [] and not window._timer.isActive()
+
+
+# --- WP6-7: recover an embedded graph from a saved image (UI action) ------------------------------------------------
+def _image_with_graph(path: Path, graph: CompositorGraph, fmt_key: str = "png") -> Path:
+    """Write a small image with `graph`'s JSON embedded in the format's graph metadata (PNG / EXR / SVG)."""
+    image = np.zeros((4, 6, 4), dtype=np.uint16)
+    image[..., 3] = 65535
+    save_image(image, path, output_format(fmt_key),
+               SaveOptions(depth=32 if fmt_key == "exr" else 16,
+                           graph_json=json.dumps(graph.to_dict(), sort_keys=True, ensure_ascii=True)))
+    return path
+
+
+def _recoverable_graph(gain: float = 2.0) -> CompositorGraph:
+    """A wired input→exposure→viewer graph with title, node title and counter set, for recovery round-trips."""
+    graph = CompositorGraph.default()
+    graph.title = "Recovered 東京"
+    node = graph.add_node("exposure", 180.0, 42.5, {"gain": gain})
+    node.title_override = "Exposure node"
+    graph.connect(graph.input_node().id, node.id)
+    graph.connect(node.id, graph.viewer_node().id)
+    graph._counter = 25
+    assert graph.validate() == []
+    return graph
+
+
+@pytest.mark.parametrize("fmt_key", ["png", "exr", "svg"])
+def test_window_recover_recovers_png_exr_svg_as_one_undo_step_and_persists(compositor_window, monkeypatch, tmp_path,
+                                                                            fmt_key):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    window.document.add_node("gamma", 100.0, 100.0)                # pre-recovery edit history
+    assert window.wait_for_evaluation()
+    before_graph = window.document.graph.to_dict()
+    pre_composite = window.composite.copy()
+    assert pre_composite is not None and window.document.can_undo
+
+    recovered = _recoverable_graph(2.0)
+    embedded = _image_with_graph(tmp_path / f"embedded.{fmt_key}", recovered, fmt_key)
+    captions, filters = [], []
+
+    def fake_open(_parent, caption, _start, filter_text, *_args, **_kwargs):
+        captions.append(caption)
+        filters.append(filter_text)
+        return (str(embedded), "")
+
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
+    before_steps = len(window.document._undo)
+    window.recover_graph_action.trigger()
+    assert window.wait_for_evaluation()
+    assert window.recover_graph_action.text() == "Recover Graph from Image…"
+    assert "Recover Graph" in captions[0] and window_module.RECOVER_FILTER in filters
+    assert window.document.graph.to_dict() == recovered.to_dict()
+    assert window.document.can_undo and len(window.document._undo) == before_steps + 1
+    assert not window.document.can_redo
+    assert load_graph(settings, source).to_dict() == recovered.to_dict()
+    np.testing.assert_allclose(window.composite[..., :3], pre_composite[..., :3] * 2.0, rtol=1e-4, atol=1e-4)
+    assert not window.canvas._viewer_image.isNull()
+    assert window.diagnostics == []
+    assert window.statusBar().currentMessage().startswith("Recovered")
+
+    # undo restores the pre-recovery graph as one step; redo re-recovers
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == before_graph
+    assert window.document.can_undo and window.document.can_redo
+    window.document.redo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == recovered.to_dict()
+    assert not window.document.can_redo
+
+
+@pytest.mark.parametrize("case", ["no-metadata", "recipe-only", "malformed", "invalid-graph",
+                                  "unsupported", "missing", "cancel"])
+def test_recover_errors_and_cancel_leave_graph_history_selection_settings_untouched(compositor_window, monkeypatch,
+                                                                                    tmp_path, case):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    node = window.document.add_node("exposure", 100.0, 100.0, {"gain": 1.25})
+    window.document.set_param(node.id, "gain", 1.5)
+    window.canvas.select(node.id)
+    assert window.wait_for_evaluation()
+
+    image = np.zeros((2, 3, 4), dtype=np.uint16)
+    image[..., 3] = 65535
+    recipe = "Fractalchemy compositor recipe <flame>\n- Exposure: gain=2\n"
+    target = tmp_path / "target.png"
+    if case == "no-metadata":
+        save_image(image, target, output_format("png"), SaveOptions(depth=16))
+    elif case == "recipe-only":
+        save_image(image, target, output_format("png"),
+                   SaveOptions(depth=16, parameters=recipe, parameters_key="compositor"))
+    elif case == "malformed":
+        save_image(image, target, output_format("png"), SaveOptions(depth=16, graph_json="{bad json"))
+    elif case == "invalid-graph":
+        data = _recoverable_graph().to_dict()
+        data["links"] = data["links"][:1]                          # parses, but the exposure never feeds the Output
+        save_image(image, target, output_format("png"),
+                   SaveOptions(depth=16, graph_json=json.dumps(data, sort_keys=True, ensure_ascii=True)))
+    elif case == "unsupported":
+        target = tmp_path / "target.tiff"
+        target.write_bytes(b"not really a tiff")
+    elif case == "missing":
+        target = tmp_path / "missing.png"
+    files_before = sorted(entry.name for entry in tmp_path.iterdir())
+
+    jobs = _job_spy(window)
+    before = _state_snapshot(window, settings, jobs)
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    if case == "cancel":
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *_a, **_k: ("", ""))
+    else:
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *_a, **_k: (str(target), ""))
+    window.recover_graph_action.trigger()
+
+    if case == "cancel":
+        assert warnings == []
+    else:
+        assert len(warnings) == 1
+        reason = warnings[0][2]
+        if case in ("no-metadata", "recipe-only"):
+            assert "no embedded graph" in reason.lower()
+        elif case == "unsupported":
+            assert "unsupported" in reason.lower()
+        elif case == "missing":
+            assert str(target) in reason and "read" in reason.lower()
+        else:
+            assert "parse" in reason.lower() or "validation" in reason.lower()
+    assert _state_snapshot(window, settings, jobs) == before
+    assert jobs == [] and not window._timer.isActive()
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == files_before
+
+
+def test_recover_file_filter_supported_formats_and_no_auto_recovery(compositor_window, monkeypatch, tmp_path):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    before_graph = window.document.graph.to_dict()
+
+    # the open dialog offers exactly the three embedded-graph formats and says what it does; cancel is silent
+    calls = []
+
+    def fake_open(_parent, caption, _start, filter_text, *_args, **_kwargs):
+        calls.append((caption, filter_text))
+        return ("", "")
+
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
+    warnings = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
+    window.recover_graph_action.trigger()
+    assert len(calls) == 1
+    caption, filter_text = calls[0]
+    assert "Recover Graph" in caption
+    for token in ("*.png", "*.exr", "*.svg"):
+        assert token in filter_text
+    for banned in ("*.tif", "*.tiff", "*.jpg", "*.jpeg", "*.webp", "*.bmp", "*.avif", "*.heic", "*.jxl",
+                   "*.fcomp"):
+        assert banned not in filter_text
+    assert warnings == []
+    assert window.document.graph.to_dict() == before_graph
+
+    # open_with_path never reads embedded graphs or auto-recovers, even on a PNG carrying one
+    embedded_graph = _recoverable_graph(3.0)
+    embedded = _image_with_graph(tmp_path / "embedded.png", embedded_graph, "png")
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *_a, **_k: (str(embedded), ""))
+    window.open_with_path(embedded)
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == before_graph
+    assert window.document.graph.to_dict() != embedded_graph.to_dict()
+    assert warnings == []
+
+    # the explicit action still works afterwards
+    window.recover_graph_action.trigger()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == embedded_graph.to_dict()
+    assert warnings == []
+
+
+def test_recovered_graph_muted_title_counter_roundtrip_evaluates(compositor_window, monkeypatch, tmp_path):
+    window, settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    pre_recovery = window.document.graph.to_dict()
+
+    graph = _recoverable_graph(2.0)
+    exposure = next(node for node in graph.nodes.values() if node.kind == "exposure")
+    exposure.muted = True                                          # WP5-4: a muted node passes its input through
+    embedded = _image_with_graph(tmp_path / "muted.png", graph, "png")
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *_a, **_k: (str(embedded), ""))
+    window.recover_graph_action.trigger()
+    assert window.wait_for_evaluation()
+
+    recovered = window.document.graph
+    recovered_dict = recovered.to_dict()                           # snapshot: later edits mutate the live graph
+    assert recovered.title == "Recovered 東京"
+    assert recovered._counter == 25
+    node = next(node for node in recovered.nodes.values() if node.kind == "exposure")
+    assert node.muted and node.title_override == "Exposure node" and node.params["gain"] == 2.0
+    # the muted exposure passes the source through unchanged (WP5-4 semantics)
+    np.testing.assert_allclose(window.composite, window.image.pixels, rtol=1e-5, atol=1e-5)
+
+    # adding a node assigns an id whose counter is above the recovered counter, with no duplicate ids
+    added = window.document.add_node("gamma", 300.0, 80.0)
+    assert window.wait_for_evaluation()
+    assert int(added.id.rsplit("-", 1)[-1]) > 25
+    ids = [existing.id for existing in window.document.graph.nodes.values()]
+    assert len(ids) == len(set(ids))
+
+    # a second recovery toggles back via undo, and re-recovering works again
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == recovered_dict
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == pre_recovery
+    window.recover_graph_action.trigger()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == recovered_dict
+    window.document.undo()
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == pre_recovery

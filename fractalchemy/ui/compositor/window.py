@@ -28,7 +28,7 @@ from ...compositor.evaluate import EvaluationResult, evaluate_job, recipe, to_di
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
 from ...compositor.io import (delete_preset, export_graph, import_graph, load_display_transform, load_graph,
-                              load_presets, save_display_transform, save_graph, save_preset)
+                              load_presets, read_embedded_graph, save_display_transform, save_graph, save_preset)
 from ...render.output import FORMATS, SaveOptions, format_for_path
 from ...widgets.icons import render_icon
 from ...widgets.images import rgba_to_qimage
@@ -45,6 +45,7 @@ SETTINGS_GROUP = "compositor"
 GEOMETRY_KEY = f"{SETTINGS_GROUP}/geometry"
 GRAPH_FILTER = "Compositor graph (*.fcomp.json)"
 EFFECT_FILTER = "Effect files (*.fxe.json)"
+RECOVER_FILTER = "Compositor images (*.png *.exr *.svg)"
 IMAGE_FILTER = ";;".join([f"{f.label} (*{' *'.join(f.extensions)})" for f in FORMATS if f.key != "svg"]
                          + ["All images (*.png *.tif *.tiff *.jpg *.jpeg *.bmp *.webp *.exr)"])
 
@@ -162,9 +163,12 @@ class CompositorWindow(QMainWindow):
         self.export_graph_action.triggered.connect(self._export_graph)
         self.import_graph_action = QAction("Import Graph…", self)
         self.import_graph_action.triggered.connect(self._import_graph)
+        self.recover_graph_action = QAction("Recover Graph from Image…", self)
+        self.recover_graph_action.triggered.connect(self._recover_graph)
         self.graph_menu = self.menuBar().addMenu("Graph")
         self.graph_menu.addAction(self.export_graph_action)
         self.graph_menu.addAction(self.import_graph_action)
+        self.graph_menu.addAction(self.recover_graph_action)
 
         self._builtin_effects = tuple(builtin_effects())
         self.effects_menu = self.menuBar().addMenu("Effects")
@@ -725,18 +729,39 @@ class CompositorWindow(QMainWindow):
             return
         changed = self.document.replace_graph(graph)
         if changed:
-            self.canvas.clear_selection()
-            self.canvas.clear_collapsed()
-            self.canvas.clear_viewer_images()
-            self._active_viewer_id = None
-            self._composites = {}
-            self.composite = None
-            self.diagnostics = []
-            self.failed_nodes = set()
-            self.panel.set_diagnostics([])
-            self.properties.set_diagnostics([])
-            self.properties.set_node(None)
+            self._reset_after_graph_replace()
         message = f"Imported graph from {Path(chosen).name}"
+        self._status_after_evaluation = message if changed else None
+        self.statusBar().showMessage(message, 6000)
+
+    def _reset_after_graph_replace(self) -> None:
+        """Drop everything derived from the previous graph (selection, previews, composites, diagnostics)."""
+        self.canvas.clear_selection()
+        self.canvas.clear_collapsed()
+        self.canvas.clear_viewer_images()
+        self._active_viewer_id = None
+        self._composites = {}
+        self.composite = None
+        self.diagnostics = []
+        self.failed_nodes = set()
+        self.panel.set_diagnostics([])
+        self.properties.set_diagnostics([])
+        self.properties.set_node(None)
+
+    def _recover_graph(self) -> None:
+        """Replace the graph with the one embedded in a PNG / EXR / SVG (one undo step; explicit only)."""
+        chosen, _selected = QFileDialog.getOpenFileName(self, "Recover Graph", "", RECOVER_FILTER)
+        if not chosen:
+            return
+        graph, error = read_embedded_graph(chosen)
+        if error is not None:
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not recover the graph:\n{error}")
+            self.statusBar().showMessage(f"Recover failed: {error}", 8000)
+            return
+        changed = self.document.replace_graph(graph)
+        if changed:
+            self._reset_after_graph_replace()
+        message = f"Recovered graph from {Path(chosen).name}"
         self._status_after_evaluation = message if changed else None
         self.statusBar().showMessage(message, 6000)
 

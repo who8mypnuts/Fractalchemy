@@ -50,6 +50,11 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   appended when missing); *Graph ▸ Import Graph…* replaces the graph from such a file in one undo step, keeps it
   persisted under the current source path and re-evaluates. Import strictly validates the file before touching the
   graph; errors show one warning and leave the graph, history, selection, settings and evaluation unchanged.
+  *Graph ▸ Recover Graph from Image…* replaces the graph with the machine-readable JSON embedded in a PNG / EXR /
+  SVG (open-filter `Compositor images (*.png *.exr *.svg)`), in one undo step, persisted and re-evaluated, with
+  status starting `Recovered`. Recovery is explicit-only — opening an image never reads embedded graphs or
+  auto-recovers — and unsupported formats, absent metadata, recipe-only files and malformed graphs warn once with
+  the reason and change nothing; recipe metadata is never parsed as a graph.
 * **Effects** — *Effects ▾* lists the built-in effects (Black & White, Crisp Detail, Soft Bloom, Warm Film Grade, in
   package file-name order) followed by *Import Effect…*. Clicking a wire selects it; node selection clears the wire
   selection. Effect actions are enabled only while a wire is selected, and the canvas right-click menu offers the

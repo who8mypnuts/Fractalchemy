@@ -220,3 +220,60 @@ def test_export_graph_io_error_leaves_no_partial_file(tmp_path, monkeypatch):
         export_graph(new_target, graph)
     assert not new_target.exists()
     assert sorted(entry.name for entry in tmp_path.iterdir()) == before_names
+
+
+# --- WP6-7: recover an embedded graph from a saved image (core reader) ---------------------------------------------
+def test_read_embedded_graph_core_returns_graph_or_error_without_recipe_fallback(tmp_path):
+    graph = _graph()                                      # unicode title, muted node, title override, counter 19
+    graph_json = _graph_json(graph)
+    image = np.zeros((2, 3, 4), dtype=np.uint16)
+    image[..., 3] = 65535
+    recipe = "Fractalchemy compositor recipe <flame>\n- Exposure: gain=2\n"
+
+    # valid PNG / EXR / SVG round-trip the full v3 graph; the reader never modifies the file
+    for key, depth in (("png", 16), ("exr", 32), ("svg", 8)):
+        path = tmp_path / f"good.{key}"
+        save_image(image, path, output_format(key),
+                   SaveOptions(depth=depth, parameters=recipe, parameters_key="compositor", graph_json=graph_json))
+        before = path.read_bytes()
+        recovered, error = read_embedded_graph(path)
+        assert error is None and recovered is not None
+        assert recovered.to_dict() == graph.to_dict()
+        assert path.read_bytes() == before
+
+    # recipe-only PNG / SVG: recipe / <flame> metadata is never parsed or fallen back to as a graph
+    for key in ("png", "svg"):
+        path = tmp_path / f"recipe-only.{key}"
+        save_image(image, path, output_format(key),
+                   SaveOptions(depth=16, parameters=recipe, parameters_key="compositor"))
+        recovered, error = read_embedded_graph(path)
+        assert recovered is None and error is not None
+        assert "no embedded graph" in error.lower()
+        assert "gain" not in error and "<flame>" not in error and "fractalchemy" not in error.lower()
+
+    # malformed JSON, unknown kind and a graph that parses but fails validate() all report errors
+    disconnected = json.dumps({**graph.to_dict(), "links": graph.to_dict()["links"][:1]},
+                              sort_keys=True, ensure_ascii=True)
+    for index, bad in enumerate(("{bad json", _corrupt_graph_data("unknown-kind"), disconnected)):
+        path = tmp_path / f"bad.{index}.png"
+        save_image(image, path, output_format("png"), SaveOptions(depth=16, graph_json=bad))
+        recovered, error = read_embedded_graph(path)
+        assert recovered is None and error is not None
+        assert "parse" in error.lower() or "validation" in error.lower()
+
+    # missing files and directories report the path and the read error; unsupported formats say so
+    for missing in (tmp_path / "missing.png", tmp_path / "missing.exr", tmp_path / "missing.svg"):
+        recovered, error = read_embedded_graph(missing)
+        assert recovered is None and error is not None
+        assert str(missing) in error and "read" in error.lower()
+    directory = tmp_path / "folder.png"
+    directory.mkdir()
+    recovered, error = read_embedded_graph(directory)
+    assert recovered is None and error is not None
+    assert str(directory) in error
+    for suffix in (".tiff", ".jpg", ".webp", ".avif", ".bmp"):
+        path = tmp_path / f"unsupported{suffix}"
+        path.write_bytes(b"not really an image")
+        recovered, error = read_embedded_graph(path)
+        assert recovered is None and error is not None
+        assert "unsupported" in error.lower() and suffix in error.lower()
