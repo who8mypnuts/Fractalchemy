@@ -1,17 +1,20 @@
-"""WP7 inspect-viewer tests: the shared display-transform selector and its viewer/LDR-export wiring (WP7-1)."""
+"""WP7 inspect-viewer tests: the display-transform selector wiring (WP7-1) and the inspect widget (WP7-2)."""
 
 import numpy as np
-from PySide6.QtCore import QSettings
+import pytest
+from PySide6.QtCore import QPointF, QRectF, QSettings
+from PySide6.QtGui import QColor
 
-from fractalchemy.compositor.colour import (display_transform_ids, display_transform_label, to_display_rgba8,
-                                            to_display_uint16)
+from fractalchemy.compositor.colour import (apply_display_transform, display_transform_ids, display_transform_label,
+                                            to_display_rgba8, to_display_uint16)
 from fractalchemy.compositor.io import (DISPLAY_TRANSFORM_KEY, GRAPHS_KEY, PRESETS_KEY, load_display_transform,
                                         save_display_transform)
 from fractalchemy.render.output import SaveOptions, format_for_path
 from fractalchemy.solid.hdri import read_exr_planes
 from fractalchemy.ui.compositor import CompositorWindow
+from fractalchemy.ui.compositor.inspect import CHECKER_DARK, CHECKER_LIGHT, CHECKER_SIZE, InspectViewer
 from fractalchemy.widgets.images import rgba_to_qimage
-from tests.conftest import wait_until
+from tests.conftest import mouse_move, wait_until
 from tests.test_compositor_window import _png8, _qimage_rgba
 from tests.test_final_render import _read_png16 as read_png16
 
@@ -217,3 +220,324 @@ def test_transform_change_does_not_alter_graph_undo_or_graph_settings(test_trans
     assert settings.value(PRESETS_KEY) == presets_before
     assert window._evaluation_generation == generation
     assert not window._timer.isActive()
+
+
+# --- WP7-2: the inspect viewer widget -------------------------------------------------------------------------------
+def test_fit_and_100_percent_geometry_mapping_and_pan(qapp):
+    """Fit/100% rects, pixel-centre mapping and pan follow the pinned formulas in logical coordinates."""
+    viewer = InspectViewer()
+    viewer.resize(200, 120)
+    viewer.set_images(output=np.zeros((4, 4, 4), dtype=np.float32))
+
+    assert viewer.image_rect("B") == QRectF(40, 0, 120, 120)
+    assert viewer.image_to_widget("B", 0, 0) == QPointF(55, 15)
+    assert viewer.widget_to_image("B", QPointF(54.9, 15)) == (0, 0)
+    assert viewer.widget_to_image("B", QPointF(100, 60)) == (2, 2)
+    assert viewer.widget_to_image("B", QPointF(159.9, 119.9)) == (3, 3)
+    assert viewer.widget_to_image("B", QPointF(39, 10)) is None
+    assert viewer.widget_to_image("B", QPointF(160, 10)) is None
+
+    viewer.resize(100, 200)
+    assert viewer.image_rect("B") == QRectF(0, 50, 100, 100)
+    assert viewer.image_to_widget("B", 0, 0) == QPointF(12.5, 62.5)
+
+    viewer.set_zoom_mode("100%")
+    assert viewer.image_rect("B") == QRectF(0, 0, 4, 4)
+    assert viewer.image_to_widget("B", 0, 0) == QPointF(0.5, 0.5)
+    assert viewer.widget_to_image("B", QPointF(3.9, 3.9)) == (3, 3)
+    assert viewer.widget_to_image("B", QPointF(4.0, 0)) is None
+
+    viewer.set_pan(10, -5)
+    assert viewer.image_rect("B") == QRectF(10, -5, 4, 4)
+    assert viewer.widget_to_image("B", QPointF(10.5, -4.5)) == (0, 0)
+    viewer.pan(3, 4)
+    assert viewer.image_rect("B") == QRectF(13, -1, 4, 4)
+    viewer.set_pan(0, 0)
+    assert viewer.image_rect("B") == QRectF(0, 0, 4, 4)
+
+    with pytest.raises(ValueError):
+        viewer.set_zoom_mode("200%")
+
+
+def test_channel_modes_and_luma_pixels(qapp):
+    """RGB matches to_display_rgba8; single channels are opaque grays; Luma is Rec.709 of the raw linear RGB."""
+    viewer = InspectViewer()
+    viewer.resize(64, 64)
+    viewer.show()
+    raw = np.zeros((2, 2, 4), dtype=np.float32)
+    raw[0, 0] = (0.25, 0.5, 1.0, 0.5)
+    raw[0, 1] = (2.0, 0.0, 0.0, 1.0)                       # HDR red
+    raw[1, 0] = (0.0, 0.0, 0.0, 0.0)                       # transparent black
+    raw[1, 1] = (1.0, 1.0, 1.0, 1.0)
+    viewer.set_images(output=raw)
+    expected = to_display_rgba8(raw, "srgb")
+
+    viewer.set_channel("RGB")
+    np.testing.assert_array_equal(_qimage_rgba(viewer.display_qimage("B")), expected)
+
+    for index, mode in ((0, "R"), (1, "G"), (2, "B")):
+        viewer.set_channel(mode)
+        got = _qimage_rgba(viewer.display_qimage("B"))
+        expected_gray = np.repeat(expected[..., index][..., None], 4, axis=2)
+        expected_gray[..., 3] = 255
+        np.testing.assert_array_equal(got, expected_gray)
+
+    viewer.set_channel("A")
+    got = _qimage_rgba(viewer.display_qimage("B"))
+    expected_alpha = np.repeat(expected[..., 3][..., None], 4, axis=2)
+    expected_alpha[..., 3] = 255
+    np.testing.assert_array_equal(got, expected_alpha)
+
+    viewer.set_channel("Luma")
+    got = _qimage_rgba(viewer.display_qimage("B"))
+    luma = 0.2126 * raw[..., 0] + 0.7152 * raw[..., 1] + 0.0722 * raw[..., 2]
+    grey = np.stack((luma, luma, luma, np.ones_like(luma)), axis=-1)
+    display_grey = apply_display_transform(grey, "srgb")[..., 0]
+    np.testing.assert_allclose(got[..., 0].astype(float), display_grey * 255.0, atol=1)
+    np.testing.assert_array_equal(got[..., 1], got[..., 0])
+    np.testing.assert_array_equal(got[..., 2], got[..., 0])
+    assert np.all(got[..., 3] == 255)
+    # not Rec.709 of the display RGB (the HDR-red pixel tells the two apart)
+    display = expected.astype(float)
+    wrong = 0.2126 * display[..., 0] + 0.7152 * display[..., 1] + 0.0722 * display[..., 2]
+    assert not np.allclose(got[..., 0].astype(float), wrong, atol=1)
+
+    viewer.set_channel("R")                                # HDR clips only at display quantisation
+    assert _qimage_rgba(viewer.display_qimage("B"))[0, 1, 0] == 255
+
+    with pytest.raises(ValueError):
+        viewer.set_channel("IR")
+
+
+def test_ab_switching_uses_independent_sizes_without_evaluation(qapp):
+    """A and B keep independent raw arrays, sizes and fit rects; switching changes only the active side."""
+    viewer = InspectViewer()
+    viewer.resize(200, 120)
+    viewer.show()
+    red = np.full((2, 3, 4), (1.0, 0.0, 0.0, 1.0), dtype=np.float32)
+    blue = np.full((5, 4, 4), (0.0, 0.0, 1.0, 1.0), dtype=np.float32)
+    viewer.set_images(source=red, output=blue)
+
+    assert viewer.active_side == "B"
+    image_a = viewer.display_qimage("A")
+    assert (image_a.width(), image_a.height()) == (3, 2)
+    colour = image_a.pixelColor(0, 0)
+    assert (colour.red(), colour.green(), colour.blue()) == (255, 0, 0)
+    image_b = viewer.display_qimage("B")
+    assert (image_b.width(), image_b.height()) == (4, 5)
+    colour = image_b.pixelColor(0, 0)
+    assert (colour.red(), colour.green(), colour.blue()) == (0, 0, 255)
+
+    rect_a = viewer.image_rect("A")
+    rect_b = viewer.image_rect("B")
+    assert rect_a.width() / rect_a.height() == pytest.approx(3 / 2)
+    assert rect_b.width() / rect_b.height() == pytest.approx(4 / 5)
+    assert rect_a != rect_b
+
+    viewer.set_ab("A")
+    assert viewer.active_side == "A"
+    viewer.set_ab("B")
+    assert viewer.active_side == "B"
+    with pytest.raises(ValueError):
+        viewer.set_ab("C")
+
+    # the two sides convert independently; channel switches reuse both caches
+    assert viewer.conversion_count == 2
+    viewer.set_channel("Luma")
+    viewer.display_qimage("A")
+    viewer.display_qimage("B")
+    viewer.set_channel("RGB")
+    assert viewer.conversion_count == 2
+
+
+def test_checkerboard_behind_alpha_and_theme_repaint(qapp):
+    """The fixed checker shows through alpha, opaque output covers it, and theme changes never alter it."""
+    from fractalchemy.themes import catalog
+    from fractalchemy.widgets.theming import on_theme_changed, theme_manager
+
+    viewer = InspectViewer()
+    viewer.resize(64, 64)
+    viewer.show()
+    qapp.processEvents()
+
+    # alpha 0: the widget is pure checker at the expected parity
+    viewer.set_images(output=np.zeros((2, 2, 4), dtype=np.float32))
+    image = viewer.grab().toImage()
+    assert image.pixelColor(8, 8) == QColor(*CHECKER_LIGHT)
+    assert image.pixelColor(CHECKER_SIZE + 8, 8) == QColor(*CHECKER_DARK)
+    assert image.pixelColor(8, CHECKER_SIZE + 8) == QColor(*CHECKER_DARK)
+    assert image.pixelColor(CHECKER_SIZE + 8, CHECKER_SIZE + 8) == QColor(*CHECKER_LIGHT)
+
+    # opaque mid-grey covers the checker with the display colour
+    grey = np.full((2, 2, 4), (0.5, 0.5, 0.5, 1.0), dtype=np.float32)
+    viewer.set_images(output=grey)
+    display8 = to_display_rgba8(grey, "srgb")[0, 0, :3].astype(int)
+    image = viewer.grab().toImage()
+    for point in ((8, 8), (CHECKER_SIZE + 8, 8), (8, CHECKER_SIZE + 8), (56, 56)):
+        colour = image.pixelColor(*point)
+        assert abs(colour.red() - display8[0]) <= 2
+        assert abs(colour.green() - display8[1]) <= 2
+        assert abs(colour.blue() - display8[2]) <= 2
+
+    # alpha 0.5 composites display RGB and checker per parity
+    half = np.full((2, 2, 4), (0.5, 0.5, 0.5, 0.5), dtype=np.float32)
+    viewer.set_images(output=half)
+    rgba = to_display_rgba8(half, "srgb")[0, 0].astype(float)
+    alpha = rgba[3] / 255.0
+    image = viewer.grab().toImage()
+    for point, checker in (((8, 8), CHECKER_LIGHT), ((CHECKER_SIZE + 8, 8), CHECKER_DARK)):
+        colour = image.pixelColor(*point)
+        for channel, actual in ((0, colour.red()), (1, colour.green()), (2, colour.blue())):
+            expected = round(rgba[channel] * alpha + checker[channel] * (1 - alpha))
+            assert abs(actual - expected) <= 3
+
+    # a theme change repaints without reconverting and without touching the checker constants
+    viewer.set_images(output=np.zeros((2, 2, 4), dtype=np.float32))
+    viewer.grab()
+    count = viewer.conversion_count
+    original = theme_manager().name
+    other = next(name for name in catalog.THEMES if name != original)
+    on_theme_changed(viewer, lambda _theme: viewer.update())
+    try:
+        theme_manager().apply(other, persist=False)
+        qapp.processEvents()
+        assert viewer.conversion_count == count
+        image = viewer.grab().toImage()
+        assert image.pixelColor(8, 8) == QColor(*CHECKER_LIGHT)
+        assert image.pixelColor(CHECKER_SIZE + 8, 8) == QColor(*CHECKER_DARK)
+    finally:
+        theme_manager().apply(original, persist=False)
+        qapp.processEvents()
+
+
+def test_conversion_cache_reuse_and_invalidation(qapp, test_transform):
+    """One conversion per (side, array identity, transform); reuse is free; None clears a side's entries."""
+    viewer = InspectViewer()
+    viewer.resize(64, 64)
+    viewer.show()
+    raw = np.full((2, 2, 4), (0.25, 0.5, 1.0, 1.0), dtype=np.float32)
+    assert viewer.conversion_count == 0
+    viewer.set_images(output=raw)
+
+    viewer.display_qimage("B")
+    assert viewer.conversion_count == 1
+    for _ in range(3):
+        viewer.display_qimage("B")
+    viewer.grab()
+    for mode in ("R", "G", "B", "A", "Luma", "RGB"):
+        viewer.set_channel(mode)
+        viewer.display_qimage("B")
+    assert viewer.conversion_count == 1
+
+    viewer.set_display_transform(test_transform)
+    viewer.display_qimage("B")
+    assert viewer.conversion_count == 2
+    viewer.set_display_transform("srgb")
+    viewer.display_qimage("B")
+    assert viewer.conversion_count == 2                           # the cached sRGB entry is reused
+
+    fresh = raw.copy()                                            # equal values, a new identity
+    viewer.set_images(output=fresh)
+    viewer.display_qimage("B")
+    assert viewer.conversion_count == 3
+
+    other = np.full((2, 2, 4), (0.1, 0.2, 0.3, 1.0), dtype=np.float32)
+    viewer.set_images(source=other, output=fresh)
+    viewer.display_qimage("A")
+    assert viewer.conversion_count == 4
+    viewer.display_qimage("B")
+    assert viewer.conversion_count == 4                           # B is still cached, separate from A
+    viewer.set_channel("R")
+    viewer.display_qimage("A")
+    viewer.set_channel("RGB")
+    assert viewer.conversion_count == 4
+
+    viewer.set_images(output=fresh)                               # A becomes None: its entries are dropped
+    assert viewer.display_qimage("A") is None
+    assert viewer.conversion_count == 4
+    viewer.display_qimage("B")
+    assert viewer.conversion_count == 4                           # B survives
+
+
+def test_none_empty_and_differing_dimensions_safe(qapp):
+    """None/empty sides are inert everywhere; differing dimensions fit independently; bad shapes raise."""
+    viewer = InspectViewer()
+    viewer.resize(64, 64)
+    viewer.show()
+    for side in ("A", "B"):
+        assert viewer.display_qimage(side) is None
+        assert viewer.image_rect(side) is None
+        assert viewer.image_to_widget(side, 0, 0) is None
+        assert viewer.widget_to_image(side, QPointF(10, 10)) is None
+    viewer.grab()                                                 # painting with nothing is safe
+
+    viewer.set_images(source=np.zeros((0, 0, 4), dtype=np.float32),
+                      output=np.full((5, 4, 4), (0.0, 0.0, 1.0, 1.0), dtype=np.float32))
+    assert viewer.display_qimage("A") is None                     # (0, 0, 4) counts as None
+    assert viewer.image_rect("A") is None
+    image = viewer.display_qimage("B")
+    assert image is not None and (image.width(), image.height()) == (4, 5)
+
+    viewer.set_images(source=np.full((3, 2, 4), (1.0, 0.0, 0.0, 1.0), dtype=np.float32))
+    assert viewer.display_qimage("B") is None                     # source-only works
+    assert viewer.display_qimage("A").width() == 2
+
+    viewer.set_images(source=np.full((2, 3, 4), (1.0, 0.0, 0.0, 1.0), dtype=np.float32),
+                      output=np.full((5, 4, 4), (0.0, 0.0, 1.0, 1.0), dtype=np.float32))
+    rect_a = viewer.image_rect("A")
+    rect_b = viewer.image_rect("B")
+    assert rect_a.width() / rect_a.height() == pytest.approx(3 / 2)
+    assert rect_b.width() / rect_b.height() == pytest.approx(4 / 5)
+
+    for bad in (np.zeros((2, 2, 3)), np.zeros((2, 2)), np.zeros((2, 2, 4, 1))):
+        with pytest.raises(ValueError):
+            viewer.set_images(source=bad)
+
+    viewer.resize(100, 50)                                        # geometry follows the resize, no stale rects
+    rect_a = viewer.image_rect("A")
+    assert rect_a.width() / rect_a.height() == pytest.approx(3 / 2)
+    assert rect_a.height() <= 50
+
+
+def test_widget_has_no_evaluator_calls_or_timers_or_threads(qapp, monkeypatch, test_transform):
+    """Every control paints without any graph work, and the module never creates timers, threads or pools."""
+    import fractalchemy.compositor.evaluate as evaluate_module
+    from pathlib import Path
+
+    from PySide6.QtCore import QThreadPool, QThread, QTimer
+    from fractalchemy.ui.compositor import inspect as inspect_module
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the inspect widget must not run graph work")
+
+    for name in dir(evaluate_module):
+        if not name.startswith("_"):
+            monkeypatch.setattr(evaluate_module, name, boom)
+
+    viewer = InspectViewer()
+    viewer.resize(64, 64)
+    viewer.show()
+    viewer.set_images(source=np.full((2, 3, 4), (1.0, 0.0, 0.0, 1.0), dtype=np.float32),
+                      output=np.full((3, 2, 4), (0.0, 0.0, 1.0, 1.0), dtype=np.float32))
+    for mode in ("RGB", "R", "G", "B", "A", "Luma"):
+        viewer.set_channel(mode)
+    for side in ("A", "B"):
+        viewer.set_ab(side)
+        viewer.display_qimage(side)
+    viewer.set_zoom_mode("100%")
+    viewer.set_zoom_mode("fit")
+    viewer.set_pan(3, 4)
+    viewer.pan(-1, -2)
+    viewer.set_pan(0, 0)
+    viewer.set_display_transform(test_transform)
+    viewer.set_display_transform("srgb")
+    mouse_move(viewer, QPointF(10, 10))
+    viewer.grab()
+    qapp.processEvents()
+
+    assert not viewer.findChildren(QTimer)
+    assert not viewer.findChildren(QThread)
+    assert not viewer.findChildren(QThreadPool)
+    source_text = Path(inspect_module.__file__).read_text()
+    assert "fractalchemy.compositor.evaluate" not in source_text
+    assert "QTimer" not in source_text
