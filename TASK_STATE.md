@@ -2454,3 +2454,34 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-1 is complete; WP7-2 (the dedicated inspect viewer widget) is next.
+
+* **WP7-2 — build the dedicated inspect viewer widget** (impl `79a3099`) —
+  New `fractalchemy/ui/compositor/inspect.py` with `InspectViewer(QWidget)`: sides **A** (source Input) and
+  **B** (Output composite) hold raw linear `(H, W, 4)` references (`(0, 0, 4)` counts as None, other shapes
+  raise), each with an independent fit/100% rect (`min` scale centred + pan; `QRectF` mapping, pixel-centre
+  `image_to_widget` / nearest `widget_to_image` in logical coordinates). Channel views `RGB/R/G/B/A/Luma` — RGB
+  and alpha use the pinned `to_display_rgba8` quantisation, single channels are opaque grays, Luma is Rec.709 on
+  the raw linear RGB passed through the display transform as grey (HDR clips only at quantisation). The fixed
+  16-pixel checker (`CHECKER_LIGHT`/`CHECKER_DARK`, theme-independent) covers the viewport with the active side
+  alpha-composited into its rect. Conversions cache per `(side, array identity, transform id)` — first request
+  converts all six channel views once (`conversion_count`), repeats/repaints/grab/channel switches reuse, a new
+  array identity converts again, a None side clears its entries; `set_display_transform`/`set_channel`/`set_ab`/
+  `set_zoom_mode` validate against the registry/pinned modes and raise `ValueError`. The module never imports the
+  evaluator, owns no timers, threads or pools. Seven pinned tests in `tests/test_compositor_inspect.py` cover
+  geometry/pan, channels/Luma pixels, A/B independence, checker/alpha/theme repaint, cache reuse/invalidation,
+  None/empty/differing dimensions and the no-graph-work/no-timers inertness (monkeypatched evaluator, source
+  scan, child scan). The widget is not wired into the window yet (WP7-4).
+
+### Verification (WP7-2)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_inspect.py   # 12 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py
+# 706 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-2 is complete; WP7-3 (inspect pixel readout) is next.
