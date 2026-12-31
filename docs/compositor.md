@@ -76,6 +76,15 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   in its context menu) to shrink it to a title bar with its sockets still attached; the same gesture expands it. Wires follow the compact frame, parameter hit
   areas disappear while it is folded, and the collapsed state is a view setting (it is not stored in the graph or in
   the undo history).
+ * **Inspect Viewer** — *View ▸ Inspect Viewer* (a checkable action) opens a floating, non-modal dialog holding the
+   dedicated `InspectViewer`: side **A** is the raw loaded source image, side **B** the active Output's raw
+   composite, each fitted independently (Fit or 100%, with pan) over the fixed checkerboard. Channel views
+   `RGB/R/G/B/A/Luma` and the pixel readout (`pixel_readout` / `readout_text`) report the pixel under the cursor:
+   unclipped linear RGBA, display-transformed RGBA through the selected display transform, and Rec.709-on-linear
+   luma passed through that transform (not Rec.709 of the display RGB). Everything routes from the stored raw
+   arrays — source load/clear, active-Output change, transform change, applied result, undo/redo, graph
+   import/recover and reset — and never runs a second evaluation, starts a timer, edits the graph or writes
+   settings; hiding the dialog or closing/hiding the compositor cleans the dialog up with no orphan window.
 
 The canvas is a painted `QWidget` with explicit mouse handling (the same idiom as the timeline and triangle views),
 backed by a pure-Python model — pan by dragging empty canvas, zoom with the wheel about the cursor.
@@ -644,6 +653,7 @@ fractalchemy/ui/compositor/      the Qt window
 ├── window.py                    CompositorWindow (toolbar, canvas, facts, properties, Add Viewer, saves, async worker seam)
 ├── add_menu.py                  AddNodeMenu — the searchable, category-aware add-node popup
 ├── canvas.py                    GraphCanvas — the painted graph, per-socket wiring and viewer images
+├── inspect.py                   InspectViewer — the A/B raw-pixel inspector (fit/100%, channels, checker, readout)
 ├── nodes.py                     the painted node cells (typed ports, layout + hit testing)
 ├── panel.py                     FactsPanel and PropertiesPanel — source / composite facts and node editors
 ├── save_dialog.py               CompositorSaveDialog and the writer wrapper
@@ -658,6 +668,7 @@ tests/test_compositor_docs.py    the WP1–WP5 documentation checks (linear EXR 
 tests/test_compositor_domain.py  raster-domain policies and explicit-dimension coverage
 tests/test_compositor_async.py   the snapshot job, cache, lazy Switch, mute evaluation and window worker/cache seams
 tests/test_compositor_effects.py effect fragment schema, validation, extraction, application and built-in/file loaders
+tests/test_compositor_inspect.py the display-transform selector and the inspect widget / readout / window integration
 ```
 
 The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the

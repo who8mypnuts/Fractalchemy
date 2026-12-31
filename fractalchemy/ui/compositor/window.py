@@ -16,7 +16,8 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer, QThreadPool
 from PySide6.QtGui import QAction, QCloseEvent, QCursor, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QInputDialog, QMainWindow, QMenu,
-                               QMessageBox, QSpinBox, QSplitter, QStatusBar, QToolBar, QToolButton, QWidget)
+                               QMessageBox, QSpinBox, QSplitter, QStatusBar, QToolBar, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from ... import config
 from ...compositor.cache import NodeCache
@@ -36,6 +37,7 @@ from ...widgets.theming import on_theme_changed
 from ...widgets.windows import bring_to_front
 from .add_menu import AddNodeMenu
 from .canvas import GraphCanvas
+from .inspect import InspectViewer
 from .panel import FactsPanel, PropertiesPanel
 from .save_dialog import CompositorSaveDialog, save_composite
 from .worker import EvaluationJob, EvaluationSignals
@@ -48,6 +50,27 @@ EFFECT_FILTER = "Effect files (*.fxe.json)"
 RECOVER_FILTER = "Compositor images (*.png *.exr *.svg)"
 IMAGE_FILTER = ";;".join([f"{f.label} (*{' *'.join(f.extensions)})" for f in FORMATS if f.key != "svg"]
                          + ["All images (*.png *.tif *.tiff *.jpg *.jpeg *.bmp *.webp *.exr)"])
+
+
+class _InspectDialog(QDialog):
+    """A floating, non-modal inspect dialog; hiding it (close included) unchecks the owning action."""
+
+    def __init__(self, window: CompositorWindow):
+        """Args:
+            window: The owning compositor window (the dialog's parent).
+        """
+        super().__init__(window)
+        self._window = window
+        self.setWindowTitle("Inspect Viewer")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.Window)
+        layout = QVBoxLayout(self)
+        self.viewer = InspectViewer(self)
+        layout.addWidget(self.viewer)
+        self.resize(640, 480)
+
+    def hideEvent(self, event) -> None:
+        self._window.inspect_action.setChecked(False)
+        super().hideEvent(event)
 
 
 class CompositorWindow(QMainWindow):
@@ -69,6 +92,8 @@ class CompositorWindow(QMainWindow):
         self._save_options: SaveOptions | None = None
         self._status_after_evaluation: str | None = None
         self._display_transform = DEFAULT_DISPLAY_TRANSFORM_ID
+        self.inspect_dialog = None                       # the floating inspect dialog, created on first show
+        self.inspect_viewer = None                       # its InspectViewer child; None until first show
         self._add_world = QPointF()
         self._active_viewer_id: str | None = None
         self.image: LoadedImage | None = None
@@ -140,10 +165,10 @@ class CompositorWindow(QMainWindow):
 
         self.undo_action = QAction("Undo", self)
         self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
-        self.undo_action.triggered.connect(self.document.undo)
+        self.undo_action.triggered.connect(self._undo)
         self.redo_action = QAction("Redo", self)
         self.redo_action.setShortcut(QKeySequence("Ctrl+Shift+Z"))
-        self.redo_action.triggered.connect(self.document.redo)
+        self.redo_action.triggered.connect(self._redo)
         self.refresh_action = QAction("Refresh", self)
         self.refresh_action.setToolTip("Re-read the source file from disk and re-evaluate (Ctrl+R)")
         self.refresh_action.setShortcut(QKeySequence("Ctrl+R"))
@@ -184,6 +209,13 @@ class CompositorWindow(QMainWindow):
         self.import_effect_action = QAction("Import Effect…", self)
         self.import_effect_action.triggered.connect(self._import_effect)
         self.effects_menu.addAction(self.import_effect_action)
+
+        self.inspect_action = QAction("Inspect Viewer", self)
+        self.inspect_action.setCheckable(True)
+        self.inspect_action.setToolTip("Inspect raw source/output pixels in a floating viewer")
+        self.inspect_action.triggered.connect(self._toggle_inspect_viewer)
+        self.view_menu = self.menuBar().addMenu("View")
+        self.view_menu.addAction(self.inspect_action)
 
         self.toolbar = QToolBar("Compositor", self)
         self.toolbar.setMovable(False)
@@ -266,9 +298,8 @@ class CompositorWindow(QMainWindow):
         self._display_transform = resolved
         self._sync_display_transform_combo()
         save_display_transform(self._settings, resolved)
-        inspect_viewer = getattr(self, "_inspect_viewer", None)   # shortcut: the attribute arrives with WP7-2
-        if inspect_viewer is not None:
-            inspect_viewer.set_display_transform(resolved)
+        if self.inspect_viewer is not None:
+            self.inspect_viewer.set_display_transform(resolved)
         self._repaint_previews()
 
     def _sync_display_transform_combo(self) -> None:
@@ -287,6 +318,57 @@ class CompositorWindow(QMainWindow):
         transform_id = self.display_transform_combo.itemData(index)
         if transform_id is not None:
             self.set_display_transform(transform_id)
+
+    # --- inspect viewer ---------------------------------------------------------------------------------------------
+    def show_inspect_viewer(self) -> None:
+        """Create (on first use), update, show and raise the floating inspect dialog; check the action."""
+        if self.inspect_dialog is None:
+            self.inspect_dialog = _InspectDialog(self)
+            self.inspect_viewer = self.inspect_dialog.viewer
+        self._update_inspect_viewer()
+        self.inspect_dialog.show()
+        self.inspect_dialog.raise_()
+        self.inspect_action.setChecked(True)
+
+    def hide_inspect_viewer(self) -> None:
+        """Hide the inspect dialog (the viewer is kept for the next show) and uncheck the action."""
+        if self.inspect_dialog is not None:
+            self.inspect_dialog.hide()
+        self.inspect_action.setChecked(False)
+
+    def _toggle_inspect_viewer(self) -> None:
+        """The Inspect Viewer action: show or hide the floating dialog."""
+        if self.inspect_dialog is not None and self.inspect_dialog.isVisible():
+            self.hide_inspect_viewer()
+        else:
+            self.show_inspect_viewer()
+
+    def _update_inspect_viewer(self) -> None:
+        """Push the stored raw arrays and the current transform into the inspect viewer; never evaluates."""
+        viewer = self.inspect_viewer
+        if viewer is None:
+            return
+        source = self.image.pixels if self.image is not None else None
+        active = self.active_viewer()
+        output = self._composites.get(active.id) if active is not None else None
+        viewer.set_images(source=source, output=output)
+        viewer.set_display_transform(self._display_transform)
+
+    def _close_inspect_dialog(self) -> None:
+        """Hide and close the inspect dialog so no orphan top-level window survives the compositor."""
+        if self.inspect_dialog is not None:
+            self.inspect_dialog.hide()
+            self.inspect_dialog.close()
+
+    def _undo(self) -> None:
+        """Undo one graph step and refresh the inspect viewer from the stored raw arrays."""
+        self.document.undo()
+        self._update_inspect_viewer()
+
+    def _redo(self) -> None:
+        """Redo one graph step and refresh the inspect viewer from the stored raw arrays."""
+        self.document.redo()
+        self._update_inspect_viewer()
 
     def _repaint_previews(self) -> None:
         """Re-convert every cached composite through the current display transform and repaint the viewers."""
@@ -396,6 +478,7 @@ class CompositorWindow(QMainWindow):
             self.image = None
             self._source_error = f"Source missing or unreadable: {exc}"
         self._show_facts()
+        self._update_inspect_viewer()
 
     def refresh(self) -> None:
         """Re-read the source and re-evaluate (the toolbar / Ctrl+R)."""
@@ -509,6 +592,7 @@ class CompositorWindow(QMainWindow):
         self._show_facts()
         self._refresh_actions()
         self._refresh_status()
+        self._update_inspect_viewer()
         return True
 
     def _cleanup_evaluation(self) -> None:
@@ -554,6 +638,7 @@ class CompositorWindow(QMainWindow):
             self._refresh_status()                            # the status names the newly active Output too
         self.properties.set_node(node)
         self._refresh_actions()
+        self._update_inspect_viewer()
 
     def _on_property_changed(self, node_id: str, name: str, value) -> None:
         """Apply one panel edit as a single undo step."""
@@ -780,6 +865,7 @@ class CompositorWindow(QMainWindow):
         self.panel.set_diagnostics([])
         self.properties.set_diagnostics([])
         self.properties.set_node(None)
+        self._update_inspect_viewer()
 
     def _recover_graph(self) -> None:
         """Replace the graph with the one embedded in a PNG / EXR / SVG (one undo step; explicit only)."""
@@ -888,6 +974,7 @@ class CompositorWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         """Save state; a child window hides (its graph is kept)."""
         self._closing = True
+        self._close_inspect_dialog()                 # before the parented early return: no orphan dialog
         self._cleanup_evaluation()                   # no pending debounced evaluation or job survives
         self.save_state()
         if self.parent() is not None:
@@ -898,6 +985,7 @@ class CompositorWindow(QMainWindow):
 
     def hideEvent(self, event) -> None:
         """Cancel pending work whenever the window is hidden (a child close hides rather than closes)."""
+        self._close_inspect_dialog()
         self._cleanup_evaluation()
         super().hideEvent(event)
 

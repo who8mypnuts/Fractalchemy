@@ -745,3 +745,336 @@ def test_readout_logical_coordinates_hidpi_and_no_quantisation(qapp, monkeypatch
     readout = viewer.pixel_readout(centre)
     assert readout["linear"][0] == pytest.approx(2.5, abs=1e-6)
     assert "2.5" in readout["text"]
+
+
+# --- WP7-4: window integration ---------------------------------------------------------------------------------------
+def _counting_runner(window):
+    """Wrap the window's job runner with a call counter; returns the call list."""
+    calls = []
+    real_runner = window._job_runner
+
+    def counting_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_runner(*args, **kwargs)
+
+    window._job_runner = counting_runner
+    return calls
+
+
+def _spy_timer_starts(window):
+    """Record every `window._timer.start` call; returns the list."""
+    starts = []
+    real_start = window._timer.start
+
+    def spy_start(*args, **kwargs):
+        starts.append((args, kwargs))
+        return real_start(*args, **kwargs)
+
+    window._timer.start = spy_start
+    return starts
+
+
+def test_inspect_action_opens_viewer_with_source_and_active_output_raw(test_transform, compositor_window, tmp_path,
+                                                                       qapp):
+    """The action shows a floating dialog whose A/B sides are the stored raw source and active composite."""
+    window, _settings = compositor_window
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255), size=(6, 4)))
+    assert window.wait_for_evaluation()
+    raw_source = window.image.pixels
+    active = window.active_viewer()
+    raw_output = window._composites[active.id].copy()
+    window.set_display_transform(test_transform)
+    calls = _counting_runner(window)
+    graph_before = window.document.graph.to_dict()
+    undo_before = window.document.can_undo
+
+    assert window.inspect_dialog is None and window.inspect_viewer is None
+    window.inspect_action.trigger()
+    qapp.processEvents()
+    assert window.inspect_dialog is not None and window.inspect_viewer is not None
+    assert window.inspect_dialog.parent() is window
+    assert not window.inspect_dialog.isModal()
+    assert window.inspect_action.isChecked()
+    assert window.inspect_dialog.isVisible() and window.inspect_viewer.isVisible()
+    viewer = window.inspect_viewer
+    assert viewer.active_side == "B"
+    np.testing.assert_array_equal(_qimage_rgba(viewer.display_qimage("A")),
+                                  _qimage_rgba(rgba_to_qimage(to_display_rgba8(raw_source, test_transform))))
+    np.testing.assert_array_equal(_qimage_rgba(viewer.display_qimage("B")),
+                                  _qimage_rgba(rgba_to_qimage(to_display_rgba8(raw_output, test_transform))))
+    assert calls == []
+    assert window.document.graph.to_dict() == graph_before
+    assert window.document.can_undo == undo_before
+
+    window.inspect_action.trigger()                        # the second trigger hides …
+    assert not window.inspect_dialog.isVisible()
+    assert not window.inspect_action.isChecked()
+    window.inspect_action.trigger()                        # … and the third shows the same viewer instance
+    assert window.inspect_dialog.isVisible()
+    assert window.inspect_action.isChecked()
+    assert window.inspect_viewer is viewer
+
+
+def test_inspect_updates_on_active_viewer_transform_result_source_change_and_undo_without_eval(test_transform,
+                                                                                                compositor_window,
+                                                                                                tmp_path, qapp):
+    """Viewer switches, transform changes and source/undo updates all route from stored raw arrays, no jobs."""
+    window, _settings = compositor_window
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 8)))
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    first_viewer = window.active_viewer()
+    # a second Output of different dimensions, fed through a Resize (source-kind nodes conform to the source domain)
+    resizer = window.document.add_node("resize", 480, 300, {"width": 6, "height": 4})
+    second = window.document.add_viewer(480, 560)
+    window.document.connect(graph.input_node().id, resizer.id)
+    window.document.connect(resizer.id, second.id)
+    window._active_viewer_id = None
+    assert window.wait_for_evaluation()
+    raw_first = window._composites[first_viewer.id].copy()
+    raw_second = window._composites[second.id].copy()
+    assert raw_first.shape[:2] != raw_second.shape[:2]
+    assert raw_second.shape[:2] == (4, 6)
+
+    window.show_inspect_viewer()
+    viewer = window.inspect_viewer
+    calls = _counting_runner(window)
+    starts = _spy_timer_starts(window)
+
+    # switching the active viewer changes B to that stored raw composite, with no job
+    window.canvas.select(second.id)
+    qapp.processEvents()
+    assert window.active_viewer().id == second.id
+    np.testing.assert_array_equal(viewer._images["B"], raw_second)
+    assert calls == [] and starts == []
+
+    # a transform change updates both display images from the stored raw arrays, with no job
+    window.set_display_transform(test_transform)
+    np.testing.assert_array_equal(_qimage_rgba(viewer.display_qimage("A")),
+                                  _qimage_rgba(rgba_to_qimage(to_display_rgba8(window.image.pixels, test_transform))))
+    np.testing.assert_array_equal(_qimage_rgba(viewer.display_qimage("B")),
+                                  _qimage_rgba(rgba_to_qimage(to_display_rgba8(raw_second, test_transform))))
+    assert calls == [] and starts == []
+
+    # an edit applies a new result: B follows the newest stored raw
+    exposure = window.document.add_node("exposure", 160, 300, {"gain": 2.5})
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, first_viewer.id)
+    assert window.wait_for_evaluation()
+    np.testing.assert_array_equal(viewer._images["B"], window._composites[second.id])
+
+    # undo and redo update B from the stored raw arrays
+    window.document.begin_gesture()
+    window.document.set_param(exposure.id, "gain", 1.5)
+    window.document.end_gesture()
+    assert window.wait_for_evaluation()
+    window.undo_action.trigger()
+    assert window.wait_for_evaluation()
+    np.testing.assert_array_equal(viewer._images["B"], window._composites[second.id])
+    window.redo_action.trigger()
+    assert window.wait_for_evaluation()
+    np.testing.assert_array_equal(viewer._images["B"], window._composites[second.id])
+
+    # a source change updates A immediately and B after the evaluation
+    window.open_with_path(_png8(tmp_path / "other.png", (64, 128, 128, 255), size=(5, 5)))
+    assert window.wait_for_evaluation()
+    np.testing.assert_array_equal(viewer._images["A"], window.image.pixels)
+    np.testing.assert_array_equal(viewer._images["B"], window._composites[window.active_viewer().id])
+    # the job-free contract was pinned above: viewer switch and transform change recorded no calls/starts,
+    # while the edit, undo/redo and source change above are ordinary evaluation interactions
+
+
+def test_inspect_empty_unwired_and_no_composite_states(compositor_window, tmp_path, qapp):
+    """Without a source or composite the viewer shows safe empty states; an unwired Output clears B."""
+    window, _settings = compositor_window
+    window.show_inspect_viewer()
+    viewer = window.inspect_viewer
+    assert viewer.display_qimage("A") is None
+    assert viewer.display_qimage("B") is None
+    assert viewer.image_rect("A") is None and viewer.image_rect("B") is None
+    assert viewer.pixel_readout(QPointF(10, 10))["inside"] is False
+    viewer.set_channel("Luma")                             # controls are safe on None
+    viewer.set_ab("A")
+    viewer.set_pan(3, 4)
+    viewer.grab()
+    viewer.set_ab("B")
+    viewer.set_channel("RGB")
+    viewer.set_pan(0, 0)
+
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
+    assert window.wait_for_evaluation()
+    assert viewer.display_qimage("A") is not None
+    assert viewer.display_qimage("B") is not None
+
+    window.canvas.clear_selection()                        # nothing selected → an unwired Output
+    window.add_viewer()
+    qapp.processEvents()
+    active = window.active_viewer()
+    assert window._composites.get(active.id) is None
+    assert viewer.display_qimage("B") is None
+    assert viewer.display_qimage("A") is not None
+
+
+def test_inspect_interactions_never_evaluate_start_timers_or_edit_graph(compositor_window, tmp_path, qapp):
+    """Every inspect control is inert: no jobs, no timer starts, no graph/undo changes."""
+    from PySide6.QtCore import QThread, QTimer
+
+    window, _settings = compositor_window
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
+    assert window.wait_for_evaluation()
+    window.show_inspect_viewer()
+    calls = _counting_runner(window)
+    starts = _spy_timer_starts(window)
+    graph_before = window.document.graph.to_dict()
+    undo_before = (window.document.can_undo, window.document.can_redo)
+
+    viewer = window.inspect_viewer
+    viewer.resize(200, 120)
+    viewer.set_zoom_mode("100%")
+    viewer.set_zoom_mode("fit")
+    viewer.set_pan(5, 6)
+    viewer.pan(-2, -3)
+    viewer.set_pan(0, 0)
+    for mode in ("R", "G", "B", "A", "Luma", "RGB"):
+        viewer.set_channel(mode)
+    for side in ("A", "B"):
+        viewer.set_ab(side)
+    viewer.pixel_readout(QPointF(100, 60))
+    viewer.readout_text(QPointF(-5, -5))
+    viewer.grab()
+    mouse_move(viewer, QPointF(100, 60))
+    qapp.processEvents()
+
+    assert calls == [] and starts == []
+    assert window.document.graph.to_dict() == graph_before
+    assert (window.document.can_undo, window.document.can_redo) == undo_before
+    assert not viewer.findChildren(QTimer)
+    assert not viewer.findChildren(QThread)
+
+    # closing the inspect viewer alone leaves the normal evaluation features working
+    window.hide_inspect_viewer()
+    exposure = window.document.add_node("exposure", 160, 80, {"gain": 2.5})
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+    assert calls                                          # the regular evaluation path still runs
+
+
+def test_inspect_async_stale_result_not_applied_and_raw_arrays_stable(compositor_window, tmp_path, qapp):
+    """A superseded job's result is ignored; evicting the window's cache does not disturb the viewer's raw arrays."""
+    from tests.test_compositor_async import _WP5BlockingRunner
+
+    window, _settings = compositor_window
+    state = _WP5BlockingRunner()
+    window._job_runner = state.runner
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
+    wait_until(lambda: bool(state.started))
+    window.show_inspect_viewer()
+    viewer = window.inspect_viewer
+
+    # a second request supersedes the blocked first one; the stale result must be ignored
+    exposure = window.document.add_node("exposure", 160, 80, {"gain": 2.5})
+    graph = window.document.graph
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    wait_until(lambda: len(state.started) > 1)
+    state.cancels[0]()
+    state.releases[0].set()
+    state.releases[1].set()
+    assert window.wait_for_evaluation()
+
+    active = window.active_viewer()
+    newest = window._composites[active.id]
+    np.testing.assert_array_equal(viewer._images["B"], newest)
+    np.testing.assert_allclose(viewer.pixel_readout(viewer.image_to_widget("B", 0, 0))["linear"],
+                               newest[0, 0], atol=1e-6)
+
+    # evicting the window's cache leaves the viewer's stored raw arrays intact, with no extra evaluation
+    calls = len(state.calls)
+    window.cache.clear()
+    np.testing.assert_array_equal(viewer._images["B"], newest)
+    window.hide_inspect_viewer()
+    window.show_inspect_viewer()
+    assert len(state.calls) == calls
+    np.testing.assert_array_equal(viewer._images["B"], newest)
+
+    # evicting the stored composites leaves the viewer's own references untouched
+    window._composites = {}
+    np.testing.assert_array_equal(viewer._images["B"], newest)
+    np.testing.assert_allclose(viewer.pixel_readout(viewer.image_to_widget("B", 0, 0))["linear"],
+                               newest[0, 0], atol=1e-6)
+
+
+def test_closing_or_hiding_compositor_cleans_inspect_child_and_no_orphans(qapp, tmp_path, compositor_leak_guard):
+    """Top-level close and parented hide both clean the dialog; state is saved and reopening works."""
+    from PySide6.QtWidgets import QApplication, QDialog, QWidget
+
+    from fractalchemy.compositor.io import load_display_transform
+
+    settings = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    window = CompositorWindow(settings=settings)
+    window.show()
+    compositor_leak_guard.register(window)
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
+    assert window.wait_for_evaluation()
+    window.show_inspect_viewer()
+    assert window.inspect_dialog.isVisible()
+
+    def visible_inspect_dialogs():
+        return [widget for widget in QApplication.topLevelWidgets()
+                if isinstance(widget, QDialog) and widget.isVisible()]
+
+    # the top-level close takes the dialog with it and still saves state
+    window.close()
+    assert not window.inspect_dialog.isVisible()
+    assert not visible_inspect_dialogs()
+    settings.sync()
+    fresh = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    assert load_display_transform(fresh) == "srgb"
+    compositor_leak_guard.assert_clean(window)
+
+    # the parented hide cleans the dialog before the early return
+    parent = QWidget()
+    child = CompositorWindow(parent)
+    compositor_leak_guard.register(child)
+    child.show()
+    child.open_with_path(_png8(tmp_path / "source2.png", (100, 100, 100, 255)))
+    assert child.wait_for_evaluation()
+    child.show_inspect_viewer()
+    assert child.inspect_dialog.isVisible()
+    child.close()
+    assert not child.isVisible()                           # a parented window hides rather than closes
+    assert not child.inspect_dialog.isVisible()
+    assert not visible_inspect_dialogs()
+
+    # reopening the window creates a working viewer
+    child.bring_to_front()
+    child.show_inspect_viewer()
+    qapp.processEvents()
+    assert child.inspect_dialog.isVisible()
+    assert child.inspect_viewer.display_qimage("B") is not None
+
+
+def test_transform_change_updates_open_inspect_viewer_no_eval(test_transform, compositor_window, tmp_path, qapp):
+    """Changing the selector with the viewer open re-converts both sides from the stored raw arrays."""
+    window, _settings = compositor_window
+    window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
+    assert window.wait_for_evaluation()
+    window.show_inspect_viewer()
+    viewer = window.inspect_viewer
+    calls = _counting_runner(window)
+    starts = _spy_timer_starts(window)
+
+    combo = window.display_transform_combo
+    combo.setCurrentIndex(combo.findData(test_transform))
+    qapp.processEvents()
+
+    assert window.display_transform == test_transform
+    raw_a = window.image.pixels
+    raw_b = window._composites[window.active_viewer().id]
+    np.testing.assert_array_equal(_qimage_rgba(viewer.display_qimage("A")),
+                                  _qimage_rgba(rgba_to_qimage(to_display_rgba8(raw_a, test_transform))))
+    np.testing.assert_array_equal(_qimage_rgba(viewer.display_qimage("B")),
+                                  _qimage_rgba(rgba_to_qimage(to_display_rgba8(raw_b, test_transform))))
+    assert calls == [] and starts == []
