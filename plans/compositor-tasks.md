@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1, WP6-2, WP6-3, WP6-4, WP6-5, WP6-6 and WP6-7 are complete, tested and pushed on branch `compositor`; WP6-8 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1, WP6-2, WP6-3, WP6-4, WP6-5, WP6-6, WP6-7 and WP6-8 are complete, tested and pushed on branch `compositor`; WP7-1 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -55,7 +55,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP6-5 — add built-in effects package data and loader | Completed | `3a32c90` |
 | WP6-6 — add apply-effect and import-effect UI actions (no save selection yet) | Completed | `5245b92` |
 | WP6-7 — recover an embedded graph from a saved image through the UI/API | Completed | `226e66f` |
-| Remaining tasks (WP6-8 onward) | Pending | — |
+| WP6-8 — document schema v3, metadata matrix, export/import/effects and TASK_STATE (WP6) | Completed | `a4843cd` |
+| Remaining tasks (WP7-1 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
