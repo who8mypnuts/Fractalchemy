@@ -541,3 +541,207 @@ def test_widget_has_no_evaluator_calls_or_timers_or_threads(qapp, monkeypatch, t
     source_text = Path(inspect_module.__file__).read_text()
     assert "fractalchemy.compositor.evaluate" not in source_text
     assert "QTimer" not in source_text
+
+
+# --- WP7-3: the inspect pixel readout --------------------------------------------------------------------------------
+def test_readout_maps_floor_pixels_in_fit_and_100_percent_with_pan(qapp):
+    """Readout mapping follows the pinned floor rule in both zoom modes, with pan and resize; outside is exact."""
+    viewer = InspectViewer()
+    viewer.resize(200, 100)
+    raw = np.arange(4 * 4 * 4, dtype=np.float32).reshape(4, 4, 4) / 64.0
+    viewer.set_images(output=raw)
+    assert viewer.image_rect("B") == QRectF(50, 0, 100, 100)
+
+    # fit: every pixel centre maps to its widget point and back
+    for y in range(4):
+        for x in range(4):
+            centre = viewer.image_to_widget("B", x, y)
+            assert centre == QPointF(50 + (x + 0.5) * 25, (y + 0.5) * 25)
+            assert viewer.widget_to_image("B", centre) == (x, y)
+
+    # corners and the floor rule at the boundaries
+    assert viewer.widget_to_image("B", QPointF(50.0, 0.0)) == (0, 0)
+    assert viewer.widget_to_image("B", QPointF(149.999, 99.999)) == (3, 3)
+    assert viewer.widget_to_image("B", QPointF(75.0, 10.0)) == (1, 0)          # x = 1.0 floors to pixel 1
+    assert viewer.widget_to_image("B", QPointF(150.0, 10.0)) is None           # x = 4.0 is outside
+    assert viewer.widget_to_image("B", QPointF(49.9, 10.0)) is None
+
+    # 100% with pan (10, 5)
+    viewer.set_zoom_mode("100%")
+    viewer.set_pan(10, 5)
+    assert viewer.widget_to_image("B", QPointF(10.5, 5.5)) == (0, 0)
+    assert viewer.widget_to_image("B", QPointF(12.9, 8.9)) == (2, 3)
+    assert viewer.widget_to_image("B", QPointF(9.5, 5.5)) is None
+
+    # negative pan and a resize recompute
+    viewer.set_pan(-10, -5)
+    assert viewer.widget_to_image("B", QPointF(-9.5, -4.5)) == (0, 0)
+    assert viewer.widget_to_image("B", QPointF(-10.1, -4.5)) is None
+    viewer.set_pan(0, 0)
+    viewer.set_zoom_mode("fit")
+    viewer.resize(100, 200)
+    assert viewer.image_rect("B") == QRectF(0, 50, 100, 100)
+    assert viewer.widget_to_image("B", QPointF(12.5, 62.5)) == (0, 0)
+
+    # outside the active image the readout fields are exactly None
+    readout = viewer.pixel_readout(QPointF(500, 500))
+    assert readout["inside"] is False
+    for key in ("x", "y", "linear", "display", "luma_linear", "display_luma"):
+        assert readout[key] is None
+    assert readout["side"] == "B" and readout["label"] == "B (Output)"
+    assert readout["channel"] == "RGB"
+    assert "outside" in readout["text"]
+    assert viewer.readout_text(QPointF(500, 500)) == readout["text"]
+
+
+def test_readout_linear_hdr_display_transform_and_luma(qapp, test_transform):
+    """Linear values stay unclipped HDR; display/display_luma follow the selected transform; luma order is pinned."""
+    viewer = InspectViewer()
+    viewer.resize(200, 100)
+    raw = np.zeros((2, 2, 4), dtype=np.float32)
+    raw[0, 0] = (2.5, 0.25, 0.1, 0.5)
+    viewer.set_images(output=raw)
+    pos = viewer.image_to_widget("B", 0, 0)
+
+    readout = viewer.pixel_readout(pos)
+    assert readout["inside"] is True and (readout["x"], readout["y"]) == (0, 0)
+    np.testing.assert_allclose(readout["linear"], (2.5, 0.25, 0.1, 0.5), atol=1e-6)     # HDR unclipped
+    reference = apply_display_transform(raw, "srgb")[0, 0]
+    expected_display = (float(reference[0]), float(reference[1]), float(reference[2]), 0.5)
+    np.testing.assert_allclose(readout["display"], expected_display, atol=1e-6)
+    luma = 0.2126 * 2.5 + 0.7152 * 0.25 + 0.0722 * 0.1
+    assert abs(readout["luma_linear"] - luma) < 1e-6
+    grey = np.array([[[luma, luma, luma, 1.0]]], dtype=np.float32)
+    expected_luma = float(apply_display_transform(grey, "srgb")[0, 0, 0])
+    assert abs(readout["display_luma"] - expected_luma) < 1e-6
+    # not Rec.709 of the display RGB — in this HDR case the two clearly differ
+    wrong = 0.2126 * expected_display[0] + 0.7152 * expected_display[1] + 0.0722 * expected_display[2]
+    assert abs(readout["display_luma"] - wrong) > 1e-3
+
+    # switching the transform updates display/display_luma while the raw values stay
+    viewer.set_display_transform(test_transform)
+    inverted = viewer.pixel_readout(pos)
+    assert inverted["linear"] == readout["linear"]
+    assert abs(inverted["luma_linear"] - readout["luma_linear"]) < 1e-12
+    inv_reference = apply_display_transform(raw, test_transform)[0, 0]
+    assert abs(inverted["display"][0] - float(inv_reference[0])) < 1e-6
+    inv_grey = np.array([[[luma, luma, luma, 1.0]]], dtype=np.float32)
+    assert abs(inverted["display_luma"] - float(apply_display_transform(inv_grey, test_transform)[0, 0, 0])) < 1e-6
+
+    # and back: the readout is fresh, never a stale cached conversion
+    viewer.set_display_transform("srgb")
+    assert viewer.pixel_readout(pos)["display"] == readout["display"]
+
+
+def test_readout_channels_alpha_and_text_contract(qapp):
+    """Every channel mode echoes in `channel` and adds its value to the text; raw/display RGBA never change."""
+    viewer = InspectViewer()
+    viewer.resize(200, 100)
+    raw = np.zeros((2, 2, 4), dtype=np.float32)
+    raw[0, 1] = (0.8, 0.4, 0.2, 0.6)
+    viewer.set_images(output=raw)
+    pos = viewer.image_to_widget("B", 1, 0)
+
+    base = viewer.pixel_readout(pos)
+    assert set(base) == {"inside", "side", "x", "y", "label", "linear", "display", "luma_linear",
+                         "display_luma", "channel", "text"}
+    assert base["channel"] == "RGB" and base["label"] == "B (Output)"
+    assert "x=" in base["text"] and "y=" in base["text"]
+    assert "linear RGBA:" in base["text"] and "display RGBA:" in base["text"]
+    for value in (*base["linear"], *base["display"]):
+        assert f"{value:.6g}" in base["text"]
+
+    for mode in ("A", "R", "G", "B", "Luma"):
+        viewer.set_channel(mode)
+        readout = viewer.pixel_readout(pos)
+        assert readout["channel"] == mode
+        assert readout["linear"] == base["linear"]                 # the channel never alters the raw values
+        assert readout["display"] == base["display"]
+        if mode == "Luma":
+            assert f"channel Luma: {readout['display_luma']:.6g}" in readout["text"]
+        elif mode == "A":
+            assert f"channel A: {readout['display'][3]:.6g}" in readout["text"]
+        else:
+            index = ("R", "G", "B").index(mode)
+            assert f"channel {mode}: {readout['display'][index]:.6g}" in readout["text"]
+    viewer.set_channel("RGB")
+    assert "channel RGB" in viewer.pixel_readout(pos)["text"]
+    assert viewer.readout_text(pos) == viewer.pixel_readout(pos)["text"]
+
+    outside = viewer.pixel_readout(QPointF(-20, -20))              # negative positions are safe
+    assert outside["inside"] is False and "outside" in outside["text"]
+
+
+def test_readout_ab_labels_source_output_switch_and_image_updates(qapp, test_transform, monkeypatch):
+    """A/B labels and raw values follow the active side; array and transform updates refresh the next readout."""
+    import fractalchemy.compositor.evaluate as evaluate_module
+    from PySide6.QtCore import QThreadPool, QThread, QTimer
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the readout must not run graph work")
+
+    for name in dir(evaluate_module):
+        if not name.startswith("_"):
+            monkeypatch.setattr(evaluate_module, name, boom)
+
+    viewer = InspectViewer()
+    viewer.resize(200, 100)
+    red = np.full((2, 3, 4), (1.0, 0.0, 0.0, 1.0), dtype=np.float32)
+    distinct = np.arange(4 * 4 * 4, dtype=np.float32).reshape(4, 4, 4) / 100.0
+    viewer.set_images(source=red, output=distinct)
+
+    assert viewer.pixel_readout(viewer.image_to_widget("B", 0, 0))["label"] == "B (Output)"
+    viewer.set_ab("A")
+    assert viewer.pixel_readout(viewer.image_to_widget("A", 0, 0))["label"] == "A (Source)"
+    readout_a = viewer.pixel_readout(viewer.image_to_widget("A", 1, 1))
+    assert readout_a["side"] == "A" and readout_a["label"] == "A (Source)"
+    np.testing.assert_allclose(readout_a["linear"], (1.0, 0.0, 0.0, 1.0), atol=1e-6)
+    viewer.set_ab("B")
+    readout_b = viewer.pixel_readout(viewer.image_to_widget("B", 0, 0))
+    assert readout_b["side"] == "B" and readout_b["label"] == "B (Output)"
+    np.testing.assert_allclose(readout_b["linear"], (0.0, 0.01, 0.02, 0.03), atol=1e-6)
+
+    # new arrays while hovering refresh on the next readout
+    viewer.set_images(source=red, output=np.full((4, 4, 4), (0.5, 0.25, 0.125, 1.0), dtype=np.float32))
+    np.testing.assert_allclose(viewer.pixel_readout(viewer.image_to_widget("B", 0, 0))["linear"],
+                               (0.5, 0.25, 0.125, 1.0), atol=1e-6)
+
+    # a transform update refreshes the display values
+    viewer.set_display_transform(test_transform)
+    assert abs(viewer.pixel_readout(viewer.image_to_widget("B", 0, 0))["display"][0] - 0.5) < 1e-6
+    viewer.set_display_transform("srgb")
+
+    assert not viewer.findChildren(QTimer)
+    assert not viewer.findChildren(QThread)
+    assert not viewer.findChildren(QThreadPool)
+
+
+def test_readout_logical_coordinates_hidpi_and_no_quantisation(qapp, monkeypatch):
+    """The mapping contract lives in logical coordinates; a doubled DPR changes nothing; HDR stays unquantised."""
+    viewer = InspectViewer()
+    viewer.resize(200, 100)
+    raw = np.zeros((4, 4, 4), dtype=np.float32)
+    raw[1, 2] = (2.5, 0.0, 0.0, 1.0)
+    viewer.set_images(output=raw)
+
+    rect = viewer.image_rect("B")
+    centre = viewer.image_to_widget("B", 2, 1)
+    mapped = viewer.widget_to_image("B", QPointF(112.5, 37.5))
+    assert rect == QRectF(50, 0, 100, 100)
+    assert centre == QPointF(112.5, 37.5)
+    assert mapped == (2, 1)
+    # fractional points obey the floor rule
+    assert viewer.widget_to_image("B", QPointF(112.4, 37.4)) == (2, 1)
+    assert viewer.widget_to_image("B", QPointF(125.0, 37.5)) == (3, 1)            # the boundary floors onward
+    assert viewer.widget_to_image("B", QPointF(49.9, 37.5)) is None
+
+    # a doubled device pixel ratio changes nothing in the logical-coordinate contract
+    monkeypatch.setattr(viewer, "devicePixelRatioF", lambda: 2.0)
+    assert viewer.image_rect("B") == rect
+    assert viewer.image_to_widget("B", 2, 1) == centre
+    assert viewer.widget_to_image("B", QPointF(112.5, 37.5)) == mapped
+
+    # the HDR value stays unquantised in the linear readout
+    readout = viewer.pixel_readout(centre)
+    assert readout["linear"][0] == pytest.approx(2.5, abs=1e-6)
+    assert "2.5" in readout["text"]

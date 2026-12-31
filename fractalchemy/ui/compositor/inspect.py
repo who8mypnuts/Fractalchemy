@@ -23,6 +23,7 @@ CHECKER_LIGHT = (192, 192, 192)
 CHECKER_DARK = (128, 128, 128)
 
 SIDES = ("A", "B")
+SIDE_LABELS = {"A": "A (Source)", "B": "B (Output)"}
 CHANNELS = ("RGB", "R", "G", "B", "A", "Luma")
 ZOOM_MODES = ("fit", "100%")
 
@@ -161,6 +162,69 @@ class InspectViewer(QWidget):
         if 0.0 <= fx < width and 0.0 <= fy < height:
             return math.floor(fx), math.floor(fy)
         return None
+
+    # --- readout ----------------------------------------------------------------------------------------------------
+    def pixel_readout(self, widget_pos: QPointF) -> dict:
+        """The raw/display values of the image pixel under `widget_pos`, computed fresh on every call.
+
+        Keys: `inside`, `side`, `x`, `y`, `label`, `linear`, `display`, `luma_linear`, `display_luma`, `channel`,
+        `text`. Outside the active image `x/y/linear/display/luma_linear/display_luma` are None and the text says
+        so; `linear` keeps full HDR precision (never clipped or quantised) and `display_luma` is the selected
+        transform applied to the grey Rec.709 linear luma (not Rec.709 of the display RGB).
+        """
+        side = self._side
+        label = SIDE_LABELS[side]
+        raw = self._images.get(side)
+        mapped = self.widget_to_image(side, widget_pos) if raw is not None else None
+        if raw is None or mapped is None:
+            return {"inside": False, "side": side, "x": None, "y": None, "label": label, "linear": None,
+                    "display": None, "luma_linear": None, "display_luma": None, "channel": self._channel,
+                    "text": f"{label}: outside image"}
+        x, y = mapped
+        linear = tuple(float(value) for value in raw[y, x])
+        display = self._readout_display(linear)
+        luma_linear = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        display_luma = self._display_luma(luma_linear)
+        readout = {"inside": True, "side": side, "x": x, "y": y, "label": label, "linear": linear,
+                   "display": display, "luma_linear": luma_linear, "display_luma": display_luma,
+                   "channel": self._channel, "text": ""}
+        readout["text"] = self._format_readout(readout)
+        return readout
+
+    def readout_text(self, widget_pos: QPointF) -> str:
+        """The `text` field of `pixel_readout(widget_pos)`."""
+        return self.pixel_readout(widget_pos)["text"]
+
+    def _readout_display(self, linear: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        """Display-coded RGB through the selected transform (clipped), with the raw alpha clipped to `[0, 1]`."""
+        pixel = np.array([[linear]], dtype=np.float32)
+        display = apply_display_transform(pixel, self._transform)[0, 0]
+        return (float(display[0]), float(display[1]), float(display[2]), min(max(linear[3], 0.0), 1.0))
+
+    def _display_luma(self, luma_linear: float) -> float:
+        """The red component of the selected transform applied to the grey `(luma, luma, luma, 1)`."""
+        grey = np.array([[[luma_linear, luma_linear, luma_linear, 1.0]]], dtype=np.float32)
+        return float(apply_display_transform(grey, self._transform)[0, 0, 0])
+
+    @staticmethod
+    def _format_readout(readout: dict) -> str:
+        """Label, pixel, linear/display RGBA and the selected channel value, six significant digits minimum."""
+        linear = " ".join(f"{value:.6g}" for value in readout["linear"])
+        display = " ".join(f"{value:.6g}" for value in readout["display"])
+        lines = [f"{readout['label']}  x={readout['x']} y={readout['y']}",
+                 f"linear RGBA: {linear}",
+                 f"display RGBA: {display}",
+                 f"luma linear: {readout['luma_linear']:.6g}  display: {readout['display_luma']:.6g}"]
+        mode = readout["channel"]
+        if mode == "Luma":
+            lines.append(f"channel Luma: {readout['display_luma']:.6g}")
+        elif mode == "A":
+            lines.append(f"channel A: {readout['display'][3]:.6g}")
+        elif mode in ("R", "G", "B"):
+            lines.append(f"channel {mode}: {readout['display'][('R', 'G', 'B').index(mode)]:.6g}")
+        else:
+            lines.append(f"channel {mode}")
+        return "\n".join(lines)
 
     # --- display --------------------------------------------------------------------------------------------------
     def display_qimage(self, side: str) -> QImage | None:
