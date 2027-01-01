@@ -2616,3 +2616,41 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-6 is complete; WP7-7 (copy/paste of selected nodes with internal links) is next.
+
+* **WP7-7 — copy/paste of selected nodes with internal links** (impl `c9209af`) —
+  New Qt-free `fractalchemy/compositor/clipboard.py`: `selection_payload(graph, node_ids)` keeps only existing,
+  non-protected nodes in requested order (deep-copied params, stored `title_override`, always-present `muted`)
+  plus the links whose endpoints are both included (graph link order), returning None when nothing is copyable;
+  `serialize_payload` renders canonical JSON (sorted keys, ASCII, tight separators) after validation;
+  `parse_selection_payload` strips exactly one `FRACTALCHEMY_COMPOSITOR_NODES:v1\n` prefix and strictly validates
+  (version, exact node/link key sets, duplicate/empty ids, unknown or protected kinds, param keys/types/ranges incl.
+  colour hex and enums, finite numeric x/y, dangling/self/duplicate-target/cyclic links, unknown sockets and
+  incompatible socket types via `sockets_compatible`), filling missing param keys from the kind defaults and
+  deep-copying everything; `validate_payload` is the shared guard. `CompositorDocument.paste_nodes(payload, offset)`
+  validates before mutating, allocates fresh ids from the graph counter, deep-copies params/title/muted, applies the
+  offset, remaps internal links and inserts everything in one `_apply` step; an empty payload pastes nothing.
+  Canvas: canvas-only `Ctrl`+`C`/`Ctrl`+`V` (no window-level shortcuts — editors keep their keys) copy the MIME
+  type `application/x-fractalchemy-compositor-nodes+json` plus the prefixed text and reset the paste counter;
+  paste reads MIME bytes or prefixed text (unmarked text ignored with a status), revalidates, pastes with
+  `(32·n, 32·n)` offsets per paste, selects the fresh ids (primary last) and reports malformed payloads with a
+  status while mutating nothing; the node context menu offers Copy/Paste with selection/clipboard-derived enablement,
+  and copy reports skipped protected nodes. Six pinned tests (three in `tests/test_compositor_editor.py`: payload
+  roundtrip/deep copy/external drop, a 36-case malformed-payload matrix refused by both parser and paste with the
+  document untouched, and fresh-id/deep-copy/one-undo paste semantics; three in `tests/test_compositor_window.py`:
+  the shortcut/MIME/prefix/focus/repeated-offset flow with clipboard save-restore, unmarked-text and malformed-MIME
+  handling, and protected-excluding copy with independent repeated pastes). Canonical suite 737 passed / 6 skipped;
+  ruff clean; tzero audit T-001/T-002 clean (clipboard.py scanned, 563 modules).
+
+### Verification (WP7-7)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_editor.py   # 13 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py tests/test_compositor_editor.py
+# 737 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-7 is complete; WP7-8 (Save Selection as Effect) is next.
