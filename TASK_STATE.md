@@ -941,8 +941,6 @@ Porter-Duff formula references match; opaque grading/compositing regressions are
 (`tests/test_compositor.py` and the opaque alpha tests); the classification/coverage guard and the AST
 duplicate-premultiply checks pass.
 
-Next task: **WP3-1** — declare domain-policy metadata for every node kind.
-
 ## Compositor WP3 — real raster domains for dimension-changing nodes (complete)
 
 Branch `compositor`, tasks from `plans/compositor-tasks.md` against the pinned contract in
@@ -1531,8 +1529,6 @@ gesture closes safely; `open_with_path(B, keep_graph=False)` loads B's stored gr
 clears history and resets the frame, leaving A's stored graph unchanged; both pinned test names are
 retained with updated assertions and docstring ledger notes.
 
-Next task: **WP4-8** — document colour/frame/source changes and migration notes (WP4).
-
 * **WP4-7 (`d72fbca`) — update Facts/Properties UI for diagnostics, frames, and honest save wording** — the
   facts panel now names the source path in the source block (`FactsPanel.set_source` gains a `path`
   parameter; a load error still replaces the whole block), always names the active Output
@@ -1576,7 +1572,7 @@ selection switches facts/status without an evaluation call.
 * **WP4-8 (`9c5d216`) — document colour/frame/source changes and migration notes** —
   `docs/compositor.md` gains a **"WP4 changes and migration notes"** section that states each intentional
   WP4 user-visible change exactly once (the WP2 alpha correction and WP3 dimension change stay in their own
-  sections; WP8-3 will consolidate everything into the final migration section): colour parameters are stored
+  sections; WP8-3 consolidated everything into the final migration section): colour parameters are stored
   display-coded and linearised at consumption (`#808080` → linear `≈0.2159` / about `0.216`, white/black
   endpoints unchanged, nothing rewritten — the migration is purely at consumption); Read Image relative paths
   resolve against the source directory with the stored parameter never rewritten and a missing/unreadable or
@@ -1621,8 +1617,6 @@ WP4 exit criteria verified: the linear colour numeric test pins the display→li
 node emits `frame + offset` and old graphs migrate at frame 0 with the frame control default 0, and the
 source-switch undo test pins the cleared history; the docs/README now describe every implemented control, key
 and limitation, and each intentional appearance change is stated once with cross-references. WP4 is complete.
-
-Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.
 
 ## Compositor WP5 — asynchronous, incremental evaluation (WP5 complete)
 
@@ -1941,7 +1935,7 @@ without sleeps. WP5-5 is complete.
   `_source_token` and clears the existing cache in place before scheduling, so input pixels and dependents are
   recomputed while the `NodeCache` identity survives. `fractalchemy/compositor/document.py` tracks graph-replacement
   count in `replace_graph`, and the window's `_on_changed` clears the existing cache in place whenever that shared
-  path fires: successful `_load_preset`, `reset_to_default` and future import/recover actions all clear the cache
+  path fires: successful `_load_preset`, `reset_to_default` and import/recover actions all clear the cache
   and advance `_evaluation_generation`; undo/redo and ordinary edits retain entries and rely on fingerprint
   invalidation. Active Output selection (`canvas.select`) updates `_active_viewer_id`, `window.composite`, facts,
   status and canvas QImage from stored `_composites` without scheduling a job, and `_write` forwards the raw active
@@ -2421,7 +2415,7 @@ WP6 exit criteria verified: schema v3 round-trips through QSettings, `.fcomp.jso
 metadata with strict readers rejecting malformed input without mutation; graph export/import and effect
 extract/apply behave as pinned (validation before mutation, fresh ids, one undo step, virtual I/O); built-ins load
 from package data and validate; embedded-graph recovery is explicit-only and recipe metadata is never parsed as a
-graph. WP6 is complete; WP7-1 (display-transform selector) is next.
+graph. WP6 is complete.
 
 ## Compositor WP7 — inspect viewer and editor conveniences (WP7 complete)
 
@@ -2453,7 +2447,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-1 is complete; WP7-2 (the dedicated inspect viewer widget) is next.
+WP7-1 is complete.
 
 * **WP7-2 — build the dedicated inspect viewer widget** (impl `79a3099`) —
   New `fractalchemy/ui/compositor/inspect.py` with `InspectViewer(QWidget)`: sides **A** (source Input) and
@@ -2484,7 +2478,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-2 is complete; WP7-3 (inspect pixel readout) is next.
+WP7-2 is complete.
 
 * **WP7-3 — add the inspect pixel readout with linear and display values** (impl `0dcd252`) —
   `InspectViewer` gains `pixel_readout(widget_pos) -> dict` with the pinned keys `inside, side, x, y, label,
@@ -2513,7 +2507,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-3 is complete; WP7-4 (integrating the inspect viewer into the window) is next.
+WP7-3 is complete.
 
 * **WP7-4 — integrate the inspect viewer into the compositor window without a second evaluation** (impl `337d849`) —
   `CompositorWindow` gains the checkable `inspect_action` ("Inspect Viewer") in a new *View* menu, the lazily
@@ -2546,7 +2540,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-4 is complete; WP7-5 (canvas multi-selection) is next.
+WP7-4 is complete.
 
 * **WP7-5 — canvas multi-selection with one-step batch drag and delete** (impl `d0bb287`) —
   `GraphCanvas` selection becomes an ordered list (`_selected_ids`, primary always last): new `selected_ids()` /
@@ -2581,7 +2575,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-5 is complete; WP7-6 (mute/bypass UI) is next.
+WP7-5 is complete.
 
 * **WP7-6 — mute/bypass UI, shortcut/context action, and visual state** (impl `0f6ca01`) —
   `CompositorDocument.set_muted_many(ids, muted)` changes every existing eligible (non-Input/Output) node whose
@@ -2615,7 +2609,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-6 is complete; WP7-7 (copy/paste of selected nodes with internal links) is next.
+WP7-6 is complete.
 
 * **WP7-7 — copy/paste of selected nodes with internal links** (impl `c9209af`) —
   New Qt-free `fractalchemy/compositor/clipboard.py`: `selection_payload(graph, node_ids)` keeps only existing,
@@ -2653,7 +2647,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-7 is complete; WP7-8 (Save Selection as Effect) is next.
+WP7-7 is complete.
 
 * **WP7-8 — Save Selection as Effect using multi-selection** (impl `25eb9e1`) —
   New window method `save_selection_as_effect()` (shared by the new `window.save_selection_effect_action` —
@@ -2690,7 +2684,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7-8 is complete; WP7-9 (inspect viewer / display transform / editor conveniences docs) is next.
+WP7-8 is complete.
 
 * **WP7-9 — document the inspect viewer, display transform and editor conveniences (WP7)** (impl `346aae3`) —
   `docs/compositor.md` now documents everything WP7 introduced: the display-transform selector (shared
@@ -2721,7 +2715,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP7 is complete; WP8-1 (consolidate verification fixtures and the no-thread/no-timer guard) is next.
+WP7 is complete.
 
 ## Compositor WP8 — verification, documentation and migration notes (WP8 complete)
 
@@ -2755,7 +2749,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP8-1 is complete; WP8-2 (final README and `docs/compositor.md` consistency pass) is next.
+WP8-1 is complete.
 
 * **WP8-2 — final README and `docs/compositor.md` consistency pass** (impl `5dcfe6f`) —
   `docs/compositor.md` gains an overview sentence naming the headline features (asynchronous evaluation, effects,
@@ -2819,7 +2813,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 
-WP8-3 is complete; WP8-4 (update `TASK_STATE.md` and mark the original plan historical) is next.
+WP8-3 is complete.
 
 * **WP8-4 — update `TASK_STATE.md` and mark the original plan historical** (impl `3694c36`) —
   `TASK_STATE.md` now records the final compositor programme status in the repo itself: all work packages
@@ -2844,7 +2838,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py
 # 30 collected: 4 passed in the targeted run (external-plan test skipped when absent), docs suite result below
 ```
 
-WP8-4 is complete; WP8-5 (final exit-criteria, code-quality, and regression audit) is next.
+WP8-4 is complete.
 
 * **WP8-5 — final exit-criteria, code-quality, and regression audit** (impl `ade89b4`) —
   `fractalchemy/compositor/__init__.py` now imports and lists the remaining pinned §1.3 public symbols
@@ -2874,7 +2868,7 @@ Result: 771 passed, 7 skipped
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP8-4 is complete; WP8-5 (final exit-criteria, code-quality, and regression audit) is complete (impl `ade89b4`).
+WP8-5 is complete (impl `ade89b4`).
 
 ## Compositor programme — final status (WP8-5)
 

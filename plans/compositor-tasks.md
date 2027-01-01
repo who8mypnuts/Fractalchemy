@@ -850,8 +850,6 @@ gesture closes safely; `open_with_path(B, keep_graph=False)` loads B's stored gr
 clears history and resets the frame, leaving A's stored graph unchanged; both pinned test names are
 retained with updated assertions and docstring ledger notes.
 
-Next task: **WP4-8** — document colour/frame/source changes and migration notes (WP4).
-
 * **WP4-7 (`d72fbca`) — update Facts/Properties UI for diagnostics, frames, and honest save wording** — the facts
   panel now names the source path in the source block (`set_source` gains a `path` parameter; the load error still
   replaces the whole block), the active Output is always named (`showing <b>Output</b>` even with one viewer), the
@@ -917,8 +915,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 WP4-8 acceptance verified: the docs accurately describe every implemented control, key and limitation
 (colour linearisation with the `#808080` example, Read Image resolution/stored-unchanged/diagnostics, Time
 offset + frame control, source-switch undo rule, diagnostics UI), each intentional appearance change is stated
-once with cross-references for WP8-3 to consolidate, and no stale "silent transparent fallback" or "undo
+once with cross-references consolidated in WP8-3, and no stale "silent transparent fallback" or "undo
 history stays" claims remain; the WP4 exit criteria (linear colour numeric test, missing-file diagnostics with
 other output previewable, frame output + Time migration, source-switch undo) are all pinned by the suites above.
 
-Next task: **WP5-1** — add the core snapshot evaluation job, cancellation, and result model.

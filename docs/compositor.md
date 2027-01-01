@@ -378,7 +378,7 @@ source shape, `frame`, resolved `domain`, `muted` flag and evaluation `version`;
 affected branch while unaffected sibling branches stay cached. Reloading the source (`open_with_path`, `refresh`,
 `_read_source`) increments the monotonic `_source_token` reload token and clears the cache in place before
 scheduling, so old pixels and dependents are never reused; the same `NodeCache` object stays alive. Graph replacing
-actions (successful preset load, reset to default and the shared `replace_graph` path used by future import/recover
+actions (successful preset load, reset to default and the shared `replace_graph` path used by import/recover
 actions) also clear the existing cache in place and advance the evaluation generation, while undo/redo and ordinary
 edits retain cached entries and rely on fingerprint invalidation. The cache is in-memory only: it is never stored in
 QSettings and adds no QSettings cache keys. Selecting an Output via `canvas.select` updates the active viewer,
