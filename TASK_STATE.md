@@ -2547,3 +2547,38 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-4 is complete; WP7-5 (canvas multi-selection) is next.
+
+* **WP7-5 — canvas multi-selection with one-step batch drag and delete** (impl `d0bb287`) —
+  `GraphCanvas` selection becomes an ordered list (`_selected_ids`, primary always last): new `selected_ids()` /
+  `selected_nodes()` / `set_selection(ids, primary=None)` (dedups preserving order, `ValueError` for unknown ids or
+  an out-of-set primary, moves the primary to the end) with `selection_changed` emitting the primary (or None) once
+  per transition; `.selected` stays the primary, `.select` keeps the single-node API, node selection still clears the
+  selected link. Gestures: plain click replaces the selection (or promotes a member to primary), `Ctrl`+click
+  appends/removes (primary = last remaining or none), `Shift`+click appends/promotes, blank click clears. Node drags
+  record the press world point and every selected node's origin and apply one `CompositorDocument.move_nodes`
+  (absolute positions, one `_apply`/undo step, unknown ids skipped, non-finite raises without mutation) on release —
+  no movement records no history; splicing on release still merges into the same gesture. `delete_selected` calls the
+  new `CompositorDocument.remove_nodes` (unique existing ids in input order, Input never removed, at most
+  `viewer_count - 1` viewers removed in input order, one undo step) and reports skipped protected nodes in the
+  status; duplicate stays primary-only. A document listener prunes the selection to surviving ids after every graph
+  change (undo/redo/replace included), emitting at most once and nothing when unchanged. Seven pinned tests in the
+  new `tests/test_compositor_editor.py` cover the click matrix and signal sequence, `move_nodes` batch/no-op/unknown/
+  non-finite, the multi-drag delta with one undo/redo, multi-delete with protected skips and link cleanup, primary
+  pruning after delete/undo/redo/replace plus the `set_source_path` no-signal, the primary-only duplicate policy, and
+  multi-selection painting with a collapsed node. `docs/compositor.md` documents the gestures and the batch APIs.
+  All 12 canonical compositor test modules plus the new one pass (725 passed, 6 skipped); ruff clean; tzero audit
+  T-001/T-002 clean.
+
+### Verification (WP7-5)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_editor.py   # 7 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py tests/test_compositor_editor.py
+# 725 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-5 is complete; WP7-6 (mute/bypass UI) is next.
