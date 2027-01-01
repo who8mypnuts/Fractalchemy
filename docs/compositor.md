@@ -70,6 +70,15 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   (`source → node → target`, one undo step; the wire highlights while the drop is valid). A node with several ports
   is added beside the wire instead. Right-click a node / link to duplicate or delete; Del / Backspace deletes the
   selection.
+ * **Multi-selection** — plain click selects one node; `Ctrl`+click appends a node or removes it when it is already
+   selected (the primary then becomes the last remaining id in order, or nothing); `Shift`+click appends a non-member
+   or promotes an existing member to the end; a plain click on a selected member promotes it to primary and keeps the
+   rest. The primary is always the last of `selected_ids` and drives the properties panel and the active Output.
+   Dragging moves every selected node by the same world delta as one undo step (the batch applies on release);
+   Del / Backspace deletes the whole selection as one undo step, skipping the protected nodes (the Input and the
+   last Output) with a status remark naming them; duplicate copies only the primary node. After undo / redo / graph
+   replacement the selection prunes itself to the ids that still exist (primary last or none) with at most one
+   `selection_changed` emission.
 * **Cutting** — `Ctrl`+right-drag draws a dashed stroke and cuts every wire it crosses (one undo step); a plain
   right-click still opens the context menu, and Esc cancels a cut. An unwired Output shows nothing.
 * **Collapsing** — double-click a node's title, click the chevron in its header's top right (or use *Collapse Node*
@@ -94,7 +103,8 @@ backed by a pure-Python model — pan by dragging empty canvas, zoom with the wh
 The in-memory undo history is per graph and is a stack of graph snapshots. A **gesture** is one step: a slider sweep or
 a node drag (including a splice on release) is merged until the mouse is released (`begin_gesture` / `end_gesture` in the
 document); a menu action or a discrete edit is one step, and so are inserting a new node between two nodes, cutting
-several wires with one stroke, typing a value into a node and loading a preset. No-op edits record nothing. Undo
+several wires with one stroke, typing a value into a node, a multi-node batch move or batch delete (`move_nodes` /
+`remove_nodes`), and loading a preset. No-op edits record nothing. Undo
 history is never persisted. Switching the source image keeps the node setup but clears the history (a fresh edit
 session on the new path; `set_source_path` notifies once so the Undo / Redo actions refresh, and a switch during an
 open gesture closes it safely); switching to the same path is a no-op that keeps the history (WP4-6).
@@ -669,6 +679,7 @@ tests/test_compositor_domain.py  raster-domain policies and explicit-dimension c
 tests/test_compositor_async.py   the snapshot job, cache, lazy Switch, mute evaluation and window worker/cache seams
 tests/test_compositor_effects.py effect fragment schema, validation, extraction, application and built-in/file loaders
 tests/test_compositor_inspect.py the display-transform selector and the inspect widget / readout / window integration
+tests/test_compositor_editor.py canvas multi-selection gestures and the document batch move / remove APIs
 ```
 
 The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the

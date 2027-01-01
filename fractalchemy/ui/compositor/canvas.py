@@ -59,7 +59,7 @@ class GraphCanvas(QWidget):
     """The painted graph (see the module docstring).
 
     Signals:
-        selection_changed(object): The selected node id, or None.
+        selection_changed(object): The primary selected node id (the last of `selected_ids`), or None.
         add_requested(QPointF): The graph-space point where a node should be added (double-click,
             empty-canvas context menu; the window shows the searchable Add popup there).
         browse_requested(): The input node's Browse button was clicked.
@@ -83,10 +83,11 @@ class GraphCanvas(QWidget):
         self._viewer_image: QImage | None = None
         self._viewer_images: dict[str, QImage] = {}
         self._collapsed: set[str] = set()
-        self._selected: str | None = None
+        self._selected_ids: list[str] = []            # selected node ids, oldest first, primary always last
         self._selected_link: Link | None = None
         self._drag_node: str | None = None
-        self._drag_offset = QPointF()
+        self._drag_origin: dict[str, tuple[float, float]] = {}
+        self._drag_start_world = QPointF()
         self._node_drag_start = QPointF()
         self._drag_moved = False
         self._hover_link: Link | None = None
@@ -105,7 +106,7 @@ class GraphCanvas(QWidget):
         self.setMinimumSize(420, 320)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        document.add_listener(self.update)
+        document.add_listener(self._on_document_changed)
 
     # --- data -------------------------------------------------------------------------------------------------
     def set_path(self, path: str) -> None:
@@ -182,20 +183,29 @@ class GraphCanvas(QWidget):
 
     @property
     def selected(self) -> str | None:
-        """The selected node id, if any."""
-        return self._selected
+        """The primary selected node id (the last of `selected_ids`), if any."""
+        return self._selected_ids[-1] if self._selected_ids else None
 
     @property
     def selected_link(self) -> Link | None:
         """The selected wire, if any."""
         return self._selected_link
 
+    def selected_ids(self) -> list[str]:
+        """The selected node ids, ordered oldest → newest with the primary always last (a copy)."""
+        return list(self._selected_ids)
+
+    def selected_nodes(self) -> list[GraphNode]:
+        """The selected nodes in `selected_ids` order."""
+        nodes = self.document.graph.nodes
+        return [nodes[node_id] for node_id in self._selected_ids if node_id in nodes]
+
     def select_link(self, link: Link) -> bool:
         """Select `link` (clearing node selection); False when it is not in the graph."""
         if link not in self.document.graph.links:
             return False
-        changed = self._selected_link != link or self._selected is not None
-        self._selected = None
+        changed = self._selected_link != link or bool(self._selected_ids)
+        self._selected_ids = []
         self._selected_link = link
         if changed:
             self.selection_changed.emit(None)
@@ -203,27 +213,53 @@ class GraphCanvas(QWidget):
         return True
 
     def select(self, node_id: str | None) -> None:
-        """Select a node (None clears the selection and the selected link)."""
-        had_link = self._selected_link is not None
-        if node_id != self._selected:
-            self._selected = node_id
-            self._selected_link = None
-            self.selection_changed.emit(node_id)
-            self.update()
-        elif had_link:
-            self._selected_link = None
-            self.selection_changed.emit(node_id)
+        """Select a single node (None clears the selection and the selected link)."""
+        self._set_selected([] if node_id is None else [node_id])
+
+    def set_selection(self, node_ids, primary: str | None = None) -> None:
+        """Select `node_ids` (deduplicated, order preserved) with `primary` moved to the end.
+
+        Raises:
+            ValueError: For an unknown node id, or a provided primary that is not in `node_ids`.
+        """
+        ids: list[str] = []
+        for node_id in node_ids:
+            if node_id not in self.document.graph.nodes:
+                raise ValueError(f"unknown node {node_id!r}")
+            if node_id not in ids:
+                ids.append(node_id)
+        if primary is not None:
+            if primary not in ids:
+                raise ValueError(f"the primary node {primary!r} is not in the selection")
+            ids = [node_id for node_id in ids if node_id != primary] + [primary]
+        self._set_selected(ids)
+
+    def _set_selected(self, ids: list[str]) -> None:
+        """Replace the selection with `ids` (primary last), clearing any selected link; emit once when changed."""
+        old, had_link = self._selected_ids, self._selected_link is not None
+        self._selected_ids = list(ids)
+        self._selected_link = None
+        if ids != old or had_link:
+            self.selection_changed.emit(ids[-1] if ids else None)
             self.update()
 
-    def set_selection(self, node_ids) -> None:
-        """Select `node_ids` with the last id as the primary node."""
-        ids = list(node_ids)
-        self.select(ids[-1] if ids else None)
+    def _prune_selection(self) -> None:
+        """Drop selected ids the graph no longer has, keeping the surviving order; emit once when changed."""
+        nodes = self.document.graph.nodes
+        survivors = [node_id for node_id in self._selected_ids if node_id in nodes]
+        if survivors != self._selected_ids:
+            self._selected_ids = survivors
+            self.selection_changed.emit(survivors[-1] if survivors else None)
+
+    def _on_document_changed(self) -> None:
+        """Prune the selection to surviving nodes, then repaint (the graph changed)."""
+        self._prune_selection()
+        self.update()
 
     def clear_selection(self) -> None:
         """Clear both the selected node and the selected link (after the graph is replaced)."""
-        had_selection = self._selected is not None or self._selected_link is not None
-        self._selected = None
+        had_selection = bool(self._selected_ids) or self._selected_link is not None
+        self._selected_ids = []
         self._selected_link = None
         if had_selection:
             self.selection_changed.emit(None)
@@ -261,7 +297,7 @@ class GraphCanvas(QWidget):
         return node
 
     def delete_selected(self) -> None:
-        """Delete the selected node (unless protected) or link."""
+        """Delete the selected nodes (skipping protected ones) or the selected link."""
         if self._selected_link is not None:
             link = self._selected_link
             self._selected_link = None
@@ -269,24 +305,23 @@ class GraphCanvas(QWidget):
                 self._selected_link = link
             self.update()
             return
-        if self._selected is None:
+        ids = self.selected_ids()
+        if not ids:
             return
-        node = self.document.graph.nodes.get(self._selected)
-        if node is None:
-            return
-        if not self.document.can_remove(node.id):
-            self.status.emit(f"The {node.title} node cannot be deleted")
-            return
-        self._collapsed.discard(node.id)
-        if self.document.remove_node(node.id):
-            self._selected = None
-            self.selection_changed.emit(None)
+        removed = self.document.remove_nodes(ids)
+        for node_id in removed:
+            self._collapsed.discard(node_id)
+        skipped = [node_id for node_id in ids if node_id not in removed]
+        if skipped:
+            titles = ", ".join(self.document.graph.nodes[node_id].title for node_id in skipped)
+            self.status.emit(f"The {titles} node{'s' if len(skipped) > 1 else ''} cannot be deleted")
 
     def duplicate_selected(self) -> None:
-        """Duplicate the selected grading node."""
-        if self._selected is None:
+        """Duplicate the primary selected grading node (offset 32 px, no links) as the new sole selection."""
+        primary = self.selected_ids()[-1] if self._selected_ids else None
+        if primary is None:
             return
-        node = self.document.duplicate_node(self._selected)
+        node = self.document.duplicate_node(primary)
         if node is not None:
             self.select(node.id)
         else:
@@ -501,7 +536,7 @@ class GraphCanvas(QWidget):
             collapsed = self.is_collapsed(node.id)
             rect = self.node_rect(node)
             image = self._viewer_images.get(node.id) if node.kind == "viewer" else None
-            cells.paint_node(painter, node, rect, node.id == self._selected, image, self._path, collapsed)
+            cells.paint_node(painter, node, rect, node.id in self._selected_ids, image, self._path, collapsed)
             connected_in = {link.target_socket for link in self.document.graph.links if link.target == node.id}
             connected_out = {link.source_socket for link in self.document.graph.links if link.source == node.id}
             for spec in node.inputs:
@@ -596,9 +631,24 @@ class GraphCanvas(QWidget):
             return
         node = self._node_at(world)
         if node is not None:
-            self.select(node.id)
+            modifiers = event.modifiers()
+            ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+            shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+            ids = self.selected_ids()
+            if node.id in ids:
+                ids = [node_id for node_id in ids if node_id != node.id]
+                if not ctrl:                          # plain or Shift click on a member: promote to primary
+                    ids.append(node.id)
+            elif ctrl or shift:                       # Ctrl / Shift click: append the id as the new primary
+                ids.append(node.id)
+            else:                                     # plain click on a non-member: select only this node
+                ids = [node.id]
+            self._set_selected(ids)
+            nodes = self.document.graph.nodes
             self._drag_node = node.id
-            self._drag_offset = QPointF(world.x() - node.x, world.y() - node.y)
+            self._drag_origin = {node_id: (nodes[node_id].x, nodes[node_id].y)
+                                 for node_id in ids if node_id in nodes}
+            self._drag_start_world = QPointF(world)
             self._node_drag_start = QPointF(event.position())
             self._drag_moved = False
             self._hover_link = None
@@ -630,9 +680,6 @@ class GraphCanvas(QWidget):
         if self._drag_node is not None:
             if (position - self._node_drag_start).manhattanLength() >= QApplication.startDragDistance():
                 self._drag_moved = True
-            node = self.document.graph.nodes.get(self._drag_node)
-            if node is not None:
-                self.document.move_node(node.id, world.x() - self._drag_offset.x(), world.y() - self._drag_offset.y())
             candidate = self._splice_candidate(self._drag_node, world)
             if candidate != self._hover_link:
                 self._hover_link = candidate
@@ -692,7 +739,12 @@ class GraphCanvas(QWidget):
             self._drag_moved = False
             self._hover_link = None
             if moved:
-                self._finish_node_drag(node_id, self.screen_to_world(event.position()))
+                world = self.screen_to_world(event.position())
+                dx = world.x() - self._drag_start_world.x()
+                dy = world.y() - self._drag_start_world.y()
+                self.document.move_nodes({node_id: (x + dx, y + dy)
+                                          for node_id, (x, y) in self._drag_origin.items()})
+                self._finish_node_drag(node_id, world)
             self.update()
             self.document.end_gesture()
             return

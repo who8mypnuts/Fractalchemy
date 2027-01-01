@@ -9,6 +9,8 @@ undo history is never persisted.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from typing import Callable, Iterable
 
 from .effects import EffectFragment, apply_effect_to_graph
@@ -184,9 +186,61 @@ class CompositorDocument:
             return len(self.graph.viewer_nodes()) > 1
         return node.removable
 
+    def remove_nodes(self, ids: Iterable[str]) -> list[str]:
+        """Remove several nodes and their links as one undo step; returns the removed ids in input order.
+
+        Unique existing ids are processed in input order; unknown ids are skipped.  The Input node is
+        never removed, and among several selected Output nodes at most `viewer_count - 1` are removed
+        (in input order), so at least one Output always remains.  When nothing can be removed the
+        graph is unchanged and nothing is recorded or announced.
+        """
+        ordered = [node_id for node_id in dict.fromkeys(ids) if node_id in self.graph.nodes]
+        budget = len(self.graph.viewer_nodes()) - 1
+        scheduled: list[str] = []
+        for node_id in ordered:
+            node = self.graph.nodes[node_id]
+            if node.kind == "viewer":
+                if budget <= 0:
+                    continue
+                budget -= 1
+            elif not node.removable:
+                continue
+            scheduled.append(node_id)
+
+        def remove() -> list[str]:
+            removed = []
+            for node_id in scheduled:
+                if self.graph.remove_node(node_id):
+                    removed.append(node_id)
+            return removed
+
+        return self._apply(remove)[0]
+
     def move_node(self, node_id: str, x: float, y: float) -> bool:
         """Move a node."""
         return self._apply(lambda: self.graph.move_node(node_id, x, y))[1]
+
+    def move_nodes(self, mapping: Mapping[str, tuple[float, float]]) -> bool:
+        """Move several nodes to absolute positions as one undo step; returns whether any moved.
+
+        Unknown ids are skipped.  Non-finite coordinates raise `ValueError` without mutating the
+        graph, and a mapping in which nothing differs records and announces nothing.
+        """
+        entries: list[tuple[str, float, float]] = []
+        for node_id, (x, y) in mapping.items():
+            fx, fy = float(x), float(y)
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                raise ValueError("node positions must be finite")
+            if node_id in self.graph.nodes:
+                entries.append((node_id, fx, fy))
+
+        def move() -> bool:
+            changed = False
+            for node_id, x, y in entries:
+                changed |= self.graph.move_node(node_id, x, y)
+            return changed
+
+        return self._apply(move)[1]
 
     def set_param(self, node_id: str, name: str, value) -> bool:
         """Set a parameter."""
