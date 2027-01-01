@@ -272,6 +272,31 @@ class CompositorDocument:
         self.set_muted(node_id, target)
         return target
 
+    def set_muted_many(self, ids: Iterable[str], muted: bool) -> list[str]:
+        """Set several nodes' muted state as one undo step; returns the changed ids in unique input order.
+
+        Eligible nodes are the existing ones whose kind is neither `input` nor `viewer`; a node whose
+        state already equals `muted` is left alone.  When nothing changes the graph is untouched and
+        nothing is recorded or announced.
+        """
+        target = bool(muted)
+        changed: list[str] = []
+
+        def apply() -> bool:
+            any_changed = False
+            for node_id in dict.fromkeys(ids):
+                node = self.graph.nodes.get(node_id)
+                if node is None or node.kind in ("input", "viewer"):
+                    continue
+                if bool(node.muted) != target:
+                    node.muted = target
+                    changed.append(node_id)
+                    any_changed = True
+            return any_changed
+
+        self._apply(apply)
+        return changed
+
     def connect(self, source: str, target: str, source_socket: str | None = None,
                 target_socket: str | None = None) -> bool:
         """Wire two sockets (cycles raise `ValueError` from the graph)."""

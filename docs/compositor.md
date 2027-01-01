@@ -79,6 +79,15 @@ reads an image from disk, grades it in linear light, and writes a new composite.
    last Output) with a status remark naming them; duplicate copies only the primary node. After undo / redo / graph
    replacement the selection prunes itself to the ids that still exist (primary last or none) with at most one
    `selection_changed` emission.
+ * **Mute / bypass** — *Edit ▸ Mute* (the action text flips to *Unmute* when every eligible selected node is
+   already muted), `M` with the canvas focused, or the node's right-click menu mute the eligible selected nodes as
+   one undo step (`CompositorDocument.set_muted_many`); the selection itself never changes. A muted spliceable node
+   bypasses inline — its input passes through untouched and no diagnostic is emitted — while muting a generator or
+   another non-spliceable node emits the WP5-4 warning diagnostic and substitutes typed safe defaults (only when the
+   node is reachable from an Output, since evaluation is lazy). The Input and Output nodes cannot be muted: they are
+   skipped with a status remark naming them, and the action disables when nothing eligible is selected. Muting is
+   part of the graph (persisted and undoable); the canvas paints muted nodes dimmed and `painter_state(node_id)`
+   reports `selected / muted / dimmed / collapsed`.
 * **Cutting** — `Ctrl`+right-drag draws a dashed stroke and cuts every wire it crosses (one undo step); a plain
   right-click still opens the context menu, and Esc cancels a cut. An unwired Output shows nothing.
 * **Collapsing** — double-click a node's title, click the chevron in its header's top right (or use *Collapse Node*

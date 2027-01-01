@@ -184,6 +184,12 @@ class CompositorWindow(QMainWindow):
         self.close_action = QAction("Close", self)
         self.close_action.triggered.connect(self.close)
 
+        self.mute_selected_action = QAction("Unmute", self)
+        self.mute_selected_action.setToolTip("Mute or unmute the selected nodes (M)")
+        self.mute_selected_action.triggered.connect(self.canvas.mute_selection)
+        self.edit_menu = self.menuBar().addMenu("Edit")
+        self.edit_menu.addAction(self.mute_selected_action)
+
         self.export_graph_action = QAction("Export Graph…", self)
         self.export_graph_action.triggered.connect(self._export_graph)
         self.import_graph_action = QAction("Import Graph…", self)
@@ -700,6 +706,8 @@ class CompositorWindow(QMainWindow):
         for action in self._effect_actions:
             action.setEnabled(has_link)
         self.import_effect_action.setEnabled(has_link)
+        self.mute_selected_action.setEnabled(self.canvas.can_mute_selection())
+        self.mute_selected_action.setText(self.canvas.mute_action_label())
         self.setWindowTitle(f"{WINDOW_TITLE} — {Path(self._source_path).name}" if self._source_path else WINDOW_TITLE)
 
     def _recolour(self, _theme=None) -> None:

@@ -288,14 +288,19 @@ def paint_node(painter: QPainter, node: GraphNode, rect: QRectF, selected: bool,
 
     if collapsed:
         _paint_socket_labels(painter, node, rect, text, collapsed=True)
-        return
-    if node.kind == "input":
+    elif node.kind == "input":
         _paint_input(painter, rect, text, path)
     elif node.kind == "viewer":
         _paint_viewer(painter, rect, image, text, ground)
     else:
         _paint_params(painter, node, rect, text, accent, ground)
         _paint_socket_labels(painter, node, rect, text)
+    if node.kind not in ("input", "viewer") and node.muted:
+        overlay = theme_color("canvas_bg")
+        overlay.setAlpha(165)                           # fade the whole cell toward the canvas background
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(overlay)
+        painter.drawRoundedRect(rect, CORNER, CORNER)
 
 
 def _paint_collapse(painter: QPainter, rect: QRectF, collapsed: bool, text: QColor) -> None:

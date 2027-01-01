@@ -10,7 +10,7 @@ from PySide6.QtCore import QPointF, Qt
 
 from fractalchemy.compositor.document import CompositorDocument
 from fractalchemy.compositor.graph import CompositorGraph
-from tests.conftest import mouse_press, mouse_release
+from tests.conftest import mouse_drag, mouse_press, mouse_release
 
 
 def _press_point(canvas, node_id: str) -> QPointF:
@@ -141,7 +141,6 @@ def test_multi_drag_moves_all_selected_same_delta_one_undo_redo(compositor_windo
     undo_before = len(window.document._undo)
 
     start = _press_point(canvas, a_id)                       # press on member A: it is promoted to primary
-    from tests.conftest import mouse_drag
     mouse_drag(canvas, start, start + QPointF(10.0, 15.0))
     for node_id in (a_id, b_id):
         assert nodes[node_id].x == pytest.approx(start_xy[node_id][0] + 10.0, abs=1e-6)
@@ -311,3 +310,113 @@ def test_multi_selection_paint_and_existing_canvas_tests_unchanged(compositor_wi
     assert image is not None and not image.isNull()
     assert canvas.selected_ids() == [a_id, b_id]
     assert canvas.is_collapsed(a_id) and a_id in canvas.selected_ids()
+
+
+# --- WP7-6: mute/bypass ---------------------------------------------------------------------------------------------
+def test_set_muted_many_one_undo_noop_order_and_protected(compositor_window):
+    """Batch mute changes exactly the eligible, differing ids in unique input order as one undo step."""
+    window, _settings = compositor_window
+    canvas = window.canvas
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 140.0, 320.0)
+    blur = window.document.add_node("blur", 420.0, 320.0)
+    gradient = window.document.add_node("gradient", 700.0, 420.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, blur.id)
+    canvas.update()
+    canvas.set_selection([exposure.id])
+    calls: list[int] = []
+    window.document.add_listener(lambda: calls.append(1))
+    history = len(window.document._undo)
+
+    changed = window.document.set_muted_many([blur.id, exposure.id, graph.input_node().id, "ghost-1"], True)
+    assert changed == [blur.id, exposure.id]                 # unique input order, unknown/protected filtered
+    assert graph.nodes[blur.id].muted and graph.nodes[exposure.id].muted
+    assert not graph.nodes[gradient.id].muted                # not in the call: untouched
+    assert window.document.can_undo and len(window.document._undo) == history + 1
+    assert len(calls) == 1
+    window.document.undo()
+    graph = window.document.graph                            # undo swaps the graph object
+    assert not graph.nodes[blur.id].muted and not graph.nodes[exposure.id].muted
+    window.document.redo()
+    graph = window.document.graph
+    assert graph.nodes[blur.id].muted and graph.nodes[exposure.id].muted
+
+    assert window.document.set_muted_many([blur.id, exposure.id], True) == []      # already muted: no-op
+    assert len(window.document._undo) == history + 1 and len(calls) == 3           # no new step/listener
+    assert window.document.set_muted_many([graph.input_node().id, graph.viewer_node().id], True) == []
+    assert len(window.document._undo) == history + 1 and len(calls) == 3           # protected only: nothing
+
+    assert window.document.set_muted_many([blur.id, blur.id, exposure.id], False) == [blur.id, exposure.id]
+    assert not graph.nodes[blur.id].muted and not graph.nodes[exposure.id].muted   # duplicates applied once
+    assert canvas.selected_ids() == [exposure.id]                                     # the selection is untouched
+
+
+def test_painter_state_muted_collapsed_selectable_draggable_and_theme_safe(compositor_window):
+    """painter_state exposes the exact painting state; muted nodes paint dimmed yet stay selectable/draggable."""
+    from fractalchemy.themes import catalog
+    from fractalchemy.widgets.theming import theme_manager
+
+    window, _settings = compositor_window
+    canvas = window.canvas
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 140.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    canvas.update()
+
+    assert canvas.painter_state(exposure.id) == {"selected": False, "muted": False, "dimmed": False,
+                                                 "collapsed": False}
+    window.document.set_muted(exposure.id, True)
+    state = canvas.painter_state(exposure.id)
+    assert state["muted"] and state["dimmed"] and not state["selected"] and not state["collapsed"]
+    canvas.set_collapsed(exposure.id, True)
+    state = canvas.painter_state(exposure.id)
+    assert state["collapsed"] and state["muted"] and state["dimmed"]
+
+    manager = theme_manager()
+    try:
+        for name in ("Fractalchemy Light", "Fractalchemy Dark"):
+            manager.apply(name, persist=False)
+            canvas.repaint()
+            assert not canvas.grab().isNull()               # muted + collapsed paints in both palettes
+    finally:
+        manager.apply(catalog.SYSTEM, persist=False)
+
+    canvas.set_collapsed(exposure.id, False)
+    before = (graph.nodes[exposure.id].x, graph.nodes[exposure.id].y)
+    start = _press_point(canvas, exposure.id)
+    mouse_drag(canvas, start, start + QPointF(24.0, 12.0))  # a muted node is still draggable
+    assert canvas.selected == exposure.id
+    moved = window.document.graph.nodes[exposure.id]
+    assert moved.x == pytest.approx(before[0] + 24.0) and moved.y == pytest.approx(before[1] + 12.0)
+    assert len(window.document._undo) >= 1                 # the drag is one undo step
+    window.document.undo()
+    assert window.document.graph.nodes[exposure.id].muted  # the drag undo keeps the mute
+    window.document.undo()
+    assert not window.document.graph.nodes[exposure.id].muted
+    assert not canvas.painter_state(exposure.id)["dimmed"]  # … and the second undo restores the bright node
+
+
+def test_mute_batch_history_and_existing_canvas_tests(compositor_window):
+    """Every real mute change is one history step; no-ops record nothing and listeners only fire on changes."""
+    window, _settings = compositor_window
+    ids = [window.document.add_node(kind, 140.0 + 260.0 * index, 320.0).id
+           for index, kind in enumerate(("exposure", "blur", "gamma"))]
+    calls: list[int] = []
+    window.document.add_listener(lambda: calls.append(1))
+    stack = len(window.document._undo)
+
+    assert window.document.set_muted_many(ids, True) == ids
+    assert len(window.document._undo) == stack + 1 and len(calls) == 1
+    assert window.document.set_muted_many(ids, True) == []                  # no-op: no step, no listener
+    assert len(window.document._undo) == stack + 1 and len(calls) == 1
+    window.document.undo()
+    assert len(window.document._undo) == stack and len(calls) == 2
+    assert window.document.redo()
+    assert len(window.document._undo) == stack + 1 and len(calls) == 3
+    assert window.document.set_muted_many([ids[0]], False) == [ids[0]]      # one node back: one more step
+    assert len(window.document._undo) == stack + 2 and len(calls) == 4
+    window.document.undo()
+    window.document.undo()
+    assert all(not window.document.graph.nodes[node_id].muted for node_id in ids)
+    assert len(window.document._undo) == stack and len(calls) == 6

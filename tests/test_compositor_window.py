@@ -3323,3 +3323,164 @@ def test_recovered_graph_muted_title_counter_roundtrip_evaluates(compositor_wind
     window.document.undo()
     assert window.wait_for_evaluation()
     assert window.document.graph.to_dict() == pre_recovery
+
+
+# --- WP7-6: mute/bypass UI ------------------------------------------------------------------------------------------
+def test_mute_shortcut_action_context_one_undo_and_protected_status(compositor_window, monkeypatch):
+    """The M key and the Edit action mute the eligible selection as one undo step; protected nodes are named."""
+    window, _settings = compositor_window
+    canvas = window.canvas
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 140.0, 320.0)
+    blur = window.document.add_node("blur", 420.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, blur.id)
+    canvas.update()
+    messages: list[str] = []
+    canvas.status.connect(messages.append)
+    action = window.mute_selected_action
+
+    canvas.set_selection([exposure.id, blur.id])
+    assert action.isEnabled() and action.text() == "Mute"          # at least one eligible node is unmuted
+    canvas.setFocus()
+    stack = len(window.document._undo)
+    QTest.keyClick(canvas, Qt.Key.Key_M)
+    assert graph.nodes[exposure.id].muted and graph.nodes[blur.id].muted
+    assert len(window.document._undo) == stack + 1                 # one undo step for the batch
+    assert action.text() == "Unmute"                                # refreshed through the document listener
+    QTest.keyClick(canvas, Qt.Key.Key_M)
+    assert not graph.nodes[exposure.id].muted and not graph.nodes[blur.id].muted
+    assert len(window.document._undo) == stack + 2
+    assert action.text() == "Mute"
+
+    canvas.set_selection([graph.input_node().id, exposure.id, graph.viewer_node().id])
+    assert action.isEnabled()                                      # the exposure is eligible
+    messages.clear()
+    QTest.keyClick(canvas, Qt.Key.Key_M)
+    assert graph.nodes[exposure.id].muted
+    assert any("cannot be muted" in message and "Input" in message and "Output" in message
+               for message in messages)                            # the skipped protected nodes are named
+
+    canvas.set_selection([graph.input_node().id, graph.viewer_node().id])
+    assert not action.isEnabled()                                  # nothing eligible: disabled
+    stack = len(window.document._undo)
+    messages.clear()
+    QTest.keyClick(canvas, Qt.Key.Key_M)
+    action.trigger()
+    assert len(window.document._undo) == stack                     # neither the key nor the trigger records
+    assert any("cannot be muted" in message for message in messages)
+
+    generator = window.document.add_node("gradient", 700.0, 420.0)  # generators are eligible
+    canvas.update()
+    canvas.set_selection([generator.id])
+    assert action.text() == "Mute"
+    QTest.keyClick(canvas, Qt.Key.Key_M)
+    assert graph.nodes[generator.id].muted
+
+    menus: list = []                                                # the context menu carries the same action
+    real_menu = canvas_module.QMenu
+
+    class CapturingMenu(real_menu):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            menus.append(self)
+
+        def exec(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(canvas_module, "QMenu", CapturingMenu)
+    rect = cells.node_rect(graph.nodes[exposure.id])
+    canvas._context_menu(canvas.world_to_screen(rect.center()))
+    texts = [item.text() for item in menus[-1].actions()]
+    assert "Unmute" in texts and "Mute" not in texts               # the exposure is muted now
+    context_mute = next(item for item in menus[-1].actions() if item.text() in ("Mute", "Unmute"))
+    assert context_mute.isEnabled()
+
+
+def test_mute_context_action_text_mixed_selection_and_enablement(compositor_window, monkeypatch):
+    """The action targets `Mute` while any eligible node is unmuted; the batch flips the whole eligible set."""
+    window, _settings = compositor_window
+    canvas = window.canvas
+    graph = window.document.graph
+    a = window.document.add_node("exposure", 140.0, 320.0)
+    b = window.document.add_node("blur", 420.0, 320.0)
+    window.document.connect(graph.input_node().id, a.id)
+    window.document.connect(a.id, b.id)
+    canvas.update()
+    action = window.mute_selected_action
+
+    canvas.set_selection([a.id, b.id])
+    window.document.set_muted(a.id, True)                          # A muted, B unmuted
+    assert action.isEnabled() and action.text() == "Mute"
+    stack = len(window.document._undo)
+    action.trigger()
+    assert len(window.document._undo) == stack + 1                 # one step for the batch
+    assert graph.nodes[b.id].muted and graph.nodes[a.id].muted     # B muted; A already was
+    assert action.text() == "Unmute"
+    action.trigger()
+    assert len(window.document._undo) == stack + 2
+    assert not graph.nodes[a.id].muted and not graph.nodes[b.id].muted
+
+    canvas.clear_selection()
+    assert not action.isEnabled() and action.text() == "Unmute"    # no selection: disabled
+    canvas.set_selection([a.id])
+    assert action.isEnabled() and action.text() == "Mute"          # selection changes refresh …
+    window.document.set_muted(a.id, True)
+    assert action.isEnabled() and action.text() == "Unmute"        # … state changes refresh too
+    canvas.set_selection([graph.input_node().id, graph.viewer_node().id])
+    assert not action.isEnabled()                                  # protected only: disabled
+
+    canvas.clear_selection()
+    menus: list = []
+    real_menu = canvas_module.QMenu
+
+    class CapturingMenu(real_menu):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            menus.append(self)
+
+        def exec(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(canvas_module, "QMenu", CapturingMenu)
+    canvas._context_menu(canvas.world_to_screen(QPointF(1000.0, 700.0)))
+    assert not any(item.text() in ("Mute", "Unmute") for item in menus[-1].actions())
+
+
+def test_window_mute_action_persists_evaluates_bypass_warning_and_undo(compositor_window, tmp_path):
+    """Muting evaluates the bypass, persists with the graph, undoes cleanly, and warns for generators."""
+    window, _settings = compositor_window
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.5})
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    assert window.wait_for_evaluation()
+    graded = window.composite.copy()
+    assert window.image is not None and not np.allclose(graded, window.image.pixels)
+
+    window.canvas.set_selection([exposure.id])
+    window.canvas.setFocus()
+    QTest.keyClick(window.canvas, Qt.Key.Key_M)
+    assert window.wait_for_evaluation()
+    assert window.document.graph.nodes[exposure.id].muted
+    np.testing.assert_allclose(window.composite, window.image.pixels, atol=1e-6)   # muted → bypass
+    assert all(item.kind != "muted" for item in window.diagnostics)                # no warning for a bypass
+    assert load_graph(_settings, str(source)).nodes[exposure.id].muted             # persisted with the graph
+
+    window.undo_action.trigger()
+    assert window.wait_for_evaluation()
+    assert not window.document.graph.nodes[exposure.id].muted
+    np.testing.assert_allclose(window.composite, graded, atol=1e-6)                # recomputed, not stale cache
+
+    generator = window.document.add_node("gradient", 480.0, 420.0)                 # a muted generator warns
+    second_output = window.document.add_viewer(760.0, 420.0)                        # … but only a reachable one
+    window.document.connect(generator.id, second_output.id)                          #   is evaluated
+    window.canvas.update()
+    window.canvas.set_selection([generator.id])
+    window.mute_selected_action.trigger()
+    assert window.wait_for_evaluation()
+    assert any(item.kind == "muted" and item.node_id == generator.id for item in window.diagnostics)
+    assert "muted" in window.panel.diagnostics.text() and window.panel.diagnostics_group.isVisible()

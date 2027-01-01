@@ -331,6 +331,41 @@ class GraphCanvas(QWidget):
         """Repaint (the graph changed)."""
         self.update()
 
+    # --- mute ---------------------------------------------------------------------------------------------------
+    def _eligible_selected(self) -> list[str]:
+        """The selected ids whose node exists and is not protected (Input / Output)."""
+        nodes = self.document.graph.nodes
+        return [node_id for node_id in self._selected_ids
+                if node_id in nodes and nodes[node_id].kind not in ("input", "viewer")]
+
+    def can_mute_selection(self) -> bool:
+        """Whether at least one selected node is eligible for muting."""
+        return bool(self._eligible_selected())
+
+    def mute_action_label(self) -> str:
+        """The mute action's text: `Mute` when any eligible selected node is unmuted, else `Unmute`."""
+        nodes = self.document.graph.nodes
+        return "Mute" if any(not nodes[node_id].muted for node_id in self._eligible_selected()) else "Unmute"
+
+    def mute_selection(self) -> None:
+        """Mute/unmute the eligible selected nodes as one undo step; the selection itself never changes."""
+        eligible = self._eligible_selected()
+        skipped = [node_id for node_id in self._selected_ids if node_id not in eligible]
+        if skipped:
+            titles = ", ".join(self.document.graph.nodes[node_id].title for node_id in skipped)
+            self.status.emit(f"The {titles} node{'s' if len(skipped) > 1 else ''} cannot be muted")
+        if not eligible:
+            return
+        nodes = self.document.graph.nodes
+        self.document.set_muted_many(eligible, any(not nodes[node_id].muted for node_id in eligible))
+
+    def painter_state(self, node_id: str) -> dict:
+        """One node's painting state: `selected`, `muted`, `dimmed` and `collapsed`."""
+        node = self.document.graph.nodes.get(node_id)
+        muted = bool(node.muted) if node is not None else False
+        return {"selected": node_id in self._selected_ids, "muted": muted, "dimmed": muted,
+                "collapsed": self.is_collapsed(node_id)}
+
     # --- editing numbers --------------------------------------------------------------------------------------
     def edit_param(self, node: GraphNode, spec: ParamSpec, field: QRectF) -> None:
         """Open the inline number field over `spec`'s value (Enter / clicking away commits, Esc cancels)."""
@@ -873,6 +908,8 @@ class GraphCanvas(QWidget):
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_selected()
+        elif key == Qt.Key.Key_M and not ctrl and not shift:
+            self.mute_selection()                         # the canvas only: a text field keeps typing M
         elif key == Qt.Key.Key_Escape:
             if self._right_press is not None:
                 self._right_press = None
@@ -913,6 +950,8 @@ class GraphCanvas(QWidget):
             elif not node.removable or node.kind == "viewer":
                 action = menu.addAction(f"The {node.title} node cannot be deleted")
                 action.setEnabled(False)
+            mute = menu.addAction(self.mute_action_label(), self.mute_selection)
+            mute.setEnabled(self.can_mute_selection())
         elif link is not None:
             self.select_link(link)
             menu.addAction("Delete link", lambda: self._delete_link(link))
