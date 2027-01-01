@@ -68,6 +68,7 @@ class GraphCanvas(QWidget):
         status(str): A one-line remark for the status bar.
         effect_requested(object): A built-in effect chosen from the context menu.
         import_effect_requested(): Import Effect… chosen from the context menu.
+        save_selection_effect_requested(): Save Selection as Effect… chosen from the context menu.
     """
     selection_changed = Signal(object)
     add_requested = Signal(QPointF)
@@ -75,6 +76,7 @@ class GraphCanvas(QWidget):
     status = Signal(str)
     effect_requested = Signal(object)
     import_effect_requested = Signal()
+    save_selection_effect_requested = Signal()
 
     def __init__(self, document: CompositorDocument, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1019,6 +1021,9 @@ class GraphCanvas(QWidget):
             copy_action.setEnabled(selection_payload(self.document.graph, self._selected_ids) is not None)
             paste_action = menu.addAction("Paste", self._paste_clipboard)
             paste_action.setEnabled(self._clipboard_has_nodes())
+            save_effect = menu.addAction("Save Selection as Effect…",
+                                         lambda: self.save_selection_effect_requested.emit())
+            save_effect.setEnabled(bool(self._selected_ids))
         elif link is not None:
             self.select_link(link)
             menu.addAction("Delete link", lambda: self._delete_link(link))

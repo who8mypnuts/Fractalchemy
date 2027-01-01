@@ -2817,8 +2817,11 @@ def test_selected_link_accessor_select_link_and_context_menu_effect_actions(comp
     node_effects = _effects_submenu(node_menu)
     node_actions = _builtin_actions(node_effects)
     assert all(not action.isEnabled() for action in node_actions)
-    assert not any("save selection" in action.text().lower()
-                   for action in node_menu.actions() + node_effects.actions())
+    # WP7-8 replaced the old "no save-selection action" assertion: the node menu now carries it,
+    # enabled because the right-click selected the node.
+    save_actions = [action for action in node_menu.actions() if action.text() == "Save Selection as Effect…"]
+    assert len(save_actions) == 1 and save_actions[0].isEnabled()
+    assert not any("save selection" in action.text().lower() for action in node_effects.actions())
 
     # With a node selected (no wire), the window actions are disabled and triggering them is a no-op.
     canvas.select(exposure.id)

@@ -377,10 +377,10 @@ def test_wp6_docs_document_schema_v3_metadata_matrix_and_effects():
         assert fragment.name.lower() in lowered, f"docs miss built-in name {fragment.name!r}"
         assert fragment.title.lower() in lowered, f"docs miss built-in title {fragment.title!r}"
 
-    # Recovery is explicit-only, and Save Selection as Effect is deferred to WP7-8.
+    # Recovery is explicit-only, and Save Selection as Effect ships (WP7-8).
     assert "recovery is explicit-only" in flat
     assert "never reads embedded graphs or auto-recovers" in flat
-    assert "wp7-8" in flat and "deferred" in flat
+    assert "save selection as effect" in flat and "virtual" in flat and "warns once with the reason" in flat
 
     # No claim that a recipe-only format embeds graph JSON.
     for fmt in ("tiff", "jpeg", "webp", "avif", "heif", "jxl", "bmp"):

@@ -24,7 +24,8 @@ from ...compositor.cache import NodeCache
 from ...compositor.colour import DEFAULT_DISPLAY_TRANSFORM_ID, display_transform_ids, display_transform_label
 from ...compositor.diagnostics import EvaluationDiagnostic, format_diagnostic
 from ...compositor.document import CompositorDocument
-from ...compositor.effects import EffectFragment, builtin_effects, load_effect_file
+from ...compositor.effects import (EffectFragment, builtin_effects, ensure_effect_extension, extract_effect,
+                                   load_effect_file, save_effect_file)
 from ...compositor.evaluate import EvaluationResult, evaluate_job, recipe, to_display_rgba8
 from ...compositor.graph import CompositorGraph
 from ...compositor.images import ImageLoadError, LoadedImage, load_image
@@ -196,10 +197,14 @@ class CompositorWindow(QMainWindow):
         self.import_graph_action.triggered.connect(self._import_graph)
         self.recover_graph_action = QAction("Recover Graph from Image…", self)
         self.recover_graph_action.triggered.connect(self._recover_graph)
+        self.save_selection_effect_action = QAction("Save Selection as Effect…", self)
+        self.save_selection_effect_action.setToolTip("Save the selected nodes as a reusable effect file")
+        self.save_selection_effect_action.triggered.connect(self.save_selection_as_effect)
         self.graph_menu = self.menuBar().addMenu("Graph")
         self.graph_menu.addAction(self.export_graph_action)
         self.graph_menu.addAction(self.import_graph_action)
         self.graph_menu.addAction(self.recover_graph_action)
+        self.graph_menu.addAction(self.save_selection_effect_action)
 
         self._builtin_effects = tuple(builtin_effects())
         self.effects_menu = self.menuBar().addMenu("Effects")
@@ -269,6 +274,7 @@ class CompositorWindow(QMainWindow):
         self.canvas.add_requested.connect(self._start_add)
         self.canvas.browse_requested.connect(self._browse)
         self.canvas.status.connect(lambda message: self.statusBar().showMessage(message, 6000))
+        self.canvas.save_selection_effect_requested.connect(self.save_selection_as_effect)
         self.canvas.selection_changed.connect(self._on_selection_changed)
         self.canvas.effect_requested.connect(self.apply_effect_fragment)
         self.canvas.import_effect_requested.connect(self._import_effect)
@@ -708,6 +714,7 @@ class CompositorWindow(QMainWindow):
         self.import_effect_action.setEnabled(has_link)
         self.mute_selected_action.setEnabled(self.canvas.can_mute_selection())
         self.mute_selected_action.setText(self.canvas.mute_action_label())
+        self.save_selection_effect_action.setEnabled(bool(self.canvas.selected_ids()))
         self.setWindowTitle(f"{WINDOW_TITLE} — {Path(self._source_path).name}" if self._source_path else WINDOW_TITLE)
 
     def _recolour(self, _theme=None) -> None:
@@ -824,6 +831,49 @@ class CompositorWindow(QMainWindow):
             self.statusBar().showMessage(f"Import effect failed: {exc}", 8000)
             return
         self.apply_effect_fragment(fragment)
+
+    def save_selection_as_effect(self) -> None:
+        """Save the selected nodes as a reusable `.fxe.json` effect file; the graph never changes.
+
+        The selection is extracted and validated before any dialog opens, so an invalid selection
+        (protected nodes, disconnected nodes, bad boundaries) warns once and stops.  Cancelling the
+        name or the save path is a silent no-op; a successful save writes only the chosen file and
+        records no undo or evaluation.
+        """
+        ids = self.canvas.selected_ids()
+        if not ids:
+            self.statusBar().showMessage("Select one or more nodes", 6000)
+            return
+        try:
+            fragment = extract_effect(self.document.graph, ids, name="effect")
+        except ValueError as exc:
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not save the selection as an effect:\n{exc}")
+            self.statusBar().showMessage(f"Save selection failed: {exc}", 8000)
+            return
+        name, ok = QInputDialog.getText(self, "Effect name", "Effect name:", text="Effect")
+        if not ok:
+            return
+        name = name.strip()
+        if not name:
+            return
+        fragment.name = fragment.title = name
+        problems = fragment.validate()
+        if problems:
+            joined = "; ".join(problems)
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not save the selection as an effect:\n{joined}")
+            self.statusBar().showMessage(f"Save selection failed: {joined}", 8000)
+            return
+        chosen, _selected = QFileDialog.getSaveFileName(self, "Save Selection as Effect", "", EFFECT_FILTER)
+        if not chosen:
+            return
+        target = ensure_effect_extension(chosen)
+        try:
+            save_effect_file(target, fragment)
+        except OSError as exc:
+            QMessageBox.warning(self, WINDOW_TITLE, f"Could not save the effect:\n{exc}")
+            self.statusBar().showMessage(f"Save effect failed: {exc}", 8000)
+            return
+        self.statusBar().showMessage(f"Saved effect {target.name}", 6000)
 
     # --- graph files (.fcomp.json) ----------------------------------------------------------------------------
     def _export_graph(self) -> None:

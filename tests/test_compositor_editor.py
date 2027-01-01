@@ -14,8 +14,12 @@ from PySide6.QtCore import QPointF, Qt
 from fractalchemy.compositor.clipboard import TEXT_PREFIX, parse_selection_payload, selection_payload, \
     serialize_payload
 from fractalchemy.compositor.document import CompositorDocument
-from fractalchemy.compositor.graph import CompositorGraph
-from tests.conftest import mouse_drag, mouse_press, mouse_release
+from fractalchemy.compositor.effects import (VIRTUAL_INPUT_ID, VIRTUAL_INPUT_KIND, VIRTUAL_OUTPUT_ID,
+                                             VIRTUAL_OUTPUT_KIND, load_effect_file)
+from fractalchemy.compositor.graph import CompositorGraph, Link
+from fractalchemy.compositor.io import load_graph
+from tests.conftest import assert_compositor_clean, mouse_drag, mouse_press, mouse_release
+from tests.test_compositor_window import _png8 as write_png8
 
 
 def _press_point(canvas, node_id: str) -> QPointF:
@@ -620,3 +624,319 @@ def test_document_paste_nodes_fresh_ids_deep_copy_links_and_one_undo():
             document.paste_nodes(bad)
     assert document.graph.to_dict() == snapshot                               # bad payloads change nothing
     assert len(document._undo) == stack and len(calls) == call_count
+
+
+# --- WP7-8: Save Selection as Effect ---------------------------------------------------------------------------------
+def _save_stub_dialogs(monkeypatch, window_module, name_result=("", False), save_result=("", "")):
+    """Stub the name/path dialogs and the warning box, recording every call; returns the four lists."""
+    name_calls: list = []
+    save_calls: list = []
+    warnings: list = []
+    monkeypatch.setattr(window_module.QInputDialog, "getText",
+                        lambda *args, **kwargs: name_calls.append(args) or name_result)
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName",
+                        lambda *args, **kwargs: save_calls.append(args) or save_result)
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args))
+    return name_calls, save_calls, warnings
+
+
+def test_save_selection_effect_action_availability_cancel_and_wp6_assertion_update(compositor_window, monkeypatch,
+                                                                                    tmp_path):
+    """The action exists in both menus with no shortcut, follows the selection, and every cancel is silent."""
+    from fractalchemy.ui.compositor import canvas as canvas_module
+    from fractalchemy.ui.compositor import nodes as cells
+    from fractalchemy.ui.compositor import window as window_module
+
+    window, _settings = compositor_window
+    canvas = window.canvas
+    action = window.save_selection_effect_action
+    assert action.text() == "Save Selection as Effect…" and action.shortcut().toString() == ""
+    assert action in window.graph_menu.actions()
+    assert not action.isEnabled()                                       # blank window: nothing selected
+
+    source = write_png8(tmp_path / "source.png", (128, 64, 190, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0)
+    blur = window.document.add_node("blur", 460.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, blur.id)
+    canvas.update()
+
+    canvas.set_selection([exposure.id])
+    assert action.isEnabled()
+    canvas.set_selection([exposure.id, blur.id])
+    assert action.isEnabled()
+    blank = canvas.world_to_screen(QPointF(1000.0, 700.0))              # a blank click clears: disabled again
+    mouse_press(canvas, blank)
+    mouse_release(canvas, blank)
+    assert not action.isEnabled()
+    canvas.set_selection([graph.input_node().id])                       # protected-only still counts as a selection
+    assert action.isEnabled()
+    canvas.set_selection([])
+
+    name_calls, save_calls, warnings = _save_stub_dialogs(monkeypatch, window_module)
+    canvas.set_selection([exposure.id])
+    snapshot = (window.document.graph.to_dict(), len(window.document._undo), tuple(canvas.selected_ids()))
+
+    action.trigger()                                                    # name cancel: a silent no-op
+    assert len(name_calls) == 1 and save_calls == [] and warnings == []
+    monkeypatch.setattr(window_module.QInputDialog, "getText",
+                        lambda *args, **kwargs: name_calls.append(args) or ("   ", True))
+    action.trigger()                                                    # whitespace name: never reaches the save path
+    assert len(name_calls) == 2 and save_calls == [] and warnings == []
+    monkeypatch.setattr(window_module.QInputDialog, "getText",
+                        lambda *args, **kwargs: name_calls.append(args) or ("My Effect", True))
+    action.trigger()                                                    # path cancel: no file
+    assert len(save_calls) == 1 and warnings == []
+    assert not list(tmp_path.glob("*.fxe.json"))
+    assert (window.document.graph.to_dict(), len(window.document._undo), tuple(canvas.selected_ids())) == snapshot
+
+    menus: list = []
+    real_menu = canvas_module.QMenu
+
+    class CapturingMenu(real_menu):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            menus.append(self)
+
+        def exec(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(canvas_module, "QMenu", CapturingMenu)
+    cell = cells.node_rect(graph.nodes[exposure.id])
+    canvas._context_menu(canvas.world_to_screen(cell.center()))         # the right-click selects the node first
+    context_texts = [item.text() for item in menus[-1].actions()]
+    assert "Save Selection as Effect…" in context_texts
+    context_save = next(item for item in menus[-1].actions() if item.text() == "Save Selection as Effect…")
+    assert context_save.isEnabled() and not context_save.shortcut().toString()
+    context_save.trigger()                                              # the context action runs the same flow
+    assert len(name_calls) == 4 and len(save_calls) == 2 and warnings == []   # (the "My Effect" stub still answers)
+    assert not list(tmp_path.glob("*.fxe.json"))
+    assert (window.document.graph.to_dict(), len(window.document._undo), tuple(canvas.selected_ids())) == snapshot
+
+
+def test_save_multi_node_selection_writes_valid_fxe_and_reapply_one_undo(compositor_window, monkeypatch, tmp_path):
+    """Saving exposure+blur writes exactly one valid .fxe.json and changes nothing; reapplying is one undo step."""
+    from fractalchemy.ui.compositor import window as window_module
+
+    window, settings = compositor_window
+    source = write_png8(tmp_path / "source.png", (200, 120, 60, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.0})
+    blur = window.document.add_node("blur", 460.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, blur.id)
+    window.document.connect(blur.id, graph.viewer_node().id)
+    canvas = window.canvas
+    canvas.update()
+    canvas.set_selection([exposure.id, blur.id])
+
+    warnings: list = []
+    monkeypatch.setattr(window_module.QInputDialog, "getText", lambda *args, **kwargs: ("Chain", True))
+    target = tmp_path / "chain"
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(target), ""))
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args))
+    before = (graph.to_dict(), len(window.document._undo), tuple(canvas.selected_ids()), graph._counter,
+              window._evaluation_generation)
+    window.save_selection_as_effect()
+    assert warnings == [] and window.statusBar().currentMessage().startswith("Saved effect")
+    written = tmp_path / "chain.fxe.json"
+    assert written.exists() and list(tmp_path.glob("*.fxe.json")) == [written]
+    assert (graph.to_dict(), len(window.document._undo), tuple(canvas.selected_ids()), graph._counter,
+            window._evaluation_generation) == before                    # the save touched nothing, evaluated nothing
+
+    fragment = load_effect_file(written)
+    assert fragment.validate() == [] and fragment.name == "Chain" and fragment.title == "Chain"
+    real = [node for node in fragment.nodes if node.kind not in (VIRTUAL_INPUT_KIND, VIRTUAL_OUTPUT_KIND)]
+    assert [node.kind for node in real] == ["exposure", "blur"]
+    assert real[0].id == exposure.id and real[1].id == blur.id and real[0].params["gain"] == 2.0
+    assert fragment.links == [Link(VIRTUAL_INPUT_ID, exposure.id, "output", "input"),
+                              Link(exposure.id, blur.id, "output", "input"),
+                              Link(blur.id, VIRTUAL_OUTPUT_ID, "output", "input")]
+
+    link = next(item for item in graph.links if item.source == graph.input_node().id)
+    assert canvas.select_link(link) is True                             # reapply through the Import Effect UI
+    before_ids = set(graph.nodes)
+    undo_before = len(window.document._undo)
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(written), ""))
+    window.import_effect_action.trigger()
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    inserted = [node_id for node_id in graph.nodes if node_id not in before_ids]
+    assert len(inserted) == 2 and graph.validate() == [] and link not in graph.links
+    assert canvas.selected_ids() == inserted and canvas.selected == inserted[-1]
+    assert len(window.document._undo) == undo_before + 1
+    assert load_graph(settings, source).to_dict() == graph.to_dict()   # the applied graph persisted
+
+    window.undo_action.trigger()
+    assert window.wait_for_evaluation()
+    assert set(inserted).isdisjoint(window.document.graph.nodes)
+    window.redo_action.trigger()
+    assert window.wait_for_evaluation()
+    assert set(inserted) <= set(window.document.graph.nodes)
+    assert_compositor_clean(window)
+
+
+def test_save_single_node_selection_valid_effect(compositor_window, monkeypatch, tmp_path):
+    """A single well-fed node saves as a one-node effect; the save changes neither selection nor history."""
+    from fractalchemy.ui.compositor import window as window_module
+
+    window, _settings = compositor_window
+    source = write_png8(tmp_path / "source.png", (90, 140, 200, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 1.5})
+    blur = window.document.add_node("blur", 460.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, blur.id)
+    window.document.connect(blur.id, graph.viewer_node().id)
+    canvas = window.canvas
+    canvas.update()
+    canvas.set_selection([exposure.id])
+
+    warnings: list = []
+    monkeypatch.setattr(window_module.QInputDialog, "getText", lambda *args, **kwargs: ("One", True))
+    target = tmp_path / "one"
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(target), ""))
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args))
+    before = (graph.to_dict(), len(window.document._undo), tuple(canvas.selected_ids()))
+    window.save_selection_as_effect()
+    assert warnings == [] and window.statusBar().currentMessage().startswith("Saved effect")
+    assert (graph.to_dict(), len(window.document._undo), tuple(canvas.selected_ids())) == before
+
+    fragment = load_effect_file(tmp_path / "one.fxe.json")
+    assert fragment.validate() == [] and fragment.name == "One" and fragment.title == "One"
+    real = [node for node in fragment.nodes if node.kind not in (VIRTUAL_INPUT_KIND, VIRTUAL_OUTPUT_KIND)]
+    assert len(real) == 1 and real[0].kind == "exposure" and real[0].params["gain"] == 1.5
+    assert fragment.links == [Link(VIRTUAL_INPUT_ID, exposure.id, "output", "input"),
+                              Link(exposure.id, VIRTUAL_OUTPUT_ID, "output", "input")]
+
+    link = next(item for item in graph.links if item.source == graph.input_node().id)
+    assert canvas.select_link(link) is True
+    inserted = window.apply_effect_fragment(fragment)
+    assert inserted is not None and len(inserted) == 1
+    graph = window.document.graph
+    assert graph.validate() == [] and inserted[0] in graph.nodes
+    assert canvas.selected_ids() == inserted
+
+
+@pytest.mark.parametrize("case", ["input-alone", "viewer-alone", "protected-mix", "isolated-generator",
+                                  "two-incoming", "two-outgoing", "disconnected-pair"])
+def test_save_selection_invalid_boundary_protected_or_disconnected_no_mutation(compositor_window, monkeypatch,
+                                                                                tmp_path, case):
+    """Every invalid selection warns once with a reason, never reaches the name/path dialog, and mutates nothing."""
+    from fractalchemy.ui.compositor import window as window_module
+
+    window, _settings = compositor_window
+    source = write_png8(tmp_path / "source.png", (60, 90, 120, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    input_id, viewer_id = graph.input_node().id, graph.viewer_node().id
+    if case == "input-alone":
+        ids = [input_id]
+    elif case == "viewer-alone":
+        ids = [viewer_id]
+    elif case == "protected-mix":
+        exposure = window.document.add_node("exposure", 160.0, 320.0)
+        window.document.connect(input_id, exposure.id)
+        ids = [input_id, exposure.id]
+    elif case == "isolated-generator":
+        gradient = window.document.add_node("gradient", 160.0, 320.0)
+        ids = [gradient.id]
+    elif case == "two-incoming":
+        mix = window.document.add_node("mix", 160.0, 320.0)
+        first = window.document.add_node("gradient", -160.0, 240.0)
+        second = window.document.add_node("gradient", -160.0, 420.0)
+        window.document.connect(first.id, mix.id, None, "fg")
+        window.document.connect(second.id, mix.id, None, "bg")
+        window.document.connect(mix.id, viewer_id)
+        ids = [mix.id]
+    elif case == "two-outgoing":
+        exposure = window.document.add_node("exposure", 160.0, 320.0)
+        second_viewer = graph.add_node("viewer", 460.0, 480.0)
+        window.document.connect(input_id, exposure.id)
+        window.document.connect(exposure.id, viewer_id)
+        window.document.connect(exposure.id, second_viewer.id)
+        ids = [exposure.id]
+    else:                                                                # disconnected-pair: two parallel chains
+        first = window.document.add_node("exposure", 160.0, 240.0)
+        second = window.document.add_node("exposure", 160.0, 420.0)
+        window.document.connect(input_id, first.id)
+        window.document.connect(input_id, second.id)
+        ids = [first.id, second.id]
+    canvas = window.canvas
+    canvas.update()
+    canvas.set_selection(ids)
+    assert window.save_selection_effect_action.isEnabled()             # a selection exists: the action is enabled
+
+    name_calls, save_calls, warnings = _save_stub_dialogs(monkeypatch, window_module,
+                                                          name_result=("Name", True),
+                                                          save_result=(str(tmp_path / "nope"), ""))
+    snapshot = (graph.to_dict(), window.document.can_undo, graph._counter, tuple(canvas.selected_ids()))
+    window.save_selection_effect_action.trigger()
+
+    assert len(warnings) == 1                                          # exactly one warning, carrying the reason
+    assert window.statusBar().currentMessage().startswith("Save selection failed")
+    assert name_calls == [] and save_calls == []                       # step 2 stopped before any dialog
+    assert not list(tmp_path.glob("*.fxe.json"))
+    assert (graph.to_dict(), window.document.can_undo, graph._counter, tuple(canvas.selected_ids())) == snapshot
+
+
+def test_saved_effect_selection_applies_and_selects_inserted_ids_and_undo(compositor_window, monkeypatch, tmp_path):
+    """A saved file imports through the WP6-6 UI, selects its inserted nodes, and undoes as exactly one step."""
+    from fractalchemy.ui.compositor import window as window_module
+
+    window, settings = compositor_window
+    source = write_png8(tmp_path / "source.png", (180, 180, 180, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.0})
+    blur = window.document.add_node("blur", 460.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, blur.id)
+    window.document.connect(blur.id, graph.viewer_node().id)
+    canvas = window.canvas
+    canvas.update()
+    canvas.set_selection([exposure.id, blur.id])
+
+    saved = tmp_path / "saved"
+    warnings: list = []
+    monkeypatch.setattr(window_module.QInputDialog, "getText", lambda *args, **kwargs: ("Saved Chain", True))
+    monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(saved), ""))
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args))
+    undo_before_save = len(window.document._undo)
+    window.save_selection_as_effect()
+    assert warnings == [] and len(window.document._undo) == undo_before_save   # the save recorded no undo
+    assert tuple(canvas.selected_ids()) == (exposure.id, blur.id)              # and kept the selection
+
+    link = next(item for item in graph.links if item.source == exposure.id)
+    assert canvas.select_link(link) is True
+    pre_apply = window.document.graph.to_dict()
+    before_ids = set(graph.nodes)
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                        lambda *args, **kwargs: (str(tmp_path / "saved.fxe.json"), ""))
+    window.import_effect_action.trigger()
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    inserted = [node_id for node_id in graph.nodes if node_id not in before_ids]
+    assert len(inserted) == 2 and graph.validate() == []
+    assert canvas.selected_ids() == inserted and canvas.selected == inserted[-1]   # inserted, primary last
+    assert len(window.document._undo) == undo_before_save + 1
+    assert load_graph(settings, source).to_dict() == graph.to_dict()     # the graph persisted
+
+    window.undo_action.trigger()                                         # undo reverts only the application
+    assert window.wait_for_evaluation()
+    assert window.document.graph.to_dict() == pre_apply
+    assert set(inserted).isdisjoint(window.document.graph.nodes)
+    window.redo_action.trigger()
+    assert window.wait_for_evaluation()
+    assert set(inserted) <= set(window.document.graph.nodes)
+    assert len(window.document._undo) == undo_before_save + 1
+    assert_compositor_clean(window)

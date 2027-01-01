@@ -63,8 +63,14 @@ reads an image from disk, grades it in linear light, and writes a new composite.
   fragment and the selected Image link before mutating anything, splices the cloned nodes with fresh ids into that
   wire as one undo step, selects the inserted nodes with the last as primary, persists and re-evaluates, and reports
   status starting `Applied`. Invalid or incompatible effects warn once with the reason and leave the graph, undo
-  history, selection, saved settings and evaluation unchanged; an import-dialog cancel is silent. Saving the
-  current selection as an effect is deferred until multi-selection lands (WP7-8).
+  history, selection, saved settings and evaluation unchanged; an import-dialog cancel is silent.
+ * **Save Selection as Effect** — *Graph ▾* carries *Save Selection as Effect…* (no keyboard shortcut; the node
+   right-click menu offers the same entry), enabled whenever something is selected. It extracts the selected
+   non-protected nodes and the links between them into a validated `.fxe.json` fragment bounded by virtual
+   Input/Output nodes, then — after a name prompt (trimmed; a cancel or whitespace is a silent no-op) and a
+   save-path prompt (the extension is appended when absent) — writes only that file. The graph, selection, undo
+   history and evaluation never change; an invalid selection (protected nodes, zero or multiple boundary links,
+   disconnected nodes) warns once with the reason before any dialog opens, and a save-path cancel is silent.
 * **Wiring** — drag from an output socket to an input socket to wire or rewire; drop on a node body and the first
   free compatible input takes the wire. Drag an unwired, single-image-in/out node onto a wire to splice it in
   (`source → node → target`, one undo step; the wire highlights while the drop is valid). A node with several ports
