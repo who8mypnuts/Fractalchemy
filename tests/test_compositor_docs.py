@@ -421,3 +421,81 @@ def test_wp6_task_state_log_and_docs_builtin_names_synchronised():
     for fmt in ("tiff", "jpeg", "webp", "avif", "heif", "jxl", "bmp"):
         claim = re.search(rf"\b{fmt}\b[^.]*\bembed[^.]*\bgraph\b", docs)
         assert claim is None, f"docs/compositor.md claims {fmt} embeds graph JSON: {claim.group(0)!r}"
+
+
+def test_wp7_docs_document_inspect_display_shortcuts_and_editor_rules():
+    docs = _read("docs/compositor.md")
+    flat = " ".join(docs.split()).lower()
+
+    # Display transform: the shared toolbar combo, the registry key, the only initial transform, and
+    # preview/LDR-only effect — changing it never re-evaluates the graph and never touches EXR.
+    assert "compositor/display_transform" in flat
+    assert "display_transform_combo" in flat
+    assert "standard srgb" in flat
+    assert "ldr saves go through the **display-transform registry**" in flat
+    assert "no display coding" in flat                                   # EXR stays scene-linear
+    assert "without re-evaluating the graph" in flat
+
+    # Inspect viewer: A/B semantics, independent fits, channel views, checker, readout formula and
+    # precision, the window action, and the explicit no-evaluation statement (no stale claim that
+    # inspecting evaluates the graph).
+    assert "view ▸ inspect viewer" in flat
+    assert "side **a** is the raw loaded source image" in flat
+    assert "side **b** the active output's raw composite" in flat
+    assert "each fitted independently" in flat and "fit or 100%, with pan" in flat
+    assert "checkerboard" in flat
+    assert "rgb/r/g/b/a/luma" in flat
+    assert "pixel_readout" in flat and "readout_text" in flat
+    assert "0.2126·r + 0.7152·g + 0.0722·b" in flat
+    assert "full float precision" in flat
+    assert "never runs a second evaluation" in flat
+
+    # Editor conveniences: multi-selection ordering/undo/protected rules, the mute shortcut, the
+    # canvas-focused copy/paste formats, and the Save Selection as Effect boundary contract.
+    assert "the primary is always the last of `selected_ids`" in flat
+    assert "duplicate copies only the primary node" in flat
+    assert "skipping the protected nodes" in flat
+    assert "one undo step" in flat
+    assert "the input and output nodes cannot be muted" in flat
+    assert "warning diagnostic" in flat
+    assert "with the canvas focused" in flat
+    assert "application/x-fractalchemy-compositor-nodes+json" in flat
+    assert "fractalchemy_compositor_nodes:v1" in flat
+    assert "only the links between them" in flat
+    assert "fresh ids" in flat and "32 px" in flat
+    assert "reporting skipped protected nodes" in flat
+    assert "save selection as effect" in flat
+    assert "exactly one incoming and one outgoing boundary link" in flat
+    assert ".fxe.json" in flat
+
+    # The shortcut list matches the actual bindings, with the platform Ctrl/Cmd note.
+    assert "### shortcuts" in flat
+    for token in ("`shift`+`a`", "`ctrl`+`z` / `ctrl`+`shift`+`z`", "`ctrl`+`r`",
+                  "`ctrl`+`s` / `ctrl`+`shift`+`s`", "`delete` / `backspace`", "`m`", "`ctrl`+`d`",
+                  "`ctrl`+`c` / `ctrl`+`v`", "`esc`", "`ctrl`+right-drag"):
+        assert token in flat, f"docs/compositor.md shortcut list is missing {token!r}"
+    assert "no window-level copy/paste/mute shortcuts" in flat
+    assert "macos" in flat and "⌘" in flat and "control key (`⌃`)" in flat
+
+
+def test_wp7_task_state_log_and_verification_command():
+    state = _read("TASK_STATE.md")
+    sections = [section for section in state.split("\n## ")[1:]
+                if "wp7" in section.splitlines()[0].lower()]
+    assert sections, "TASK_STATE.md has no WP7 section heading"
+    section = "\n".join(sections)
+    title = sections[0].splitlines()[0].lower()
+    lowered = section.lower()
+    assert "complete" in title and "in progress" not in title
+    for task in ("wp7-1", "wp7-2", "wp7-3", "wp7-4", "wp7-5", "wp7-6", "wp7-7", "wp7-8", "wp7-9"):
+        assert task in lowered, f"TASK_STATE.md WP7 log is missing {task}"
+    assert "pytest" in lowered and "passed" in lowered
+    assert "QT_QPA_PLATFORM=offscreen" in section
+    for suite in ("tests/test_compositor_inspect.py", "tests/test_compositor_editor.py",
+                  "tests/test_compositor_window.py", "tests/test_compositor_effects.py",
+                  "tests/test_compositor.py", "tests/test_compositor_docs.py"):
+        assert suite in section, f"TASK_STATE.md WP7 verification is missing {suite}"
+    # The controls/shortcuts decisions and the teardown thread/timer guard are recorded.
+    for token in ("canvas has focus", "no window-level copy/paste/mute shortcuts", "platform",
+                  "teardown", "thread", "timer"):
+        assert token in lowered, f"TASK_STATE.md WP7 log is missing the {token!r} decision"

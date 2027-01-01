@@ -69,8 +69,9 @@ reads an image from disk, grades it in linear light, and writes a new composite.
    non-protected nodes and the links between them into a validated `.fxe.json` fragment bounded by virtual
    Input/Output nodes, then — after a name prompt (trimmed; a cancel or whitespace is a silent no-op) and a
    save-path prompt (the extension is appended when absent) — writes only that file. The graph, selection, undo
-   history and evaluation never change; an invalid selection (protected nodes, zero or multiple boundary links,
-   disconnected nodes) warns once with the reason before any dialog opens, and a save-path cancel is silent.
+   history and evaluation never change; an extractable selection needs exactly one incoming and one outgoing
+   boundary link, and the window warns once with the reason before any dialog opens — mutating nothing — for
+   protected nodes, zero or multiple boundary links or disconnected selections; a save-path cancel is silent.
 * **Wiring** — drag from an output socket to an input socket to wire or rewire; drop on a node body and the first
   free compatible input takes the wire. Drag an unwired, single-image-in/out node onto a wire to splice it in
   (`source → node → target`, one undo step; the wire highlights while the drop is valid). A node with several ports
@@ -113,14 +114,38 @@ reads an image from disk, grades it in linear light, and writes a new composite.
    dedicated `InspectViewer`: side **A** is the raw loaded source image, side **B** the active Output's raw
    composite, each fitted independently (Fit or 100%, with pan) over the fixed checkerboard. Channel views
    `RGB/R/G/B/A/Luma` and the pixel readout (`pixel_readout` / `readout_text`) report the pixel under the cursor:
-   unclipped linear RGBA, display-transformed RGBA through the selected display transform, and Rec.709-on-linear
-   luma passed through that transform (not Rec.709 of the display RGB). Everything routes from the stored raw
+   unclipped linear RGBA at full float precision (never clipped or quantised), display-transformed RGBA through
+   the selected display transform, and the Rec.709 luma `0.2126·R + 0.7152·G + 0.0722·B` of the linear values,
+   passed through that transform as grey (not Rec.709 of the display RGB). Everything routes from the stored raw
    arrays — source load/clear, active-Output change, transform change, applied result, undo/redo, graph
    import/recover and reset — and never runs a second evaluation, starts a timer, edits the graph or writes
    settings; hiding the dialog or closing/hiding the compositor cleans the dialog up with no orphan window.
 
 The canvas is a painted `QWidget` with explicit mouse handling (the same idiom as the timeline and triangle views),
 backed by a pure-Python model — pan by dragging empty canvas, zoom with the wheel about the cursor.
+
+### Shortcuts
+
+The canvas keys apply only while the canvas has focus (a text field keeps its own keys), and there are deliberately
+no window-level copy/paste/mute shortcuts:
+
+| Keys | Action |
+| --- | --- |
+| `Shift`+`A` | Add node popup |
+| `Ctrl`+`Z` / `Ctrl`+`Shift`+`Z` | Undo / redo (window action and canvas) |
+| `Ctrl`+`R` | Refresh (re-evaluate) |
+| `Ctrl`+`S` / `Ctrl`+`Shift`+`S` | Save / Save As… |
+| `Delete` / `Backspace` | Delete the selected nodes (one undo step) |
+| `M` | Mute / unmute the eligible selected nodes |
+| `Ctrl`+`D` | Duplicate the primary selected node |
+| `Ctrl`+`C` / `Ctrl`+`V` | Copy / paste the selected nodes |
+| `Esc` | Cancel an in-progress cut or wire drag |
+| `Ctrl`+right-drag | Cut every wire the stroke crosses |
+
+`Ctrl`+click / `Shift`+click extend the selection, a plain click on empty canvas clears it, the wheel zooms about
+the cursor and dragging empty canvas pans. Shortcuts are written as literal `Ctrl` sequences; on macOS the standard
+menu accelerators (Undo `⌘Z`, Save `⌘S`, Save As… `⌘⇧S`) display with `⌘`, while the explicit bindings above use
+the Control key (`⌃`).
 
 ### Undo
 
