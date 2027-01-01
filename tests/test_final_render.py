@@ -2,7 +2,6 @@
 
 import inspect
 import struct
-import time
 import zlib
 from dataclasses import replace
 from pathlib import Path
@@ -471,11 +470,17 @@ def test_final_render_can_be_cancelled_and_keeps_the_finished_part():
     assert not result2.complete and result2.image[..., :3].max() == 0
 
 
-def test_render_control_tracks_pauses():
+def test_render_control_tracks_pauses(monkeypatch):
+    from types import SimpleNamespace
+
+    import fractalchemy.render.control as control_module
+
+    clock = SimpleNamespace(value=1000.0)              # a fake clock: pause tracking is exact, no sleeps
+    monkeypatch.setattr(control_module, "time", SimpleNamespace(perf_counter=lambda: clock.value))
     control = RenderControl()
     control.pause()
     assert control.paused
-    time.sleep(0.12)
+    clock.value += 0.12
     control.resume()
     assert not control.paused and 0.1 <= control.paused_seconds < 1.0
     control.cancel()

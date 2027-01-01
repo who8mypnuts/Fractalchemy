@@ -656,7 +656,7 @@ def test_save_selection_effect_action_availability_cancel_and_wp6_assertion_upda
 
     source = write_png8(tmp_path / "source.png", (128, 64, 190, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     exposure = window.document.add_node("exposure", 160.0, 320.0)
     blur = window.document.add_node("blur", 460.0, 320.0)
@@ -724,7 +724,7 @@ def test_save_multi_node_selection_writes_valid_fxe_and_reapply_one_undo(composi
     window, settings = compositor_window
     source = write_png8(tmp_path / "source.png", (200, 120, 60, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.0})
     blur = window.document.add_node("blur", 460.0, 320.0)
@@ -764,7 +764,7 @@ def test_save_multi_node_selection_writes_valid_fxe_and_reapply_one_undo(composi
     undo_before = len(window.document._undo)
     monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(written), ""))
     window.import_effect_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     inserted = [node_id for node_id in graph.nodes if node_id not in before_ids]
     assert len(inserted) == 2 and graph.validate() == [] and link not in graph.links
@@ -773,10 +773,10 @@ def test_save_multi_node_selection_writes_valid_fxe_and_reapply_one_undo(composi
     assert load_graph(settings, source).to_dict() == graph.to_dict()   # the applied graph persisted
 
     window.undo_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert set(inserted).isdisjoint(window.document.graph.nodes)
     window.redo_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert set(inserted) <= set(window.document.graph.nodes)
     assert_compositor_clean(window)
 
@@ -788,7 +788,7 @@ def test_save_single_node_selection_valid_effect(compositor_window, monkeypatch,
     window, _settings = compositor_window
     source = write_png8(tmp_path / "source.png", (90, 140, 200, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 1.5})
     blur = window.document.add_node("blur", 460.0, 320.0)
@@ -835,7 +835,7 @@ def test_save_selection_invalid_boundary_protected_or_disconnected_no_mutation(c
     window, _settings = compositor_window
     source = write_png8(tmp_path / "source.png", (60, 90, 120, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     input_id, viewer_id = graph.input_node().id, graph.viewer_node().id
     if case == "input-alone":
@@ -895,7 +895,7 @@ def test_saved_effect_selection_applies_and_selects_inserted_ids_and_undo(compos
     window, settings = compositor_window
     source = write_png8(tmp_path / "source.png", (180, 180, 180, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.0})
     blur = window.document.add_node("blur", 460.0, 320.0)
@@ -923,7 +923,7 @@ def test_saved_effect_selection_applies_and_selects_inserted_ids_and_undo(compos
     monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
                         lambda *args, **kwargs: (str(tmp_path / "saved.fxe.json"), ""))
     window.import_effect_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     inserted = [node_id for node_id in graph.nodes if node_id not in before_ids]
     assert len(inserted) == 2 and graph.validate() == []
@@ -932,11 +932,11 @@ def test_saved_effect_selection_applies_and_selects_inserted_ids_and_undo(compos
     assert load_graph(settings, source).to_dict() == graph.to_dict()     # the graph persisted
 
     window.undo_action.trigger()                                         # undo reverts only the application
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == pre_apply
     assert set(inserted).isdisjoint(window.document.graph.nodes)
     window.redo_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert set(inserted) <= set(window.document.graph.nodes)
     assert len(window.document._undo) == undo_before_save + 1
     assert_compositor_clean(window)

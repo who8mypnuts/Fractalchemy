@@ -93,7 +93,7 @@ def test_opening_a_source_sets_the_input_and_shows_the_composite(compositor, tmp
     window, _settings = compositor
     source = _png(tmp_path / "source.png", 128, (80, 64))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.image is not None and window.image.size_text == "80 × 64"
     assert window.image.alpha == "straight" and not window.image.linear
     assert window.canvas._path == str(source) and window.panel.path_edit.text() == str(source)
@@ -106,7 +106,7 @@ def test_dragging_a_node_is_one_undo_step(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("exposure")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     original = (node.x, node.y)
     rect = cells.node_rect(node)
     start = canvas.world_to_screen(QPointF(rect.left() + 30, rect.top() + 12))
@@ -124,7 +124,7 @@ def test_a_slider_sweep_is_one_undo_step(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     track = cells.param_track_rect(cells.node_rect(node), 0)
     start = canvas.world_to_screen(QPointF(track.left() + 2, track.center().y()))
     end = canvas.world_to_screen(QPointF(track.left() + track.width() * 0.8, track.center().y()))
@@ -138,7 +138,7 @@ def test_holding_ctrl_slides_a_parameter_more_finely(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     track = cells.param_track_rect(cells.node_rect(node), 0)
     start = canvas.world_to_screen(QPointF(track.left() + 2, track.center().y()))
     end = canvas.world_to_screen(QPointF(track.left() + track.width() * 0.8, track.center().y()))
@@ -163,7 +163,7 @@ def test_double_clicking_a_value_types_an_exact_number(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("blur")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     value_field = cells.param_value_rect(cells.node_rect(node), 0)
     point = canvas.world_to_screen(value_field.center()).toPoint()
     undo_before = len(window.document._undo)
@@ -182,7 +182,7 @@ def test_typing_an_out_of_range_value_clamps_it_and_escape_cancels(compositor):
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     value_field = cells.param_value_rect(cells.node_rect(node), 0)
     point = canvas.world_to_screen(value_field.center()).toPoint()
 
@@ -202,7 +202,7 @@ def test_clicking_a_value_field_opens_the_number_editor_without_jumping_the_slid
     window, _settings = compositor
     canvas = window.canvas
     node = canvas.add_node("gamma")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     before = window.document.graph.nodes[node.id].params["exponent"]
     value_field = cells.param_value_rect(cells.node_rect(node), 0)
     point = canvas.world_to_screen(value_field.center())
@@ -569,7 +569,7 @@ def test_window_source_switch_keeps_setup_disables_undo_and_cannot_restore_old_e
     window.open_with_path(first)
     exposure = window.document.add_node("exposure", 220, 120)
     window.document.set_param(exposure.id, "gain", 2.5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.can_undo
 
     window.open_with_path(second, keep_graph=True)
@@ -593,7 +593,7 @@ def test_fresh_open_without_keep_graph_still_resets_graph_and_history(compositor
     exposure = window.document.add_node("exposure", 220, 120)
     assert window.document.can_undo
     window.set_frame(5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     # B gets its own stored graph from an earlier session.
     earlier = CompositorWindow(settings=settings)
@@ -664,7 +664,7 @@ def test_saving_writes_png_and_exr_with_the_recipe(compositor, monkeypatch, tmp_
     node = window.document.add_node("exposure", 200, 320, {"gain": 1.5})
     window.document.connect(graph.input_node().id, node.id)
     window.document.connect(node.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     for name in ("composite.png", "composite.tiff", "composite.exr"):
         target = tmp_path / name
@@ -726,7 +726,7 @@ def test_save_composite_embeds_graph_json_for_compositor_saves(compositor, monke
     window.document.connect(window.document.graph.input_node().id, node.id)
     window.document.connect(node.id, window.document.graph.viewer_node().id)
     window.document.graph.title = "Café -- 東京"
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     expected_window_json = json.dumps(window.document.graph.to_dict(), sort_keys=True, ensure_ascii=True)
     calls = []
 
@@ -765,7 +765,7 @@ def test_save_composite_embeds_graph_json_for_compositor_saves(compositor, monke
 def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     target = tmp_path / "chosen.png"
     defaults, written = [], []
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -782,7 +782,7 @@ def test_save_asks_for_a_name_the_first_time_and_then_reuses_it(compositor, monk
 def test_save_as_writes_versions_and_save_keeps_the_last_one(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     first, second = tmp_path / "v1.png", tmp_path / "v2.png"
     defaults, written = [], []
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -801,7 +801,7 @@ def test_save_as_writes_versions_and_save_keeps_the_last_one(compositor, monkeyp
 def test_a_new_source_asks_for_a_destination_again(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "first.png"))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     targets = iter((tmp_path / "first-out.png", tmp_path / "second-out.png"))
     built = []
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -811,7 +811,7 @@ def test_a_new_source_asks_for_a_destination_again(compositor, monkeypatch, tmp_
                         Path(path))
     window.save()
     window.open_with_path(_png(tmp_path / "second.png"))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.save()
     assert len(built) == 2
     assert window._last_saved == tmp_path / "second-out.png"
@@ -948,7 +948,7 @@ def test_window_saves_hdr_exr_with_recipe_and_selected_depth(compositor, monkeyp
     node = window.document.add_node("exposure", 200, 320, {"gain": 2.0})
     window.document.connect(graph.input_node().id, node.id)
     window.document.connect(node.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     target = tmp_path / "hdr.exr"
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
@@ -979,7 +979,7 @@ def test_window_saves_hdr_exr_with_recipe_and_selected_depth(compositor, monkeyp
 def test_window_saves_ldr_png_display_referred_with_recipe(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     target = tmp_path / "out.png"
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda _default, _parent=None: _StubSaveDialog(target, SaveOptions(depth=16, transparent=True)))
@@ -994,7 +994,7 @@ def test_window_saves_ldr_png_display_referred_with_recipe(compositor, monkeypat
 def test_window_write_forwards_sixth_display_transform_argument(compositor, test_transform, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png8(tmp_path / "source.png", (64, 64, 64, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.set_display_transform(test_transform)
     assert window.display_transform == test_transform
 
@@ -1024,7 +1024,7 @@ def test_window_write_forwards_sixth_display_transform_argument(compositor, test
 def test_window_save_errors_surface_warning_without_marking_saved(compositor, monkeypatch, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     target = tmp_path / "out.png"
     monkeypatch.setattr(window_module, "CompositorSaveDialog",
                         lambda _default, _parent=None: _StubSaveDialog(target))
@@ -1045,7 +1045,7 @@ def test_window_save_errors_surface_warning_without_marking_saved(compositor, mo
 def test_facts_panel_save_wording_is_honest(compositor, tmp_path):
     window, _settings = compositor
     window.open_with_path(_png(tmp_path / "source.png"))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     html = window.panel.composite_facts.text()
     assert "saved as display-referred 16-bit" not in html
     assert "scene-linear" in html and ("EXR" in html or "OpenEXR" in html)
@@ -1070,7 +1070,7 @@ def test_window_loads_persisted_display_transform_and_reapplies_preview_without_
         assert window.display_transform == test_transform
         source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
         window.open_with_path(source)
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         raw = window.composite
         active = window.active_viewer()
         np.testing.assert_array_equal(_qimage_rgba(window.canvas.viewer_image(active.id)),
@@ -1109,7 +1109,7 @@ def test_window_loads_persisted_display_transform_and_reapplies_preview_without_
     try:
         assert reopened.display_transform == "srgb"
         reopened.open_with_path(source)
-        assert reopened.wait_for_evaluation()
+        assert reopened.wait_for_evaluation(5.0)
         raw2 = reopened.composite
         np.testing.assert_array_equal(_qimage_rgba(reopened.canvas.viewer_image(reopened.active_viewer().id)),
                                       to_display_rgba8(raw2, "srgb"))
@@ -1143,7 +1143,7 @@ def test_window_malformed_persisted_transform_falls_back_silently(qapp, tmp_path
     try:
         assert window.display_transform == "srgb"
         window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         target = tmp_path / "out.png"
         save_dialog_module.save_composite(window.composite, target, format_for_path("out.png"),
                                           SaveOptions(depth=16), "recipe")
@@ -1223,7 +1223,7 @@ def test_a_theme_change_recolours_without_losing_the_source(compositor, tmp_path
 def test_an_unreadable_source_says_so_and_keeps_the_graph(compositor, tmp_path):
     window, _settings = compositor
     window.open_with_path(tmp_path / "missing.png")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.composite is None and "missing.png" in window.panel.source_facts.text()
     assert window.document.graph.validate() == []
 
@@ -1552,7 +1552,7 @@ def test_add_viewer_feeds_a_new_output_from_the_selection_and_evaluates_both(com
     extra = viewers[1]
     assert window.active_viewer().id == extra.id
     assert graph.incoming(extra.id).source == exposure.id
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert set(canvas._viewer_images) == {viewer.id for viewer in viewers}
     assert all(not image.isNull() for image in canvas._viewer_images.values())
     assert window.composite is not None
@@ -1565,7 +1565,7 @@ def test_selecting_an_output_makes_its_composite_the_one_that_saves(compositor, 
     white = window.document.add_node("color", 240, 360, {"color": "#ffffff"})
     extra = window.document.add_node("viewer", 520, 360)
     window.document.connect(white.id, extra.id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     primary = graph.viewer_node()
     window.canvas.select(primary.id)
     before = window.composite
@@ -1617,7 +1617,7 @@ def test_window_canvas_facts_status_and_save_use_composite_dimensions(compositor
     resize = window.document.add_node("resize", 220, 100, {"width": 16, "height": 6, "filter": "Bilinear"})
     window.document.connect(input_node.id, resize.id, "output", "input")
     window.document.connect(resize.id, graph.viewer_node().id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     assert window.composite is not None and window.composite.shape == (6, 16, 4)
     active = window.active_viewer()
@@ -1652,7 +1652,7 @@ def test_multiple_viewers_facts_and_canvas_report_each_active_viewer_dimensions(
     resized = window.document.add_node("viewer", 520, 260)
     window.document.connect(input_node.id, resize.id, "output", "input")
     window.document.connect(resize.id, resized.id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     assert window._composites[direct.id].shape == (8, 12, 4)
     assert window._composites[resized.id].shape == (4, 6, 4)
@@ -1681,7 +1681,7 @@ def test_save_uses_active_viewer_composite_not_other_viewer(compositor, monkeypa
     other = window.document.add_node("viewer", 520, 260)
     window.document.connect(input_node.id, resize.id, "output", "input")
     window.document.connect(resize.id, other.id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window._composites[primary.id].shape == (8, 12, 4)
     assert window._composites[other.id].shape == (4, 6, 4)
 
@@ -1754,7 +1754,7 @@ def test_window_shows_diagnostic_and_keeps_unaffected_viewer_previewable(composi
         raise RuntimeError("diagnostic boom")
 
     monkeypatch.setitem(node_module._PROCESSORS, "exposure", boom)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     status = window.statusBar().currentMessage()
     facts = window.panel.diagnostics.text()
@@ -1802,7 +1802,7 @@ def test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_
     graph = window.document.graph
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     # The unresolved relative path appears in the Diagnostics group and the status bar, with the
     # resolved path; the stored parameter stays relative until the user browses.
@@ -1826,7 +1826,7 @@ def test_window_shows_read_image_error_in_facts_and_properties_and_browse_keeps_
                         SimpleNamespace(getOpenFileName=lambda *_args, **_kwargs: (str(picked), "")))
     window._browse_read_image(read.id, "path")
     assert graph.nodes[read.id].params["path"] == str(picked)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.diagnostics == []
     assert window.panel.diagnostics_group.isHidden()
     assert window.properties.diagnostics_text() == ""
@@ -1842,7 +1842,7 @@ def test_window_displays_validation_and_diagnostics_as_separate_groups(composito
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
     disconnected = window.document.add_node("gamma", 220, 420)      # a validation problem only
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     assert not window.panel.problems_group.isHidden()
     assert not window.panel.diagnostics_group.isHidden()
@@ -1858,7 +1858,7 @@ def test_window_displays_validation_and_diagnostics_as_separate_groups(composito
     fixed = _png8(tmp_path / "fixed.png", (10, 200, 30, 255), size=(6, 4))
     window.document.set_param(read.id, "path", str(fixed))
     window.document.remove_node(disconnected.id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.diagnostics == []
     assert window.panel.diagnostics_group.isHidden()
     assert window.panel.problems_group.isHidden()
@@ -1873,7 +1873,7 @@ def test_window_status_concise_and_properties_show_selected_node_diagnostic(comp
     graph = window.document.graph
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     status = window.statusBar().currentMessage()
     assert status.startswith("1 diagnostic")
@@ -1895,7 +1895,7 @@ def test_window_status_concise_and_properties_show_selected_node_diagnostic(comp
     window.document.connect(boom.id, boom_viewer.id, "output", "input")
     healthy = window.document.add_node("viewer", 520, 460)
     window.document.connect(graph.input_node().id, healthy.id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     assert window.statusBar().currentMessage().startswith("2 diagnostics")
     facts = window.panel.diagnostics.text()
@@ -1915,7 +1915,7 @@ def test_window_theme_recolour_preserves_diagnostics_and_validation(compositor, 
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
     window.document.add_node("gamma", 220, 420)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     facts = window.panel.diagnostics.text()
     problems = window.panel.problems.text()
     assert facts and problems
@@ -1947,7 +1947,7 @@ def test_unaffected_viewer_preview_remains_after_failure(compositor, qapp, tmp_p
     healthy_viewer = window.document.add_node("viewer", 520, 340)
     window.document.connect(graph.input_node().id, invert.id, "output", "input")
     window.document.connect(invert.id, healthy_viewer.id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     # The healthy viewer still shows the exact invert output.
     preview = window.canvas.viewer_image(healthy_viewer.id)
@@ -1972,13 +1972,13 @@ def test_clean_evaluation_clears_previous_diagnostics(compositor, qapp, tmp_path
     graph = window.document.graph
     read = window.document.add_node("read_image", 220, 100, {"path": "missing.png"})
     window.document.connect(read.id, graph.viewer_node().id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.diagnostics and not window.panel.diagnostics_group.isHidden()
 
     fixed = _png8(tmp_path / "fixed.png", (10, 200, 30, 255), size=(6, 4))
     window.document.set_param(read.id, "path", str(fixed))
     window.canvas.select(read.id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     assert window.diagnostics == []
     assert window.panel.diagnostics.text() == "" and window.panel.diagnostics_group.isHidden()
@@ -1993,7 +1993,7 @@ def test_properties_panel_exposes_diagnostics_api_compatibly(compositor, qapp, t
     source = _png8(tmp_path / "source.png", (64, 128, 192, 255), size=(12, 8))
     window.open_with_path(source)
     disconnected = window.document.add_node("gamma", 220, 420)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.panel.problems_group.title() == "Validation"
     assert "Gamma" in window.panel.problems.text()
 
@@ -2050,11 +2050,11 @@ def test_frame_change_passes_frame_to_evaluation_and_updates_time_output(composi
     window._job_runner = spy
 
     window.set_frame(3)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert frames == [3] and window.frame == 3
 
     window.frame_spin.setValue(4)                                     # the control schedules the same job
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert frames == [3, 4] and window.frame == 4
 
     # The window's composite equals the standalone evaluation at the same frames (white for n >= 1).
@@ -2086,7 +2086,7 @@ def test_frame_change_preserves_graph_and_undo_history(compositor, qapp, tmp_pat
     before = window.document.graph.to_dict()
 
     window.set_frame(5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     # The frame change records no undo step and leaves the graph exactly as it was.
     assert window.document.can_undo is True and window.document.can_redo is False
@@ -2107,22 +2107,22 @@ def test_open_new_source_resets_frame_same_path_refresh_preserves(compositor, qa
     window.document.connect(time_node.id, ramp.id)
     window.document.connect(ramp.id, graph.viewer_node().id)
     window.set_frame(5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.composite is not None and window.composite[..., 0].min() == 1.0     # frame 5 -> white
 
     window.open_with_path(source_b)                 # a different source resets the frame before evaluating
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.frame == 0 and window.frame_spin.value() == 0
     assert window.composite is not None and window.composite[..., 0].max() == 0.0     # evaluated at frame 0
 
     window.set_frame(5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.refresh()                                # a same-path refresh keeps the current frame
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.frame == 5 and window.frame_spin.value() == 5
     assert window.composite[..., 0].min() == 1.0
     window.open_with_path(source_b)                 # re-opening the same path also keeps it
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.frame == 5 and window.frame_spin.value() == 5
 
 
@@ -2133,10 +2133,10 @@ def test_frame_control_no_source_and_close_clean(qapp, tmp_path):
     qapp.processEvents()
     try:
         window.set_frame(7)                         # no source: scheduling and evaluating are safe
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         assert window.frame == 7 and window.composite is None
         window.frame_spin.setValue(2)
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         assert window.frame == 2
     finally:
         window.close()
@@ -2148,7 +2148,7 @@ def test_frame_is_session_only_and_not_persisted(compositor, qapp, tmp_path):
     source = _png8(tmp_path / "source.png", (64, 64, 64, 255), size=(8, 6))
     window.open_with_path(source)
     window.set_frame(5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.save_state()
     settings.sync()
     assert not [key for key in settings.allKeys() if "frame" in key.lower()]
@@ -2186,7 +2186,7 @@ def test_facts_panel_reports_source_path_error_actual_composite_frame_and_separa
     assert "saved as display-referred 16-bit" not in composite.lower()
 
     window.set_frame(5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert "Frame 5" in _plain_html(window.panel.composite_facts.text())
 
     # A missing source replaces the stale facts with the load error.
@@ -2280,11 +2280,11 @@ def test_undo_redo_and_evaluate_do_not_lose_or_duplicate_diagnostics(compositor,
     assert len(window.diagnostics) == 1 and window.diagnostics[0].node_id == read.id
 
     window.document.add_node("exposure", 400, 100)                       # an edit, an undo and a redo ...
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.document.redo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     assert len(window.diagnostics) == 1 and window.diagnostics[0].node_id == read.id    # still exactly one
     facts = window.panel.diagnostics.text()
@@ -2292,7 +2292,7 @@ def test_undo_redo_and_evaluate_do_not_lose_or_duplicate_diagnostics(compositor,
     assert "not found" in _plain_html(facts)
 
     window.document.remove_node(read.id)                                 # removing the node clears its diagnostic
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.diagnostics == []
     assert window.panel.diagnostics.text() == "" and window.panel.diagnostics_group.isHidden()
     assert window.properties.diagnostics_text() == ""                   # ... and nothing stale in Properties
@@ -2454,9 +2454,9 @@ def test_window_import_replaces_graph_one_undo_step_persists_and_refreshes(compo
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.document.add_node("gamma", 100.0, 100.0)               # pre-import edit history
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     before_graph = window.document.graph.to_dict()
     pre_composite = window.composite.copy()
     assert pre_composite is not None and window.document.can_undo
@@ -2473,7 +2473,7 @@ def test_window_import_replaces_graph_one_undo_step_persists_and_refreshes(compo
     monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
     before_undo_steps = len(window.document._undo)
     window.import_graph_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert filters == [window_module.GRAPH_FILTER] == ["Compositor graph (*.fcomp.json)"]
     assert window.document.graph.to_dict() == imported.to_dict()
     assert window.document.can_undo and len(window.document._undo) == before_undo_steps + 1
@@ -2487,11 +2487,11 @@ def test_window_import_replaces_graph_one_undo_step_persists_and_refreshes(compo
 
     # undo restores the pre-import graph and keeps older history reachable; redo reapplies the import
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == before_graph
     assert window.document.can_undo and window.document.can_redo
     window.document.redo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == imported.to_dict()
     assert not window.document.can_redo
 
@@ -2502,11 +2502,11 @@ def test_window_import_error_leaves_graph_history_selection_and_settings_untouch
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     node = window.document.add_node("exposure", 100.0, 100.0, {"gain": 1.25})
     window.document.set_param(node.id, "gain", 1.5)
     window.canvas.select(node.id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     before = {
         "graph": window.document.graph.to_dict(),
@@ -2580,10 +2580,10 @@ def test_window_export_writes_current_graph_extension_and_handles_errors(composi
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (96, 192, 64, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     node = window.document.add_node("exposure", 140.0, 80.0, {"gain": 1.75})
     window.canvas.select(node.id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     expected_graph = window.document.graph.to_dict()
     settings.sync()
     before_settings = {key: settings.value(key) for key in settings.allKeys()}
@@ -2641,7 +2641,7 @@ def test_fcomp_constants_extensions_and_presets_unchanged(compositor_window, mon
 
     source = _png8(tmp_path / "source.png", (80, 80, 80, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     monkeypatch.setattr(window_module.QInputDialog, "getText", lambda *_a, **_k: ("Keep me", True))
     window._save_preset()
     presets_before = {name: graph.to_dict() for name, graph in load_presets(settings).items()}
@@ -2668,7 +2668,7 @@ def test_fcomp_constants_extensions_and_presets_unchanged(compositor_window, mon
 
     # modify the graph, then import the exported graph through the UI with the exact filter
     window.document.add_node("gamma", 220.0, 120.0)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     opened_filters = []
 
     def fake_open(_parent, _caption, _start, filter_text, *_args, **_kwargs):
@@ -2677,7 +2677,7 @@ def test_fcomp_constants_extensions_and_presets_unchanged(compositor_window, mon
 
     monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
     window.import_graph_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert opened_filters == [window_module.GRAPH_FILTER]
     assert window.document.graph.to_dict() == io_module.import_graph(exported).to_dict()
     assert load_graph(settings, source).to_dict() == window.document.graph.to_dict()
@@ -2862,7 +2862,7 @@ def test_apply_builtin_effect_to_selected_wire_one_undo_persist_selects_and_eval
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (192, 64, 32, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     link = graph.links[0]
     before_graph = graph.to_dict()
@@ -2875,7 +2875,7 @@ def test_apply_builtin_effect_to_selected_wire_one_undo_persist_selects_and_eval
     assert action.isEnabled()
     undo_before = len(window.document._undo)
     action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     inserted = [node_id for node_id in graph.nodes if node_id not in before_nodes]
     fragment = next(f for f in builtin_effects() if f.name == "Black & White")
@@ -2894,10 +2894,10 @@ def test_apply_builtin_effect_to_selected_wire_one_undo_persist_selects_and_eval
     after_graph = graph.to_dict()
 
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == before_graph
     window.document.redo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == after_graph
     assert load_graph(settings, source).to_dict() == after_graph
 
@@ -2906,7 +2906,7 @@ def test_apply_imported_effect_valid_and_invalid_cancel(compositor_window, monke
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (160, 100, 50, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     jobs = _job_spy(window)
     warnings = []
     monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
@@ -2954,7 +2954,7 @@ def test_apply_imported_effect_valid_and_invalid_cancel(compositor_window, monke
     before_nodes = set(graph.nodes)
     undo_before = len(window.document._undo)
     window.import_effect_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert warnings == []
     inserted = [node_id for node_id in graph.nodes if node_id not in before_nodes]
     assert inserted and window.canvas.selected == inserted[-1]
@@ -2967,7 +2967,7 @@ def test_apply_imported_effect_valid_and_invalid_cancel(compositor_window, monke
 
     # Undo back to the baseline, re-select its wire, and test unknown-kind and non-image failures.
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == baseline["graph"]
     baseline_link = window.document.graph.links[0]
     assert window.canvas.select_link(baseline_link) is True
@@ -2992,7 +2992,7 @@ def test_apply_imported_effect_valid_and_invalid_cancel(compositor_window, monke
     scalar_graph.connect(time_node.id, math_node.id, "output", "input")
     scalar_link = scalar_graph.links[0]
     window.document.replace_graph(scalar_graph)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.canvas.select_link(scalar_link) is True
     jobs.clear()
     before = _state_snapshot(window, settings, jobs)
@@ -3011,7 +3011,7 @@ def test_apply_effect_without_wire_and_disabled_actions_noop(compositor_window, 
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (140, 90, 40, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     jobs = _job_spy(window)
     warnings = []
     monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
@@ -3054,7 +3054,7 @@ def test_apply_effect_without_wire_and_disabled_actions_noop(compositor_window, 
     undo_before = len(window.document._undo)
     builtin_action = next(action for action in actions if action.data() == fragment.name)
     builtin_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     inserted = [node_id for node_id in graph.nodes if node_id not in before_nodes]
     assert graph.validate() == [] and link not in graph.links and inserted
     assert window.canvas.selected == inserted[-1] and window.canvas.selected_link is None
@@ -3069,7 +3069,7 @@ def test_apply_effect_core_error_before_mutation_reports_status(compositor_windo
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 96, 64, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     jobs = _job_spy(window)
     warnings = []
     monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **_kwargs: warnings.append(args))
@@ -3080,7 +3080,7 @@ def test_apply_effect_core_error_before_mutation_reports_status(compositor_windo
         scalar_graph.connect(time_node.id, math_node.id, "output", "input")
         scalar_link = scalar_graph.links[0]
         window.document.replace_graph(scalar_graph)
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         assert window.canvas.select_link(scalar_link) is True
         fragment = builtin_effects()[0]
         expected = "image link"
@@ -3130,9 +3130,9 @@ def test_window_recover_recovers_png_exr_svg_as_one_undo_step_and_persists(compo
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.document.add_node("gamma", 100.0, 100.0)                # pre-recovery edit history
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     before_graph = window.document.graph.to_dict()
     pre_composite = window.composite.copy()
     assert pre_composite is not None and window.document.can_undo
@@ -3149,7 +3149,7 @@ def test_window_recover_recovers_png_exr_svg_as_one_undo_step_and_persists(compo
     monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", fake_open)
     before_steps = len(window.document._undo)
     window.recover_graph_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.recover_graph_action.text() == "Recover Graph from Image…"
     assert "Recover Graph" in captions[0] and window_module.RECOVER_FILTER in filters
     assert window.document.graph.to_dict() == recovered.to_dict()
@@ -3163,11 +3163,11 @@ def test_window_recover_recovers_png_exr_svg_as_one_undo_step_and_persists(compo
 
     # undo restores the pre-recovery graph as one step; redo re-recovers
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == before_graph
     assert window.document.can_undo and window.document.can_redo
     window.document.redo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == recovered.to_dict()
     assert not window.document.can_redo
 
@@ -3179,11 +3179,11 @@ def test_recover_errors_and_cancel_leave_graph_history_selection_settings_untouc
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     node = window.document.add_node("exposure", 100.0, 100.0, {"gain": 1.25})
     window.document.set_param(node.id, "gain", 1.5)
     window.canvas.select(node.id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     image = np.zeros((2, 3, 4), dtype=np.uint16)
     image[..., 3] = 65535
@@ -3240,7 +3240,7 @@ def test_recover_file_filter_supported_formats_and_no_auto_recovery(compositor_w
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     before_graph = window.document.graph.to_dict()
 
     # the open dialog offers exactly the three embedded-graph formats and says what it does; cancel is silent
@@ -3270,14 +3270,14 @@ def test_recover_file_filter_supported_formats_and_no_auto_recovery(compositor_w
     embedded = _image_with_graph(tmp_path / "embedded.png", embedded_graph, "png")
     monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *_a, **_k: (str(embedded), ""))
     window.open_with_path(embedded)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == before_graph
     assert window.document.graph.to_dict() != embedded_graph.to_dict()
     assert warnings == []
 
     # the explicit action still works afterwards
     window.recover_graph_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == embedded_graph.to_dict()
     assert warnings == []
 
@@ -3286,7 +3286,7 @@ def test_recovered_graph_muted_title_counter_roundtrip_evaluates(compositor_wind
     window, settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     pre_recovery = window.document.graph.to_dict()
 
     graph = _recoverable_graph(2.0)
@@ -3295,7 +3295,7 @@ def test_recovered_graph_muted_title_counter_roundtrip_evaluates(compositor_wind
     embedded = _image_with_graph(tmp_path / "muted.png", graph, "png")
     monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName", lambda *_a, **_k: (str(embedded), ""))
     window.recover_graph_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     recovered = window.document.graph
     recovered_dict = recovered.to_dict()                           # snapshot: later edits mutate the live graph
@@ -3308,23 +3308,23 @@ def test_recovered_graph_muted_title_counter_roundtrip_evaluates(compositor_wind
 
     # adding a node assigns an id whose counter is above the recovered counter, with no duplicate ids
     added = window.document.add_node("gamma", 300.0, 80.0)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert int(added.id.rsplit("-", 1)[-1]) > 25
     ids = [existing.id for existing in window.document.graph.nodes.values()]
     assert len(ids) == len(set(ids))
 
     # a second recovery toggles back via undo, and re-recovering works again
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == recovered_dict
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == pre_recovery
     window.recover_graph_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == recovered_dict
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.to_dict() == pre_recovery
 
 
@@ -3455,26 +3455,26 @@ def test_window_mute_action_persists_evaluates_bypass_warning_and_undo(composito
     window, _settings = compositor_window
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.5})
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graded = window.composite.copy()
     assert window.image is not None and not np.allclose(graded, window.image.pixels)
 
     window.canvas.set_selection([exposure.id])
     window.canvas.setFocus()
     QTest.keyClick(window.canvas, Qt.Key.Key_M)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.graph.nodes[exposure.id].muted
     np.testing.assert_allclose(window.composite, window.image.pixels, atol=1e-6)   # muted → bypass
     assert all(item.kind != "muted" for item in window.diagnostics)                # no warning for a bypass
     assert load_graph(_settings, str(source)).nodes[exposure.id].muted             # persisted with the graph
 
     window.undo_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert not window.document.graph.nodes[exposure.id].muted
     np.testing.assert_allclose(window.composite, graded, atol=1e-6)                # recomputed, not stale cache
 
@@ -3484,7 +3484,7 @@ def test_window_mute_action_persists_evaluates_bypass_warning_and_undo(composito
     window.canvas.update()
     window.canvas.set_selection([generator.id])
     window.mute_selected_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert any(item.kind == "muted" and item.node_id == generator.id for item in window.diagnostics)
     assert "muted" in window.panel.diagnostics.text() and window.panel.diagnostics_group.isVisible()
 
@@ -3500,7 +3500,7 @@ def test_canvas_copy_paste_shortcuts_mime_prefix_focus_and_repeated_offsets(comp
     canvas = window.canvas
     source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.5})
     blur = window.document.add_node("blur", 460.0, 320.0)
@@ -3527,7 +3527,7 @@ def test_canvas_copy_paste_shortcuts_mime_prefix_focus_and_repeated_offsets(comp
         assert any("Copied 2 nodes" in message for message in messages)
 
         QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)                    # Ctrl+V: one undo step, pasted + selected
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         fresh = canvas.selected_ids()
         assert len(fresh) == 2 and canvas.selected == fresh[-1]       # primary last
         nodes = window.document.graph.nodes
@@ -3537,14 +3537,14 @@ def test_canvas_copy_paste_shortcuts_mime_prefix_focus_and_repeated_offsets(comp
         assert load_graph(_settings, str(source)).nodes[fresh[0]].kind == "exposure"   # persisted
 
         QTest.keyClick(canvas, Qt.Key.Key_Z, ctrl)                    # Ctrl+Z / Ctrl+Shift+Z undo and redo
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         assert fresh[0] not in window.document.graph.nodes
         QTest.keyClick(canvas, Qt.Key.Key_Z, ctrl | Qt.KeyboardModifier.ShiftModifier)
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         assert fresh[0] in window.document.graph.nodes
 
         QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)                    # a second paste steps +64 px
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         again = canvas.selected_ids()
         assert len(again) == 2 and set(again).isdisjoint(fresh)
         nodes = window.document.graph.nodes
@@ -3596,7 +3596,7 @@ def test_canvas_paste_unmarked_text_ignored_and_malformed_rejected(compositor_wi
         mime.setText(TEXT_PREFIX + text)
         clipboard.setMimeData(mime)
         QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         assert len(window.document.graph.nodes) == nodes_before + 1
         assert window.document.can_undo
 
@@ -3668,6 +3668,6 @@ def test_copy_excludes_protected_and_paste_repeated_independent(compositor_windo
             first = fresh
         window.document.graph.nodes[first[0]].params["gain"] = 7.0   # pastes edit independently …
         assert graph.nodes[exposure.id].params["gain"] == 2.5        # … of the original
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
     finally:
         clipboard.setMimeData(saved)

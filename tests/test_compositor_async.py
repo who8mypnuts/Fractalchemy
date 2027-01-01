@@ -1727,7 +1727,7 @@ def test_slow_job_does_not_block_event_loop_and_newest_result_wins(compositor_wi
     if len(state.started) > 1:
         wait_until(lambda: len(state.started) > 1)
         state.releases[1].set()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert applied and all(generation != generation_1 for generation, _result in applied)
     assert applied[-1][1].images and next(iter(applied[-1][1].images.values()))[0, 0, 0] == pytest.approx(1.0)
 
@@ -1736,7 +1736,7 @@ def test_stale_token_results_are_ignored_directly(compositor_window, tmp_path, q
     window, _settings = compositor_window
     source = _wp5_png(tmp_path / "stale.png")
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     before = window.composite.copy()
     stale = _wp5_marker_result(window.document.graph.copy(), window.image.pixels, marker=99.0)
     assert window._apply_result(stale, window._evaluation_generation + 100) is False
@@ -1753,17 +1753,17 @@ def test_stale_token_results_are_ignored_end_to_end(compositor_window, tmp_path,
     source = _wp5_png(tmp_path / "stale.png")
     source_b = _wp5_png(tmp_path / "stale_b.png", (200, 100, 50, 255))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     exposure = window.document.add_node("exposure", 160, 80)
     graph = window.document.graph
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     if trigger == "redo":
         window.document.set_param(exposure.id, "gain", 1.5)
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
         window.document.undo()
-        assert window.wait_for_evaluation()
+        assert window.wait_for_evaluation(5.0)
 
     state = _WP5BlockingRunner()
     window._job_runner = state.runner
@@ -1788,7 +1788,7 @@ def test_stale_token_results_are_ignored_end_to_end(compositor_window, tmp_path,
         window.document.redo()
     wait_until(lambda: window._evaluation_generation > generation_slow)
     state.releases[0].set()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert state.cancels[0]() is True
     if trigger == "set_frame":
         assert window.frame == 4
@@ -1822,7 +1822,7 @@ def test_generation_advance_sets_cancel_and_cancelled_job_does_not_apply(composi
     wait_until(lambda: window._evaluation_generation > generation_1)
     assert state.cancels[0]() is True
     state.releases[0].set()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert all(generation != generation_1 for generation, _result in applied)
     assert window.frame == 2
 
@@ -1831,7 +1831,7 @@ def test_job_errors_surface_as_diagnostics_and_do_not_crash_window(compositor_wi
     window, _settings = compositor_window
     source = _wp5_png(tmp_path / "error.png")
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("worker boom")
@@ -1841,7 +1841,7 @@ def test_job_errors_surface_as_diagnostics_and_do_not_crash_window(compositor_wi
     graph = window.document.graph
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert any("worker boom" in diagnostic.message for diagnostic in window.diagnostics)
     assert any(diagnostic.severity == "error" for diagnostic in window.diagnostics)
     assert "worker boom" in window.statusBar().currentMessage()
@@ -1849,7 +1849,7 @@ def test_job_errors_surface_as_diagnostics_and_do_not_crash_window(compositor_wi
 
     window._job_runner = evaluate_job
     window.document.set_param(exposure.id, "gain", 1.5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.diagnostics == []
     assert window.composite is not None
 
@@ -1866,7 +1866,7 @@ def test_worker_executes_job_off_gui_thread_and_touches_no_widgets(compositor_wi
     window, _settings = compositor_window
     source = _wp5_png(tmp_path / "thread.png")
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     gui_thread = qapp.thread()
     runner_threads = []
     real_runner = window._job_runner
@@ -1888,7 +1888,7 @@ def test_worker_executes_job_off_gui_thread_and_touches_no_widgets(compositor_wi
     graph = window.document.graph
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert runner_threads and all(thread is not gui_thread for thread in runner_threads)
     assert processor_threads and all(thread is not gui_thread for thread in processor_threads)
 
@@ -1932,7 +1932,7 @@ def test_hide_parented_window_cleans_timers_workers_cache(qapp, tmp_path, compos
     compositor_leak_guard.register(window)
     source = _wp5_png(tmp_path / "parented.png")
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     state = _WP5BlockingRunner()
     window._job_runner = state.runner
     window._schedule_evaluation()
@@ -1951,7 +1951,7 @@ def test_hide_parented_window_cleans_timers_workers_cache(qapp, tmp_path, compos
     closed.show()
     compositor_leak_guard.register(closed)
     closed.open_with_path(source)
-    assert closed.wait_for_evaluation()
+    assert closed.wait_for_evaluation(5.0)
     closed.close()
     assert closed.isHidden() and closed.cache is None
     compositor_leak_guard.assert_clean(closed)
@@ -1987,12 +1987,12 @@ def test_debounce_coalesces_rapid_triggers(compositor_window, tmp_path, qapp):
     window, _settings = compositor_window
     source = _wp5_png(tmp_path / "debounce.png")
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     exposure = window.document.add_node("exposure", 160, 80)
     graph = window.document.graph
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     calls = []
     real_runner = window._job_runner
@@ -2005,7 +2005,7 @@ def test_debounce_coalesces_rapid_triggers(compositor_window, tmp_path, qapp):
     generation_before = window._evaluation_generation
     for gain in (1.2, 1.5, 2.0, 2.5, 3.0):
         window.document.set_param(exposure.id, "gain", gain)     # no event loop spin: one debounced job
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert len(calls) == 1
     snapshot_exposure = next(node for node in calls[0].nodes.values() if node.kind == "exposure")
     assert snapshot_exposure.params["gain"] == pytest.approx(3.0)
@@ -2018,7 +2018,7 @@ def test_legacy_window_behaviour_through_new_seam(compositor_window, tmp_path, q
     window, _settings = compositor_window
     source = _wp5_png(tmp_path / "legacy.png")
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     threads = []
     real_runner = window._job_runner
 
@@ -2035,9 +2035,9 @@ def test_legacy_window_behaviour_through_new_seam(compositor_window, tmp_path, q
     assert threads and all(thread is not qapp.thread() for thread in threads)
     assert window.composite is not None
     window.document.undo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.document.redo()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
 
 # --- WP5-6: window session cache lifecycle and invalidation -----------------------------------------------------
@@ -2058,14 +2058,14 @@ def test_window_owns_session_cache_passed_to_every_job(compositor_window, tmp_pa
     window._job_runner = spy
     source = _wp5_png(tmp_path / "cache.png")
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert seen_caches and seen_caches[-1] is cache_obj
 
     exposure = window.document.add_node("exposure", 160, 80, {"gain": 1.5})
     graph = window.document.graph
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert len(seen_caches) >= 2
     assert all(passed is cache_obj for passed in seen_caches)
     assert window.cache is cache_obj
@@ -2080,7 +2080,7 @@ def test_window_reuses_cached_unaffected_branch_across_edits(compositor_window, 
     window, _settings = compositor_window
     source = _wp5_png(tmp_path / "branches.png", (128, 128, 128, 255), size=(8, 6))
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     graph = window.document.graph
     input_node = graph.input_node()
@@ -2106,7 +2106,7 @@ def test_window_reuses_cached_unaffected_branch_across_edits(compositor_window, 
     assert Counter(calls)["invert"] == 1
 
     window.document.set_param(invert.id, "channels", "RGB and Alpha")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert Counter(calls)["exposure"] == 1
     assert Counter(calls)["invert"] == 2
     assert window.cache.stats().entries > 0
@@ -2133,7 +2133,7 @@ def test_source_reload_invalidates_input_and_dependents(compositor_window, tmp_p
 
     monkeypatch.setattr(window_module, "load_image", tracked_load)
     window.open_with_path(source)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     cache_obj = window.cache
     assert cache_obj.stats().entries > 0
     token = window._source_token
@@ -2145,7 +2145,7 @@ def test_source_reload_invalidates_input_and_dependents(compositor_window, tmp_p
     assert window.cache is cache_obj
     assert cache_obj.stats().entries == 0 and cache_obj.stats().bytes == 0
     assert len(loads) == load_count + 1
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert loads[-1] == str(source)
     assert window.composite is not None
     np.testing.assert_allclose(window.composite[..., :3], 1.0, atol=1e-4, rtol=0)
@@ -2158,7 +2158,7 @@ def test_source_reload_invalidates_input_and_dependents(compositor_window, tmp_p
     assert window._source_token == token_after_refresh + 1
     assert window.cache is cache_obj
     assert cache_obj.stats().entries == 0 and cache_obj.stats().bytes == 0
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert cache_obj.stats().entries > 0
 
 
@@ -2176,7 +2176,7 @@ def test_frame_and_source_shape_changes_never_show_stale_cache(compositor_window
     assert frame_zero[..., 0].max() == 0.0
 
     window.set_frame(5)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     fresh_five = evaluate_job(window.document.graph.copy(), window.image.pixels,
                               source_path=window._source_path, frame=5, cache=None,
                               source_token=window._source_token)
@@ -2184,16 +2184,16 @@ def test_frame_and_source_shape_changes_never_show_stale_cache(compositor_window
     np.testing.assert_allclose(window.composite, fresh_five.images[viewer_id], atol=1e-6, rtol=0)
 
     window.set_frame(0)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     np.testing.assert_allclose(window.composite, frame_zero, atol=1e-6, rtol=0)
 
     assert window.document.reset_to_default()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     source_b = _wp5_png(tmp_path / "shape_b.png", (40, 100, 200, 255), size=(12, 4))
     token = window._source_token
     window.open_with_path(source_b)
     assert window._source_token == token + 1
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.composite is not None and window.composite.shape == (4, 12, 4)
     expected_input = evaluate_job(window.document.graph.copy(), window.image.pixels,
                                   source_path=window._source_path, frame=window.frame, cache=None,
@@ -2205,7 +2205,7 @@ def test_frame_and_source_shape_changes_never_show_stale_cache(compositor_window
     resize = window.document.add_node("resize", 220, 100, {"width": 5, "height": 3, "filter": "Bilinear"})
     window.document.connect(graph.input_node().id, resize.id, "output", "input")
     window.document.connect(resize.id, graph.viewer_node().id, "output", "input")
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.composite is not None and window.composite.shape == (3, 5, 4)
     assert all(image.shape != (4, 12, 4) for image in window._composites.values())
 
@@ -2226,7 +2226,7 @@ def test_graph_replacing_actions_advance_generation_and_clear_cache_or_invalidat
     exposure = window.document.add_node("exposure", 160, 80, {"gain": 1.5})
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     cache_obj = window.cache
     assert cache_obj.stats().entries > 0
     token_before = window._source_token
@@ -2260,7 +2260,7 @@ def test_graph_replacing_actions_advance_generation_and_clear_cache_or_invalidat
     assert state.cancels[0]() is True
 
     state.releases[0].set()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.composite is not None and window.image is not None
     viewer = window.document.graph.viewer_node()
     reference = evaluate_job(window.document.graph.copy(), window.image.pixels,
@@ -2269,3 +2269,72 @@ def test_graph_replacing_actions_advance_generation_and_clear_cache_or_invalidat
     np.testing.assert_allclose(window.composite, reference.images[viewer.id], atol=1e-5, rtol=0)
     assert cache_obj.stats().entries > 0
     assert cache_obj.stats().bytes <= cache_obj.stats().limit_bytes
+
+
+# --- WP8-1: leak-guard self-tests ------------------------------------------------------------------------------------
+def test_leak_guard_self_test_detects_active_timer_thread_pool_and_passes_clean_window(compositor_window):
+    """The guard catches a live debounce timer and an active pool thread, and cleanup stays idempotent."""
+    import threading
+
+    from PySide6.QtCore import QRunnable, QThreadPool
+
+    from tests.conftest import assert_compositor_clean, wait_until
+
+    window, _settings = compositor_window
+    assert_compositor_clean(window)                                      # freshly constructed: clean
+
+    window._timer.start(1000)                                            # a live debounce timer is caught
+    with pytest.raises(AssertionError, match="timer"):
+        assert_compositor_clean(window)
+    window._timer.stop()
+
+    release = threading.Event()                                          # an active pool thread is caught …
+
+    class _Hold(QRunnable):
+        def run(self):
+            release.wait(5.0)
+
+    original = window._worker_pool
+    pool = QThreadPool(window)
+    pool.setMaxThreadCount(1)
+    pool.start(_Hold())
+    wait_until(lambda: pool.activeThreadCount() > 0)
+    window._worker_pool = pool
+    with pytest.raises(AssertionError, match="thread"):
+        assert_compositor_clean(window)
+    release.set()
+    pool.waitForDone(5000)
+    window._worker_pool = original
+    assert_compositor_clean(window)                                      # … and the clean window passes again
+
+    window._cleanup_evaluation()                                         # the cleanup path (top-level close and
+    assert_compositor_clean(window)                                      # the parented hide both run it) …
+    window._cleanup_evaluation()                                         # … called twice stays clean and idempotent
+    assert_compositor_clean(window)
+    window.hide()
+    assert_compositor_clean(window)
+    # The parented-hide path itself is pinned by test_hide_parented_window_cleans_timers_workers_cache above,
+    # and the top-level close path by every compositor_window fixture teardown.
+
+
+def test_guard_fixture_applied_automatically_to_compositor_windows(compositor_window, compositor_leak_guard):
+    """The fixture registers every window it builds, and the guard watches the private pool, the timer and the close."""
+    from pathlib import Path
+
+    from PySide6.QtCore import QThreadPool
+
+    from tests.conftest import assert_compositor_clean
+
+    window, _settings = compositor_window
+    assert window in compositor_leak_guard.windows                       # the fixture registered it
+    source = Path("tests/conftest.py").read_text(encoding="utf-8")
+    assert "compositor_leak_guard.register(window)" in source
+    assert "compositor_leak_guard.assert_clean(window)" in source
+    assert "_worker_pool.activeThreadCount()" in source                  # the guard watches the pool and the timer …
+    assert "_timer.isActive()" in source
+    assert "globalInstance" in source                                    # … and rejects the shared global pool
+    assert window._worker_pool is not QThreadPool.globalInstance()       # the window owns a private pool
+    window.hide()
+    window._cleanup_evaluation()
+    compositor_leak_guard.assert_clean(window)                           # a simulated hide/cleanup passes the guard
+    assert_compositor_clean(window)

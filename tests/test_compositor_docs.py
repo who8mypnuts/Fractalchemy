@@ -499,3 +499,90 @@ def test_wp7_task_state_log_and_verification_command():
     for token in ("canvas has focus", "no window-level copy/paste/mute shortcuts", "platform",
                   "teardown", "thread", "timer"):
         assert token in lowered, f"TASK_STATE.md WP7 log is missing the {token!r} decision"
+
+
+# --- WP8-1: verification-fixture and guard audits ---------------------------------------------------------------------
+_WP8_COMMAND = ("QT_QPA_PLATFORM=offscreen pytest -q tests/test_compositor.py tests/test_compositor_typed.py "
+                "tests/test_compositor_window.py tests/test_compositor_domain.py tests/test_compositor_alpha.py "
+                "tests/test_compositor_colour.py tests/test_compositor_async.py tests/test_compositor_io.py "
+                "tests/test_compositor_effects.py tests/test_compositor_inspect.py tests/test_compositor_editor.py "
+                "tests/test_compositor_docs.py tests/test_final_render.py")
+
+
+def test_offscreen_setup_single_place_and_no_duplicate_fixtures():
+    """Offscreen setup lives only in conftest (before the first import) and no test module redefines qapp."""
+    # Obfuscated literals: this file is one of the scanned targets.
+    marker = 'os.environ.setdefault("QT_QPA_' + 'PLATFORM", "offscreen")'
+    qapp_def = "def " + "qapp("
+    conftest = _read("tests/conftest.py")
+    assert marker in conftest
+    assert conftest.index(marker) < conftest.index("from fractalchemy")    # offscreen before anything imports Qt
+    assert '@pytest.fixture(scope="session")\n' + qapp_def + "):" in conftest   # the session-scoped qapp is retained
+
+    targets = sorted((ROOT / "tests").glob("test_compositor*.py")) + [ROOT / "tests" / "test_final_render.py"]
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        assert marker.split(",")[0] not in text, f"{path.name} repeats the offscreen setup"
+        assert qapp_def not in text, f"{path.name} redefines the qapp fixture"
+
+
+def test_compositor_tests_use_deterministic_wait_seam_no_sleeps():
+    """No sleeps, qWait, wall-clock helpers or benchmark harnesses; every wait passes an explicit timeout."""
+    sleep_call = "time." + "sleep("
+    async_sleep = "asyncio." + "sleep("
+    qwait = "QTest." + "qWait"
+    evaluate_now = "_evaluate" + "_now"
+    timer_stop = "_timer.stop(); _eval" + "uate()"
+    benchmark_plugin = "pytest" + "-benchmark"
+    mark_benchmark = "@pytest.mark." + "benchmark"
+
+    targets = sorted((ROOT / "tests").glob("test_compositor*.py")) + [ROOT / "tests" / "test_final_render.py"]
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        for forbidden in (sleep_call, async_sleep, qwait, evaluate_now, timer_stop, benchmark_plugin, mark_benchmark):
+            assert forbidden not in text, f"{path.name} contains the forbidden {forbidden!r}"
+        for arg in re.findall(r"wait_for_evaluation\(([^)]*)\)", text):
+            stripped = arg.strip()
+            assert re.fullmatch(r"\d+(?:\.\d+)?", stripped), \
+                f"{path.name}: wait_for_evaluation was called with {arg!r}, not an explicit positive timeout"
+    assert not (ROOT / "benchmarks").exists()                           # no benchmark harness in the repository
+
+
+def test_no_new_pytest_markers_unregistered_or_documented():
+    """Every marker used by the compositor suites is registered in pytest.ini, and the docs carry the command."""
+    registered = {"skip", "skipif", "parametrize", "xfail", "filterwarnings"}
+    pytest_ini = _read("pytest.ini")
+    for line in pytest_ini.splitlines():
+        match = re.match(r"\s+([a-z_]+):", line)
+        if match:
+            registered.add(match.group(1))
+    assert {"quit_prompt", "slow"} <= registered                        # the pre-existing markers stay registered
+
+    used: set[str] = set()
+    targets = sorted((ROOT / "tests").glob("test_compositor*.py")) + [ROOT / "tests" / "test_final_render.py"]
+    for path in targets:
+        used |= set(re.findall(r"@pytest\.mark\.(\w+)", path.read_text(encoding="utf-8")))
+    assert used <= registered, f"unregistered markers: {sorted(used - registered)}"
+    for forbidden in ("compositor_slow", "compositor_gui", "benchmark"):
+        assert forbidden not in used and forbidden not in pytest_ini.lower()
+
+    docs = " ".join(_read("docs/compositor.md").split())
+    assert " ".join(_WP8_COMMAND.split()) in docs                       # the exact offscreen command is documented
+
+
+def test_stable_call_count_cache_reuse_lazy_switch_evidence():
+    """The WP5 call-count evidence tests carry no wall-clock timing of any kind."""
+    import ast
+
+    source = _read("tests/test_compositor_async.py")
+    tree = ast.parse(source)
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    forbidden = ["time." + "sleep(", "time.monotonic", "time.perf_counter", "QTest." + "qWait", "benchmark"]
+    for name in ("test_shared_upstream_computed_at_most_once_across_viewers",
+                 "test_cache_reuses_unaffected_branch_across_jobs",
+                 "test_lazy_switch_evaluates_only_selected_branch"):
+        node = functions.get(name)
+        assert node is not None, f"the {name!r} evidence test is missing"
+        body = ast.get_source_segment(source, node)
+        for token in forbidden:
+            assert token not in body, f"{name} uses the wall-clock token {token!r}"

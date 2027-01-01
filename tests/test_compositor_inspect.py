@@ -67,7 +67,7 @@ def test_selector_change_updates_canvas_preview_and_ldr_save_without_evaluation(
     """Changing the selector re-converts previews and display-referred saves from the stored raw arrays only."""
     window, _settings = compositor_window
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     raw = window.composite.copy()
     raw_composites = {viewer_id: image.copy() for viewer_id, image in window._composites.items()}
     calls = []
@@ -149,7 +149,7 @@ def test_transform_selection_persists_and_unknown_falls_back(qapp, tmp_path, com
     assert third.display_transform == "srgb"
     assert third.display_transform_combo.currentData() == "srgb"
     third.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert third.wait_for_evaluation()
+    assert third.wait_for_evaluation(5.0)
     target = tmp_path / "ldr.png"
     third._write(target, format_for_path("ldr.png"), SaveOptions(depth=16, transparent=True))
     np.testing.assert_allclose(read_png16(target), to_display_uint16(third.composite, "srgb"), atol=1)
@@ -175,7 +175,7 @@ def test_async_result_applied_with_current_transform(test_transform, compositor_
 
     window.set_display_transform(test_transform)          # selected while the job is still pending
     state.releases[0].set()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     result_raw = np.full((2, 2, 4), 0.0, dtype=np.float32)          # the marker result of the fake runner
     viewer = window.document.graph.viewer_node()
@@ -192,12 +192,12 @@ def test_transform_change_does_not_alter_graph_undo_or_graph_settings(test_trans
     """Transform changes touch neither the graph, its undo stack, nor the stored graph/preset keys."""
     window, settings = compositor_window
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     exposure = window.document.add_node("exposure", 160, 80, {"gain": 2.5})
     graph = window.document.graph
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert window.document.can_undo
     window.save_state()
     settings.sync()
@@ -779,7 +779,7 @@ def test_inspect_action_opens_viewer_with_source_and_active_output_raw(test_tran
     """The action shows a floating dialog whose A/B sides are the stored raw source and active composite."""
     window, _settings = compositor_window
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255), size=(6, 4)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     raw_source = window.image.pixels
     active = window.active_viewer()
     raw_output = window._composites[active.id].copy()
@@ -821,7 +821,7 @@ def test_inspect_updates_on_active_viewer_transform_result_source_change_and_und
     """Viewer switches, transform changes and source/undo updates all route from stored raw arrays, no jobs."""
     window, _settings = compositor_window
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255), size=(8, 8)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     graph = window.document.graph
     first_viewer = window.active_viewer()
     # a second Output of different dimensions, fed through a Resize (source-kind nodes conform to the source domain)
@@ -830,7 +830,7 @@ def test_inspect_updates_on_active_viewer_transform_result_source_change_and_und
     window.document.connect(graph.input_node().id, resizer.id)
     window.document.connect(resizer.id, second.id)
     window._active_viewer_id = None
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     raw_first = window._composites[first_viewer.id].copy()
     raw_second = window._composites[second.id].copy()
     assert raw_first.shape[:2] != raw_second.shape[:2]
@@ -860,24 +860,24 @@ def test_inspect_updates_on_active_viewer_transform_result_source_change_and_und
     exposure = window.document.add_node("exposure", 160, 300, {"gain": 2.5})
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, first_viewer.id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     np.testing.assert_array_equal(viewer._images["B"], window._composites[second.id])
 
     # undo and redo update B from the stored raw arrays
     window.document.begin_gesture()
     window.document.set_param(exposure.id, "gain", 1.5)
     window.document.end_gesture()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.undo_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     np.testing.assert_array_equal(viewer._images["B"], window._composites[second.id])
     window.redo_action.trigger()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     np.testing.assert_array_equal(viewer._images["B"], window._composites[second.id])
 
     # a source change updates A immediately and B after the evaluation
     window.open_with_path(_png8(tmp_path / "other.png", (64, 128, 128, 255), size=(5, 5)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     np.testing.assert_array_equal(viewer._images["A"], window.image.pixels)
     np.testing.assert_array_equal(viewer._images["B"], window._composites[window.active_viewer().id])
     # the job-free contract was pinned above: viewer switch and transform change recorded no calls/starts,
@@ -902,7 +902,7 @@ def test_inspect_empty_unwired_and_no_composite_states(compositor_window, tmp_pa
     viewer.set_pan(0, 0)
 
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert viewer.display_qimage("A") is not None
     assert viewer.display_qimage("B") is not None
 
@@ -921,7 +921,7 @@ def test_inspect_interactions_never_evaluate_start_timers_or_edit_graph(composit
 
     window, _settings = compositor_window
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.show_inspect_viewer()
     calls = _counting_runner(window)
     starts = _spy_timer_starts(window)
@@ -957,7 +957,7 @@ def test_inspect_interactions_never_evaluate_start_timers_or_edit_graph(composit
     graph = window.document.graph
     window.document.connect(graph.input_node().id, exposure.id)
     window.document.connect(exposure.id, graph.viewer_node().id)
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     assert calls                                          # the regular evaluation path still runs
 
 
@@ -982,7 +982,7 @@ def test_inspect_async_stale_result_not_applied_and_raw_arrays_stable(compositor
     state.cancels[0]()
     state.releases[0].set()
     state.releases[1].set()
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
 
     active = window.active_viewer()
     newest = window._composites[active.id]
@@ -1017,7 +1017,7 @@ def test_closing_or_hiding_compositor_cleans_inspect_child_and_no_orphans(qapp, 
     window.show()
     compositor_leak_guard.register(window)
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.show_inspect_viewer()
     assert window.inspect_dialog.isVisible()
 
@@ -1040,7 +1040,7 @@ def test_closing_or_hiding_compositor_cleans_inspect_child_and_no_orphans(qapp, 
     compositor_leak_guard.register(child)
     child.show()
     child.open_with_path(_png8(tmp_path / "source2.png", (100, 100, 100, 255)))
-    assert child.wait_for_evaluation()
+    assert child.wait_for_evaluation(5.0)
     child.show_inspect_viewer()
     assert child.inspect_dialog.isVisible()
     child.close()
@@ -1060,7 +1060,7 @@ def test_transform_change_updates_open_inspect_viewer_no_eval(test_transform, co
     """Changing the selector with the viewer open re-converts both sides from the stored raw arrays."""
     window, _settings = compositor_window
     window.open_with_path(_png8(tmp_path / "source.png", (128, 128, 128, 255)))
-    assert window.wait_for_evaluation()
+    assert window.wait_for_evaluation(5.0)
     window.show_inspect_viewer()
     viewer = window.inspect_viewer
     calls = _counting_runner(window)

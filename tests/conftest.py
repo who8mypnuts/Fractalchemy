@@ -225,11 +225,13 @@ def mouse_drag(widget, start, end, modifiers=None, steps: int = 4) -> None:
 # --- compositor window lifecycle helpers (WP5-5) -----------------------------------------------------------------
 def assert_compositor_clean(window) -> None:
     """Raise `AssertionError` when a compositor window still owns a timer, worker thread or pending job."""
-    from PySide6.QtCore import QThread
+    from PySide6.QtCore import QThread, QThreadPool
 
     offending = []
     if window._timer.isActive():
         offending.append("debounce timer is active")
+    if window._worker_pool is QThreadPool.globalInstance():
+        offending.append("worker pool is the global QThreadPool")
     if window._worker_pool.activeThreadCount() != 0:
         offending.append("worker pool has an active thread")
     for thread in window.findChildren(QThread):

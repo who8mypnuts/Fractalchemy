@@ -748,3 +748,12 @@ typed sockets and a broad node library (grading, filters, transforms, channels, 
 in. The save/display boundary is split: OpenEXR saves scene-linear float through `save_linear_image` (HDR preserved),
 LDR preview and saves go through the display-transform registry (initial *Standard sRGB*), and the renderer's own
 output remains display-referred and unchanged.
+
+## Verification
+
+The whole compositor suite runs offscreen and deterministically (no sleeps, no wall-clock waits; the fixture
+leak guard asserts every window leaves no timers or worker threads behind):
+
+```
+QT_QPA_PLATFORM=offscreen pytest -q tests/test_compositor.py tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_compositor_domain.py tests/test_compositor_alpha.py tests/test_compositor_colour.py tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py tests/test_compositor_inspect.py tests/test_compositor_editor.py tests/test_compositor_docs.py tests/test_final_render.py
+```
