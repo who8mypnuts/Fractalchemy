@@ -2654,3 +2654,40 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-7 is complete; WP7-8 (Save Selection as Effect) is next.
+
+* **WP7-8 — Save Selection as Effect using multi-selection** (impl `25eb9e1`) —
+  New window method `save_selection_as_effect()` (shared by the new `window.save_selection_effect_action` —
+  `"Save Selection as Effect…"`, Graph menu, no shortcut — and the matching canvas context-menu entry, both enabled
+  iff `canvas.selected_ids()` is nonempty and refreshed via `_refresh_actions` on every selection/document change).
+  Flow per the pinned contract: empty selection → status `"Select one or more nodes"` with no dialogs; the selection
+  is extracted and validated **before any dialog** with `extract_effect(graph, ids, name="effect")`, so protected
+  nodes, unknown ids, zero/multiple boundary links or disconnected selections warn once with the reason and mutate
+  nothing; the name prompt (`QInputDialog.getText`, title `"Effect name"`) trims and uses the result as fragment
+  `name`/`title` (cancel/whitespace is a silent no-op), the fragment is revalidated, the save path comes from
+  `QFileDialog.getSaveFileName` with `EFFECT_FILTER` (cancel silent), is normalised with `ensure_effect_extension`
+  and written by `save_effect_file` — OSError warns once, success reports a status starting `"Saved effect"` and
+  changes neither graph, selection, undo history, counter nor evaluation. Canvas adds the
+  `save_selection_effect_requested` signal; the WP6-6 no-save-selection assertion now expects the action in the
+  node menu, and the docs replace the "deferred to WP7-8" note with the shipped feature (the docs test pins the
+  new wording). Five pinned tests in `tests/test_compositor_editor.py`: availability/cancel/both-menus/
+  WP6-assertion update, multi-node save writing exactly one valid `.fxe.json` (virtual boundary I/O checked) plus
+  reapply-through-Import-Effect with inserted selection/one undo/redo/persistence, single-node save+apply, a
+  7-case invalid matrix (protected alone/mixed, isolated generator, two incoming, two outgoing, disconnected pair)
+  with the no-dialog/no-mutation proof, and the saved-file import flow with inserted-id selection and
+  undo-reverts-only-the-application. Canonical suite 748 passed / 6 skipped; ruff clean; tzero audit T-001/T-002
+  clean (563 modules).
+
+### Verification (WP7-8)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_editor.py -k "save"   # 11 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_editor.py tests/test_compositor_window.py::test_selected_link_accessor_select_link_and_context_menu_effect_actions  # 25 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py tests/test_compositor_editor.py
+# 748 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-8 is complete; WP7-9 (inspect viewer / display transform / editor conveniences docs) is next.
