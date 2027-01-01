@@ -1,5 +1,9 @@
 """Extract Apophysis plugin metadata (name, variables with type/min/max/default) from a plugin DLL."""
-import struct, re, sys, json, pathlib
+import struct
+import re
+import sys
+import json
+import pathlib
 
 class PE:
     def __init__(self, data):
@@ -71,7 +75,8 @@ def find_global_load(pe, frva, want_lea=False):
 
 def plausible_va(pe, va):
     try:
-        pe.va2off(va); return True
+        pe.va2off(va)
+        return True
     except Exception:
         return False
 
@@ -99,7 +104,8 @@ def extract(path):
     ex = pe.exports()
     res = {'arch': 'x64' if pe.is64 else 'x86', 'exports': sorted(ex)}
     if 'PluginVarGetName' not in ex:
-        res['error'] = 'not a plugin'; return res
+        res['error'] = 'not a plugin'
+        return res
     # name
     name = None
     for _, va, _ in find_global_load(pe, ex['PluginVarGetName']):
@@ -108,27 +114,37 @@ def extract(path):
                 p = pe.ptr(pe.va2off(va))
                 if plausible_va(pe, p):
                     s = pe.cstr(pe.va2off(p))
-                    if re.fullmatch(r'[A-Za-z0-9_]+', s): name = s; break
-            except Exception: pass
+                    if re.fullmatch(r'[A-Za-z0-9_]+', s):
+                        name = s
+                        break
+            except Exception:
+                pass
             try:
                 s = pe.cstr(pe.va2off(va))
-                if re.fullmatch(r'[A-Za-z0-9_]+', s) and name is None: name = s; break
-            except Exception: pass
+                if re.fullmatch(r'[A-Za-z0-9_]+', s) and name is None:
+                    name = s
+                    break
+            except Exception:
+                pass
     res['name'] = name
     # number of variables
     nvars = None
     for _, va, opc in find_global_load(pe, ex['PluginVarGetNrVariables']):
         if opc[:1] == b'\xb8' or opc[:2] == b'\xc7\x45':
-            nvars = va; break
+            nvars = va
+            break
         if plausible_va(pe, va):
             try:
-                nvars = pe.i32(pe.va2off(va)); break
-            except Exception: pass
+                nvars = pe.i32(pe.va2off(va))
+                break
+            except Exception:
+                pass
     if nvars is None:
         # maybe 'mov eax, imm' (b8) for x86 or x64 'mov eax, imm32' (b8)
         off = pe.rva2off(ex['PluginVarGetNrVariables'])
         m = re.search(rb'\xb8(....)', pe.d[off:off+40], re.S)
-        if m: nvars = struct.unpack('<I', m.group(1))[0]
+        if m:
+            nvars = struct.unpack('<I', m.group(1))[0]
     res['nvars'] = nvars
     # VarInfo
     vars_ = None
@@ -139,8 +155,10 @@ def extract(path):
                 try:
                     v = read_varinfo(pe, va, nvars)
                     if all(re.fullmatch(r'[A-Za-z0-9_]+', x['name']) for x in v):
-                        vars_ = v; break
-                except Exception: pass
+                        vars_ = v
+                        break
+                except Exception:
+                    pass
     res['vars'] = vars_
     return res
 

@@ -258,6 +258,27 @@ def test_editor_opens_from_the_main_window_and_follows_the_document(editor):
     assert ed.isVisible()
 
 
+def test_new_flame_starts_a_fractal_when_nothing_is_open(main_window_factory):
+    win = main_window_factory(cheap_renders=True)
+    assert win.document.flame is None
+    win.actionEditor.trigger()
+    ed = win.editor
+    assert ed.isVisible() and ed.actions.new_flame.isEnabled() and ed.actions.add.isEnabled()
+    ed.actions.new_flame.trigger()
+    assert win.document.flame is not None and len(win.document.flame.xforms) == 1
+    assert ed.context.selected == 0 and [entry.key for entry in ed.view.entries()] == [0]
+    assert ed.windowTitle() == "Transform Editor — untitled"
+    assert ed.actions.add.isEnabled() and not ed.actions.delete.isEnabled()
+
+
+def test_add_transform_starts_the_first_fractal_when_nothing_is_open(main_window_factory):
+    win = main_window_factory(cheap_renders=True)
+    win.actionEditor.trigger()
+    win.editor.actions.add.trigger()
+    assert win.document.flame is not None and len(win.document.flame.xforms) == 1
+    assert win.editor.context.selected == 0 and len(win.editor.view.entries()) == 1
+
+
 def test_mode_buttons_choose_which_affine_the_triangles_edit(editor):
     ed, doc = editor.editor, editor.document
     for mode in (MODE_PRE, MODE_POST, MODE_NORMAL):

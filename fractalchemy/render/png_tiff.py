@@ -16,6 +16,7 @@ import numpy as np
 from .. import config
 
 PARAMETERS_KEY = "flame"   # PNG tEXt keyword carrying the parameters
+GRAPH_KEY = "fractalchemy_graph"   # PNG tEXt keyword carrying the embedded compositor graph JSON
 
 
 def to_8bit(image: np.ndarray) -> np.ndarray:
@@ -23,11 +24,13 @@ def to_8bit(image: np.ndarray) -> np.ndarray:
     return ((image.astype(np.uint32) + 128) // 257).astype(np.uint8)
 
 
-def png_bytes(image: np.ndarray, alpha: bool, depth16: bool, parameters: str, parameters_key: str = PARAMETERS_KEY) -> bytes:
-    """Encode a (H, W, 4) uint16 array as PNG (RGB or RGBA, 8 or 16 bit) with an optional parameters text chunk.
+def png_bytes(image: np.ndarray, alpha: bool, depth16: bool, parameters: str, parameters_key: str = PARAMETERS_KEY,
+              graph_json: str = "") -> bytes:
+    """Encode a (H, W, 4) uint16 array as PNG (RGB or RGBA, 8 or 16 bit) with optional text chunks.
 
     Args:
         parameters_key: The tEXt keyword (`flame` for flames; Fragmentarium's `frAg` for fragment settings).
+        graph_json: Optional compositor graph JSON (stored under `fractalchemy_graph`).
     """
     height, width = image.shape[:2]
     pixels = image if alpha else image[..., :3]
@@ -37,6 +40,8 @@ def png_bytes(image: np.ndarray, alpha: bool, depth16: bool, parameters: str, pa
     if parameters:
         chunks.append(_chunk(b"tEXt", parameters_key.encode("latin-1") + b"\0" + parameters.encode("latin-1", "replace")))
         chunks.append(_chunk(b"tEXt", b"Software\0" + f"{config.APP_NAME} {config.APP_VERSION}".encode("latin-1")))
+    if graph_json:
+        chunks.append(_chunk(b"tEXt", GRAPH_KEY.encode("ascii") + b"\0" + graph_json.encode("latin-1", "replace")))
     compressor = zlib.compressobj(6)
     data = bytearray()
     step = max(1, (1 << 24) // max(1, raw.shape[1]))   # compress in ~16 MB slabs
@@ -52,9 +57,10 @@ def _chunk(kind: bytes, body: bytes) -> bytes:
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
 
 
-def write_png(path: Path, image: np.ndarray, alpha: bool, depth16: bool, parameters: str, parameters_key: str = PARAMETERS_KEY) -> None:
+def write_png(path: Path, image: np.ndarray, alpha: bool, depth16: bool, parameters: str,
+              parameters_key: str = PARAMETERS_KEY, graph_json: str = "") -> None:
     """Write `png_bytes(...)` to `path`."""
-    path.write_bytes(png_bytes(image, alpha, depth16, parameters, parameters_key))
+    path.write_bytes(png_bytes(image, alpha, depth16, parameters, parameters_key, graph_json))
 
 
 def write_tiff16(path: Path, image: np.ndarray, alpha: bool, parameters: str) -> None:
@@ -111,4 +117,4 @@ def _even(n: int) -> int:
     return n + (n % 2)
 
 
-__all__ = ["PARAMETERS_KEY", "to_8bit", "png_bytes", "write_png", "write_tiff16"]
+__all__ = ["PARAMETERS_KEY", "GRAPH_KEY", "to_8bit", "png_bytes", "write_png", "write_tiff16"]

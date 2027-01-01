@@ -155,30 +155,29 @@ class OffspringState(StrEnum):
     FAILED = "failed"
 
 
-O = OffspringState
 _ANY_OFFSPRING = tuple(OffspringState)
 OFFSPRING = MachineSpec(
-    "Mutate & Breed offspring", OffspringState, O.STALE,
+    "Mutate & Breed offspring", OffspringState, OffspringState.STALE,
     {
-        **{(s, "generate"): O.GENERATING for s in _ANY_OFFSPRING},
-        **{(s, "no_fractal"): O.EMPTY for s in _ANY_OFFSPRING},
-        **{(s, "no_second_parent"): O.NEEDS_PARENT for s in _ANY_OFFSPRING},
-        **{(s, "no_script"): O.NEEDS_SCRIPT for s in _ANY_OFFSPRING},
-        **{(s, "changed"): O.STALE for s in _ANY_OFFSPRING},
-        (O.GENERATING, "made"): O.READY,
-        (O.GENERATING, "failed"): O.FAILED,
-        (O.STALE, "made"): O.STALE,
-        (O.STALE, "failed"): O.STALE,
+        **{(s, "generate"): OffspringState.GENERATING for s in _ANY_OFFSPRING},
+        **{(s, "no_fractal"): OffspringState.EMPTY for s in _ANY_OFFSPRING},
+        **{(s, "no_second_parent"): OffspringState.NEEDS_PARENT for s in _ANY_OFFSPRING},
+        **{(s, "no_script"): OffspringState.NEEDS_SCRIPT for s in _ANY_OFFSPRING},
+        **{(s, "changed"): OffspringState.STALE for s in _ANY_OFFSPRING},
+        (OffspringState.GENERATING, "made"): OffspringState.READY,
+        (OffspringState.GENERATING, "failed"): OffspringState.FAILED,
+        (OffspringState.STALE, "made"): OffspringState.STALE,
+        (OffspringState.STALE, "failed"): OffspringState.STALE,
     },
     meanings={
-        O.STALE: "the parent or the options changed: new offspring are made once the edits pause (or when the window "
+        OffspringState.STALE: "the parent or the options changed: new offspring are made once the edits pause (or when the window "
                  "is shown); results still arriving for the old parent are shown meanwhile",
-        O.EMPTY: "the main window shows no fractal: there is nothing to mutate",
-        O.NEEDS_PARENT: "the Breed tab is showing and there is no second parent (B) yet",
-        O.NEEDS_SCRIPT: "the Explore script tab is showing and the Script Editor has no live script with parameters",
-        O.GENERATING: "offspring are being made on the thread pool",
-        O.READY: "eight offspring are shown: click one (or press its number) to make it the fractal",
-        O.FAILED: "making offspring raised an error (shown across the grid)",
+        OffspringState.EMPTY: "the main window shows no fractal: there is nothing to mutate",
+        OffspringState.NEEDS_PARENT: "the Breed tab is showing and there is no second parent (B) yet",
+        OffspringState.NEEDS_SCRIPT: "the Explore script tab is showing and the Script Editor has no live script with parameters",
+        OffspringState.GENERATING: "offspring are being made on the thread pool",
+        OffspringState.READY: "eight offspring are shown: click one (or press its number) to make it the fractal",
+        OffspringState.FAILED: "making offspring raised an error (shown across the grid)",
     },
     owner="ui/mutation_window.py: MutationWindow",
     doc="What the grid shows. Every regeneration decides between *empty*, *needs_parent* / *needs_script* and *generating*; a change "

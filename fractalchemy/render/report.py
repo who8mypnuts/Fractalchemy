@@ -545,7 +545,7 @@ def _variations_section(flame: Flame) -> Section:
         kind = "pre_blur" if name == "pre_blur" else ("random" if var and var.random else ("affine-dependent" if var and var.uses_affine else "plain"))
         params = sorted(var.params) if var else []
         table.rows.append({
-            "name": name, "transforms": len(uses), "transform_list": (" ".join(l for l, _ in uses), ", ".join(l for l, _ in uses)),
+            "name": name, "transforms": len(uses), "transform_list": (" ".join(label for label, _ in uses), ", ".join(label for label, _ in uses)),
             "total_weight": (round(sum(weights), 6), f"{sum(weights):g}"), "mean_weight": (round(sum(weights) / len(weights), 6), f"{sum(weights) / len(weights):g}"),
             "min_weight": (round(min(weights), 6), f"{min(weights):g}"), "max_weight": (round(max(weights), 6), f"{max(weights):g}"),
             "parameters": (" ".join(params), ", ".join(params) or "—"), "kind": kind,

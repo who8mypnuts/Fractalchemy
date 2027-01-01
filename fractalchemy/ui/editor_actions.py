@@ -29,7 +29,8 @@ class EditorActions:
             return make_action(w, text, icon, slot, shortcut, tip, checkable)
 
         self.new_flame = act("New flame", "erase", ops.new_flame, None,
-                             "Erase the fractal: one linear transform on the reference triangle, camera reset (palette and colouring kept)")
+                             "Start over from scratch: one linear transform on the reference triangle, camera reset "
+                             "(palette and colouring kept)")
         self.add = act("Add transform", "add-transform", ops.add, "Ctrl+N", "Add a new transform (the reference triangle, linear)")
         self.duplicate = act("Duplicate transform", "duplicate-transform", ops.duplicate, "Ctrl+D", "Duplicate the selected transform")
         self.delete = act("Delete transform", "delete-transform", ops.delete, "Ctrl+Delete", "Remove the selected transform")
@@ -88,7 +89,7 @@ class EditorActions:
     @property
     def flame_dependent(self) -> tuple:
         """Actions that need a loaded fractal."""
-        return (self.new_flame, self.add, self.duplicate, self.delete, self.link, self.final, self.copy, self.paste, self.rot_ccw,
+        return (self.duplicate, self.delete, self.link, self.final, self.copy, self.paste, self.rot_ccw,
                 self.rot_cw, self.flip_h, self.flip_v, self.reset_triangle, self.reset_all)
 
     def install(self, window) -> QToolBar:

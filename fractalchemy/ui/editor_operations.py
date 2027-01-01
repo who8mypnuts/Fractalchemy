@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from ..fractal import triangles as T
 from ..fractal import xform_ops
+from ..fractal.defaults import blank_flame
 from ..fractal.scene import Affine, identity_affine
 from ..fractal.triangles import CORNER_O, CORNER_X, CORNER_Y, Triangle
 from .editor_context import FINAL_KEY, MODE_NORMAL, EditorContext
@@ -234,7 +235,10 @@ class TransformOperations:
 
     # --- whole transforms ---------------------------------------------------------------------------------------
     def add(self) -> None:
-        """Append a new transform and select it."""
+        """Append a new transform and select it; with nothing open, start the default blank flame."""
+        if self.document.flame is None:
+            self.document.replace(blank_flame())
+            return
         self._select_result(self.document.add_xform())
 
     def duplicate(self) -> None:
@@ -279,10 +283,14 @@ class TransformOperations:
         self.document.replace_flame_parameters(new, "reset-all")
 
     def new_flame(self) -> bool:
-        """Apophysis's *New flame*: one linear transform, camera reset; palette, colouring and size kept (undoable)."""
+        """Apophysis's *New flame*: one linear transform, camera reset; palette, colouring and size kept (undoable).
+
+        With no fractal open, start the default untitled flame instead.
+        """
         flame = self.document.flame
         if flame is None:
-            return False
+            self.document.replace(blank_flame())
+            return True
         new = flame.copy()
         new.xforms = [xform_ops.new_xform()]
         new.final = None

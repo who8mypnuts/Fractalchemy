@@ -53,6 +53,29 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.fixture
+def test_transform():
+    """A test-only display transform registered under the public registry seam and removed afterwards."""
+    import numpy as np
+
+    from fractalchemy.compositor.colour import register_display_transform, unregister_display_transform
+
+    def invert(linear: np.ndarray) -> np.ndarray:
+        linear = np.asarray(linear, dtype=np.float32)
+        out = np.empty(linear.shape, dtype=np.float32)
+        out[..., :3] = 1.0 - np.clip(linear[..., :3], 0.0, 1.0)
+        if linear.shape[-1] > 3:
+            out[..., 3] = np.clip(linear[..., 3], 0.0, 1.0)
+        return out
+
+    transform_id = "test-invert"
+    register_display_transform(transform_id, "Test Invert", invert)
+    try:
+        yield transform_id
+    finally:
+        unregister_display_transform(transform_id)
+
+
 @pytest.fixture(autouse=True)
 def _reset_keyboard_modifiers():
     """Synthetic key events sent with `QApplication.sendEvent` leave their modifiers in `QApplication.keyboardModifiers()`
@@ -197,3 +220,75 @@ def mouse_drag(widget, start, end, modifiers=None, steps: int = 4) -> None:
     for i in range(1, steps + 1):
         mouse_move(widget, start + (end - start) * (i / steps), button, modifiers)
     mouse_release(widget, end, button, modifiers)
+
+
+# --- compositor window lifecycle helpers (WP5-5) -----------------------------------------------------------------
+def assert_compositor_clean(window) -> None:
+    """Raise `AssertionError` when a compositor window still owns a timer, worker thread or pending job."""
+    from PySide6.QtCore import QThread, QThreadPool
+
+    offending = []
+    if window._timer.isActive():
+        offending.append("debounce timer is active")
+    if window._worker_pool is QThreadPool.globalInstance():
+        offending.append("worker pool is the global QThreadPool")
+    if window._worker_pool.activeThreadCount() != 0:
+        offending.append("worker pool has an active thread")
+    for thread in window.findChildren(QThread):
+        if thread.isRunning():
+            offending.append(f"child QThread {thread} is running")
+    if offending:
+        raise AssertionError("compositor window is not clean: " + "; ".join(offending))
+
+
+class CompositorLeakGuard:
+    """Track compositor windows and assert none leaves timers or worker threads behind."""
+
+    def __init__(self):
+        self.windows = []
+
+    def register(self, window) -> None:
+        self.windows.append(window)
+
+    def assert_clean(self, window) -> None:
+        assert_compositor_clean(window)
+
+    def assert_all_clean(self) -> None:
+        from shiboken6 import isValid
+
+        for window in self.windows:
+            if isValid(window):
+                self.assert_clean(window)
+
+
+@pytest.fixture
+def compositor_leak_guard(qapp):
+    """Yield a leak guard and close/assert every compositor window registered with it."""
+    from shiboken6 import isValid
+
+    guard = CompositorLeakGuard()
+    yield guard
+    for window in guard.windows:
+        if not isValid(window):
+            continue
+        window.hide()
+        window.close()
+    guard.assert_all_clean()
+
+
+@pytest.fixture
+def compositor_window(qapp, tmp_path, compositor_leak_guard):
+    """A visible compositor window with private settings, registered with the leak guard."""
+    from PySide6.QtCore import QSettings
+
+    from fractalchemy.ui.compositor import CompositorWindow
+
+    settings = QSettings(str(tmp_path / "compositor.ini"), QSettings.Format.IniFormat)
+    window = CompositorWindow(settings=settings)
+    window.show()
+    qapp.processEvents()
+    compositor_leak_guard.register(window)
+    yield window, settings
+    window.hide()
+    window.close()
+    compositor_leak_guard.assert_clean(window)

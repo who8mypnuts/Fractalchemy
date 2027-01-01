@@ -8,10 +8,16 @@ from PySide6.QtGui import QColor, QImage, QPixmap
 
 
 def rgba_to_qimage(rgba: np.ndarray) -> QImage:
-    """An independent QImage from an (H, W, 4) uint8 RGBA array (the array may be released afterwards)."""
+    """An independent QImage from an (H, W, 4) uint8 RGBA array (the array may be released afterwards).
+
+    An empty array returns a null QImage, which painters and viewers already treat as "no image".
+    Non-contiguous views (transposes, slices) are materialised before QImage reads the buffer.
+    """
     if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.dtype != np.uint8:
         raise ValueError(f"expected an (H, W, 4) uint8 array, got {rgba.shape} {rgba.dtype}")
     height, width = rgba.shape[:2]
+    if height == 0 or width == 0:
+        return QImage()
     data = np.ascontiguousarray(rgba)
     return QImage(data.data, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
 

@@ -20,7 +20,7 @@ from typing import Callable
 
 import numpy as np
 from PySide6.QtCore import QObject, QSettings, QStandardPaths, QThread, Signal
-from PySide6.QtWidgets import QCheckBox, QFormLayout, QGroupBox, QLabel, QMessageBox, QSpinBox, QWidget
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QGroupBox, QLabel, QMessageBox, QPushButton, QSpinBox, QWidget
 
 from ...fractal.scene import Flame
 from ...render.control import RenderControl
@@ -311,6 +311,9 @@ class SolidRenderWindow(JobWindowBase):
         self._preview_size = preview_size
         self.job: SolidRenderJob | None = None
         self.last_outcome: SolidOutcome | None = None
+        self.compositor_button = QPushButton("Compositor", self)
+        self.compositor_button.setEnabled(False)
+        self.compositor_button.clicked.connect(self._open_compositor)
         self.size_panel = SizePanel(self)
         self.quality_panel = SolidQualityPanel(self)
         self.output_panel = OutputPanel(self)
@@ -325,6 +328,7 @@ class SolidRenderWindow(JobWindowBase):
         self.size_panel.size_changed.connect(self._on_options_changed)
         self.quality_panel.changed.connect(self._on_options_changed)
         self.output_panel.changed.connect(self._on_options_changed)
+        document.scene_replaced.connect(self._clear_outcome)
         for signal in (document.scene_replaced, document.scene_restored, document.fractal_changed):
             signal.connect(self._on_scene_changed)
         self._on_scene_changed()
@@ -334,6 +338,35 @@ class SolidRenderWindow(JobWindowBase):
 
     def _option_panels(self) -> list[QWidget]:
         return [self.size_panel, self.quality_panel, self.output_panel]
+
+    def _extra_buttons(self) -> list[QPushButton]:
+        return [self.compositor_button]
+
+    def _refresh_extra_controls(self) -> None:
+        available = self._compositor_available()
+        self.compositor_button.setEnabled(available)
+        if self.job is not None or self.rendering:
+            self.compositor_button.setToolTip("Available once the render has finished")
+        elif self.last_outcome is None or self.last_outcome.path is None:
+            self.compositor_button.setToolTip("Available after a render writes its image to disk")
+        elif not Path(self.last_outcome.path).exists():
+            self.compositor_button.setToolTip("The rendered file is no longer on disk")
+        else:
+            self.compositor_button.setToolTip(f"Composite {Path(self.last_outcome.path).name}")
+
+    def _compositor_available(self) -> bool:
+        """Whether the finished 3D render left a file for the compositor to read from disk."""
+        outcome = self.last_outcome
+        return (self.compositor_window() is not None and outcome is not None and outcome.path is not None
+                and Path(outcome.path).exists() and self.job is None and not self.rendering)
+
+    def _open_compositor(self) -> None:
+        """Open the compositor with the saved 3D image (it re-reads the file from disk)."""
+        if not self._compositor_available():
+            return
+        compositor = self.compositor_window()
+        compositor.open_with_path(self.last_outcome.path)
+        compositor.bring_to_front()
 
     # --- settings -----------------------------------------------------------------------------------------------
     def _load(self) -> None:
@@ -378,6 +411,11 @@ class SolidRenderWindow(JobWindowBase):
         return scene
 
     # --- document -----------------------------------------------------------------------------------------------
+    def _clear_outcome(self) -> None:
+        """A different scene was loaded: the finished render no longer belongs to it."""
+        self.last_outcome = None
+        self._refresh_extra_controls()
+
     def _on_scene_changed(self) -> None:
         flame = self.document.flame
         self.setWindowTitle(f"{WINDOW_TITLE} — {flame.name}" if flame else WINDOW_TITLE)
@@ -385,6 +423,7 @@ class SolidRenderWindow(JobWindowBase):
             width, height = self._preview_size() if self._preview_size is not None else (flame.camera.width, flame.camera.height)
             self.size_panel.set_preview_size(max(1, width), max(1, height))
             self.output_panel.set_path(self._default_path(flame.name))
+        self._refresh_extra_controls()
         self._on_options_changed()
 
     def _default_path(self, name: str) -> str:
@@ -450,6 +489,7 @@ class SolidRenderWindow(JobWindowBase):
         self.last_outcome = outcome
         self._showing_result = True
         self.progress_panel.show_outcome(outcome)
+        self._refresh_extra_controls()
 
 
 __all__ = ["SolidRenderWindow", "SolidRenderJob", "SolidRenderOptions", "SolidOutcome", "SolidQualityPanel"]

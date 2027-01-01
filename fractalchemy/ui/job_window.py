@@ -85,7 +85,7 @@ class JobWindowBase(QMainWindow):
         splitter.setSizes([options_width, max(300, size[0] - options_width)])
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        for button in (self.start_button, self.pause_button, self.stop_button, self.close_button):
+        for button in (self.start_button, self.pause_button, self.stop_button, *self._extra_buttons(), self.close_button):
             buttons.addWidget(button)
         central = QWidget(self)
         layout = QVBoxLayout(central)
@@ -93,6 +93,24 @@ class JobWindowBase(QMainWindow):
         layout.addLayout(buttons)
         self.setCentralWidget(central)
         self.resize(*size)
+
+    def _extra_buttons(self) -> list[QPushButton]:
+        """Buttons inserted before *Close* (render windows add Compositor here; default: none)."""
+        return []
+
+    def _refresh_extra_controls(self) -> None:
+        """Update the extra buttons for the job's state (see `_extra_buttons`)."""
+        return None
+
+    def compositor_window(self):
+        """The application's Compositor, found through the parent chain (None when there is none)."""
+        widget = self.parent()
+        while widget is not None:
+            found = getattr(widget, "compositor", None)
+            if found is not None:
+                return found
+            widget = widget.parent()
+        return None
 
     def _option_widgets(self) -> list[QWidget]:
         """The option panels and labels, top to bottom (panels are disabled while a job runs)."""
@@ -176,6 +194,7 @@ class JobWindowBase(QMainWindow):
         self.pause_button.setEnabled(self.machine.can("resume") or (self.machine.can("pause") and self._can_pause_now()))
         self.pause_button.setText("Resume" if self.machine.state == JobState.PAUSED else "Pause")
         self.stop_button.setEnabled(self.machine.can("stop"))
+        self._refresh_extra_controls()
 
     def _show_state_note(self) -> None:
         """*(paused)* / *(stopping)* after the progress panel's phase line."""

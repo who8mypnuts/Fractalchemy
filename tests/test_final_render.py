@@ -1,13 +1,16 @@
 """Final renderer: filters, density estimation, settings / tiling, samplers, the engine, output formats, the Qt job."""
 
+import inspect
 import struct
-import time
 import zlib
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
+from fractalchemy.compositor.images import load_image
 from fractalchemy.fractal import Flame, XForm
 from fractalchemy.fractal.scene import Coloring
 from fractalchemy.render import filters
@@ -17,12 +20,15 @@ from fractalchemy.render.final_engine import PHASE_CANCELLED, PHASE_DONE, FinalR
 from fractalchemy.render.final_service import FinalRenderJob
 from fractalchemy.render.final_settings import FinalRenderSettings, plan_tiles
 from fractalchemy.render.gpu_engine import gpu_available
-from fractalchemy.render.output import (FORMATS, SaveOptions, format_for_path, output_format, read_embedded_parameters,
-                                        save_image, size_problem, with_extension)
+from fractalchemy.render.exr import read_exr_attributes
+from fractalchemy.render.output import (FORMATS, SaveOptions, format_for_path, output_format,
+                                        read_embedded_graph_json, read_embedded_parameters, save_image,
+                                        save_linear_image, size_problem, with_extension)
 from fractalchemy.render.report import Report, Section, Table, build_report, machine_text, render_report, report_extension, to_text
 from fractalchemy.render.control import RenderControl
 from fractalchemy.render.settings import RenderSettings
 from fractalchemy.render.tonemap import ToneParams, finish, log_scale, tonemap
+from fractalchemy.solid.hdri import read_exr_planes
 from tests.conftest import spin, wait_until
 from tests.test_render import sierpinski, synthetic_histogram
 
@@ -220,6 +226,138 @@ def test_exr_is_linear_premultiplied_and_carries_metadata(tmp_path):
     assert OpenEXR.File(str(half), separate_channels=True).channels()["R"].pixels.dtype == np.float16
 
 
+def test_save_linear_image_exr32_preserves_hdr_and_precision(tmp_path):
+    red = np.array([0.0, 0.1, 1.0, 4.5, 100.0, -0.25], dtype=np.float32)
+    image = np.empty((3, 4, 4), dtype=np.float32)
+    image[..., 0] = np.tile(red, 2).reshape(3, 4)
+    image[..., 1] = np.float32(0.1234567)
+    image[..., 2] = np.float32(0.0001)
+    image[..., 3] = 1.0
+    path = tmp_path / "linear.exr"
+    options = SaveOptions(depth=32, transparent=False, parameters="<flame name='e'/>",
+                          parameters_key="compositor", attributes={"custom": "v"})
+    save_linear_image(image, path, output_format("exr"), options)
+
+    planes = read_exr_planes(path)
+    assert set(planes) == {"R", "G", "B"}
+    np.testing.assert_allclose(planes["R"], image[..., 0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(planes["G"], image[..., 1], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(planes["B"], image[..., 2], rtol=1e-6, atol=1e-6)
+
+    attrs = read_exr_attributes(path)
+    assert attrs["fractalchemy:colorspace"] == "linear Rec.709 / sRGB primaries; scene-linear float values"
+    assert "display values linearised" not in attrs["fractalchemy:colorspace"]
+    assert "none" in attrs["fractalchemy:alpha"] and "opaque" in attrs["fractalchemy:alpha"]
+    assert attrs["writer"].startswith("Fractalchemy")
+    assert attrs["custom"] == "v"
+    assert read_embedded_parameters(path, "compositor") == "<flame name='e'/>"
+
+    loaded = load_image(path)
+    assert loaded.linear and np.all(loaded.pixels[..., 3] == 1.0)
+    np.testing.assert_allclose(loaded.pixels[..., :3], image[..., :3], rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("depth,expected_dtype", [(16, np.float16), (32, np.float32), (8, np.float32), (None, np.float32)])
+def test_save_linear_image_exr_depth_mapping(tmp_path, depth, expected_dtype):
+    image = np.zeros((1, 2, 4), dtype=np.float32)
+    image[0, 0] = [1.0 + 3e-4, 1.0 + 3e-4, 1.0 + 3e-4, 1.0]
+    image[0, 1] = [2.5, 2.5, 2.5, 1.0]
+    path = tmp_path / "depth.exr"
+    save_linear_image(image, path, output_format("exr"), replace(SaveOptions(), depth=depth))
+
+    pytest.importorskip("OpenEXR")
+    import OpenEXR
+    channels = OpenEXR.File(str(path), separate_channels=True).channels()
+    assert channels["R"].pixels.dtype == expected_dtype
+    planes = read_exr_planes(path)
+    if expected_dtype == np.float16:
+        np.testing.assert_allclose(planes["R"][:, 0], [1.0 + 3e-4, 2.5], rtol=2e-3, atol=2e-3)
+    else:
+        np.testing.assert_allclose(planes["R"][:, 0], [1.0 + 3e-4, 2.5], rtol=1e-6, atol=1e-6)
+    assert planes["R"][0, 1] == pytest.approx(2.5, abs=1e-6)
+
+
+def test_save_linear_image_exr_alpha_premultiplied_and_reloads_straight(tmp_path):
+    image = np.zeros((2, 2, 4), dtype=np.float32)
+    image[..., 0] = 0.8
+    image[..., 1] = 0.4
+    image[..., 2] = 0.2
+    image[..., 3] = 0.5
+    image[0, 0, :3] = 5.0
+    image[0, 0, 3] = 0.0
+    path = tmp_path / "alpha.exr"
+    save_linear_image(image, path, output_format("exr"), SaveOptions(depth=32, transparent=True))
+
+    planes = read_exr_planes(path)
+    np.testing.assert_allclose(planes["R"][1, 1], 0.4, atol=1e-6)
+    np.testing.assert_allclose(planes["G"][1, 1], 0.2, atol=1e-6)
+    np.testing.assert_allclose(planes["B"][1, 1], 0.1, atol=1e-6)
+    assert planes["A"][1, 1] == pytest.approx(0.5, abs=1e-6)
+    assert planes["R"][0, 0] == 0.0 and planes["A"][0, 0] == 0.0
+    attrs = read_exr_attributes(path)
+    assert "associated" in attrs["fractalchemy:alpha"] and "premultiplied" in attrs["fractalchemy:alpha"]
+
+    loaded = load_image(path)
+    assert loaded.linear and loaded.alpha == "associated"
+    assert any("unpremultiplied" in note for note in loaded.notes)
+    np.testing.assert_allclose(loaded.pixels[1, 1, :3], [0.8, 0.4, 0.2], atol=1e-6)
+    assert loaded.pixels[1, 1, 3] == pytest.approx(0.5, abs=1e-6)
+    assert np.all(loaded.pixels[0, 0, :3] == 0.0) and loaded.pixels[0, 0, 3] == 0.0
+    assert np.all(np.isfinite(loaded.pixels))
+
+
+def test_save_linear_image_forwards_graph_json_and_legacy_metadata(tmp_path):
+    base = SaveOptions()
+    options = replace(base, graph_json='{"version":3}', parameters="recipe text", parameters_key="compositor",
+                      attributes={"custom": "v"})
+    assert replace(base, graph_json="{}").parameters_key == "flame"
+    path = tmp_path / "graph.exr"
+    save_linear_image(np.zeros((2, 2, 4), dtype=np.float32), path, output_format("exr"), options)
+    attrs = read_exr_attributes(path)
+    assert attrs["fractalchemy:graph"] == '{"version":3}'
+    assert attrs["compositor"] == "recipe text"
+    assert attrs["custom"] == "v"
+    assert read_embedded_parameters(path, "compositor") == "recipe text"
+
+
+def test_save_linear_image_rejects_non_exr_with_clear_error(tmp_path):
+    image = np.zeros((2, 2, 4), dtype=np.float32)
+    for fmt in FORMATS:
+        if fmt.key == "exr" or not fmt.available:
+            continue
+        path = tmp_path / f"out{fmt.extension}"
+        with pytest.raises(ValueError, match="display"):
+            save_linear_image(image, path, fmt, SaveOptions())
+        assert not path.exists()
+
+
+def test_save_image_defaults_and_exr_behaviour_unchanged(tmp_path):
+    options = SaveOptions()
+    assert options.depth == 8 and options.transparent is False and options.quality == 95
+    assert options.lossless is False and options.parameters == "" and options.attributes == {}
+    assert options.parameters_key == "flame" and options.graph_json == ""
+    assert list(inspect.signature(save_image).parameters) == ["image", "path", "fmt", "options"]
+
+    image = np.zeros((2, 2, 4), dtype=np.uint16)
+    image[..., 0] = 65535
+    image[..., 1] = 32768
+    image[..., 3] = 32768
+    path = tmp_path / "display.exr"
+    save_image(image, path, output_format("exr"),
+               SaveOptions(depth=32, transparent=True, parameters="<flame name='e'/>",
+                           attributes={"fractalchemy:samples": "123", "comments": "hi"}))
+    attrs = read_exr_attributes(path)
+    assert "display values linearised" in attrs["fractalchemy:colorspace"]
+    assert "premultiplied" in attrs["fractalchemy:alpha"]
+    alpha = 32768 / 65535
+    from fractalchemy.render.exr import srgb_to_linear
+    planes = read_exr_planes(path)
+    assert planes["R"][0, 0] == pytest.approx(alpha, abs=1e-6)
+    assert planes["G"][0, 0] == pytest.approx(float(srgb_to_linear(np.float32(32768 / 65535))) * alpha, abs=1e-6)
+    assert read_embedded_parameters(path) == "<flame name='e'/>"
+    assert attrs["fractalchemy:samples"] == "123" and attrs["comments"] == "hi"
+
+
 def test_format_helpers_and_limits(tmp_path):
     assert format_for_path("a/b.JPG").key == "jpeg" and format_for_path("x.txt") is None
     assert with_extension("/p/name.jpg", output_format("png")) == "/p/name.png"
@@ -332,11 +470,17 @@ def test_final_render_can_be_cancelled_and_keeps_the_finished_part():
     assert not result2.complete and result2.image[..., :3].max() == 0
 
 
-def test_render_control_tracks_pauses():
+def test_render_control_tracks_pauses(monkeypatch):
+    from types import SimpleNamespace
+
+    import fractalchemy.render.control as control_module
+
+    clock = SimpleNamespace(value=1000.0)              # a fake clock: pause tracking is exact, no sleeps
+    monkeypatch.setattr(control_module, "time", SimpleNamespace(perf_counter=lambda: clock.value))
     control = RenderControl()
     control.pause()
     assert control.paused
-    time.sleep(0.12)
+    clock.value += 0.12
     control.resume()
     assert not control.paused and 0.1 <= control.paused_seconds < 1.0
     control.cancel()
@@ -456,3 +600,204 @@ def test_render_job_reports_setup_failures(qapp, tmp_path):
     wait_until(lambda: job.isFinished(), timeout_ms=20000)
     spin(50)
     assert failures and "positive weight" in failures[0]
+
+
+# --- WP6-2: embedded graph JSON metadata ----------------------------------------------------------
+def _wp62_graph():
+    from fractalchemy.compositor import CompositorGraph
+    graph = CompositorGraph()
+    graph.title = "Café 東京 🎨"
+    graph.add_node("input", 40.0, 100.0)
+    read = graph.add_node("read_image", 180.5, 60.25, {"path": "Café 東京 🎨.png"})
+    read.title_override = "Café 東京 🎨 source"
+    exposure = graph.add_node("exposure", 320.5, 120.75, {"gain": 2.25})
+    exposure.title_override = "Unicode grade"
+    exposure.muted = True
+    viewer = graph.add_node("viewer", 480.0, 100.0)
+    graph.connect(read.id, exposure.id, "output", "input")
+    graph.connect(exposure.id, viewer.id, "output", "input")
+    graph._counter = 17
+    return graph
+
+
+def _wp62_json(graph) -> str:
+    import json
+    return json.dumps(graph.to_dict(), sort_keys=True, ensure_ascii=True)
+
+
+def test_save_options_graph_json_default_forwarding_replace(tmp_path):
+    from fractalchemy.compositor.io import read_embedded_graph
+    from fractalchemy.render.png_tiff import GRAPH_KEY, png_bytes, write_png
+
+    base = SaveOptions()
+    assert base.graph_json == ""
+    options = replace(base, depth=32, transparent=True, quality=42, lossless=True,
+                      parameters="recipe text", attributes={"custom": "v"},
+                      parameters_key="compositor", graph_json='{"version":3}')
+    assert options.depth == 32 and options.transparent is True and options.quality == 42
+    assert options.lossless is True and options.parameters == "recipe text"
+    assert options.attributes == {"custom": "v"} and options.parameters_key == "compositor"
+    assert options.graph_json == '{"version":3}'
+
+    graph = _wp62_graph()
+    graph_json = _wp62_json(graph)
+    image16 = np.zeros((2, 3, 4), dtype=np.uint16)
+    png_path = tmp_path / "forward.png"
+    save_image(image16, png_path, output_format("png"),
+               SaveOptions(depth=16, parameters="recipe text", parameters_key="compositor", graph_json=graph_json))
+    assert read_embedded_graph_json(png_path) == graph_json
+    assert read_embedded_graph(png_path)[0].to_dict() == graph.to_dict()
+
+    svg_path = tmp_path / "forward.svg"
+    save_image(image16, svg_path, output_format("svg"),
+               SaveOptions(parameters="recipe text", parameters_key="compositor", graph_json=graph_json))
+    assert read_embedded_graph_json(svg_path) == graph_json.replace("-", "\\u002d")
+
+    exr_path = tmp_path / "forward.exr"
+    save_linear_image(np.zeros((2, 3, 4), dtype=np.float32), exr_path, output_format("exr"),
+                      SaveOptions(depth=32, parameters="recipe text", parameters_key="compositor", graph_json=graph_json))
+    assert read_exr_attributes(exr_path)["fractalchemy:graph"] == graph_json
+
+    raw = png_bytes(image16, False, False, "recipe text", graph_json=graph_json)
+    assert (GRAPH_KEY.encode("ascii") + b"\0" + graph_json.encode("ascii")) in raw
+    direct = tmp_path / "direct.png"
+    write_png(direct, image16, False, False, "recipe text", graph_json=graph_json)
+    assert read_embedded_graph_json(direct) == graph_json
+
+
+def test_embedded_graph_matrix_png_exr_svg_roundtrip_unicode(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    from fractalchemy.compositor import parse_graph_strict
+    from fractalchemy.compositor.io import read_embedded_graph
+
+    graph = _wp62_graph()
+    assert graph.validate() == []
+    graph_json = _wp62_json(graph)
+    recipe = "Fractalchemy compositor recipe\n- Exposure: gain=2\n"
+    image = np.zeros((4, 6, 4), dtype=np.uint16)
+    image[..., 0] = 65535
+    image[..., 3] = 65535
+
+    paths = {}
+    for key, filename, depth in (("png", "graph.png", 16), ("exr", "graph.exr", 32), ("svg", "graph.svg", 8)):
+        path = tmp_path / filename
+        options = SaveOptions(depth=depth, transparent=False, parameters=recipe,
+                              parameters_key="compositor", graph_json=graph_json)
+        save_image(image, path, output_format(key), options)
+        paths[key] = path
+        raw = read_embedded_graph_json(path)
+        expected = graph_json.replace("-", "\\u002d") if key == "svg" else graph_json
+        assert raw == expected
+        if key == "svg":
+            assert "\\u002d" in raw
+        assert parse_graph_strict(raw).to_dict() == graph.to_dict()
+        assert read_embedded_parameters(path, "compositor") == recipe
+        recovered, error = read_embedded_graph(path)
+        assert error is None and recovered is not None
+        assert recovered.to_dict() == graph.to_dict()
+
+    with Image.open(paths["png"]) as im:
+        assert im.info["fractalchemy_graph"] == graph_json
+    attrs = read_exr_attributes(paths["exr"])
+    assert attrs["fractalchemy:graph"] == graph_json
+    assert attrs["compositor"] == recipe
+    svg_text = paths["svg"].read_text(encoding="utf-8")
+    assert svg_text.index("<!--\n") < svg_text.index("<!--fractalchemy_graph\n")
+    assert ET.fromstring(svg_text) is not None
+
+
+def test_embedded_graph_absent_no_byte_change_and_reader_none(tmp_path):
+    from fractalchemy.compositor.io import read_embedded_graph
+
+    image16 = (np.arange(4 * 5 * 4, dtype=np.uint16) * 101).reshape(4, 5, 4)
+    recipe = "Fractalchemy compositor recipe\n- Exposure: gain=2\n"
+    cases = (
+        ("png", image16, SaveOptions(depth=16, transparent=True, parameters=recipe, parameters_key="compositor")),
+        ("svg", image16, SaveOptions(parameters=recipe, parameters_key="compositor")),
+    )
+    for key, image, options in cases:
+        first = tmp_path / f"absent-a.{key}"
+        second = tmp_path / f"absent-b.{key}"
+        save_image(image, first, output_format(key), options)
+        save_image(image, second, output_format(key), replace(options, graph_json=""))
+        assert first.read_bytes() == second.read_bytes()
+        marker = "fractalchemy_graph" if key == "png" else "fractalchemy:graph"
+        assert marker.encode() not in first.read_bytes()
+        assert read_embedded_graph_json(first) is None
+        assert read_embedded_parameters(first, "compositor") == recipe
+        graph, error = read_embedded_graph(first)
+        assert graph is None and error and "no embedded graph" in error.lower()
+
+    linear = np.linspace(0.0, 1.0, 4 * 5 * 4, dtype=np.float32).reshape(4, 5, 4)
+    options = SaveOptions(depth=32, parameters=recipe, parameters_key="compositor")
+    first, second = tmp_path / "absent-a.exr", tmp_path / "absent-b.exr"
+    save_linear_image(linear, first, output_format("exr"), options)
+    save_linear_image(linear, second, output_format("exr"), replace(options, graph_json=""))
+    assert first.read_bytes() == second.read_bytes()
+    assert b"fractalchemy:graph" not in first.read_bytes()
+    assert read_embedded_graph_json(first) is None
+    assert read_embedded_parameters(first, "compositor") == recipe
+    graph, error = read_embedded_graph(first)
+    assert graph is None and error and "no embedded graph" in error.lower()
+
+
+def test_read_embedded_parameters_first_comment_behaviour_unchanged(tmp_path):
+    from fractalchemy.compositor.io import read_embedded_graph
+
+    graph = _wp62_graph()
+    graph_json = _wp62_json(graph)
+    recipe = "recipe line\n- Exposure: gain=2\n"
+    svg_path = tmp_path / "first.svg"
+    save_image(np.zeros((2, 2, 4), dtype=np.uint16), svg_path, output_format("svg"),
+               SaveOptions(parameters=recipe, parameters_key="compositor", graph_json=graph_json))
+    text = svg_path.read_text(encoding="utf-8")
+    assert text.index("<!--\n") < text.index("<!--fractalchemy_graph\n")
+    assert read_embedded_parameters(svg_path) == recipe
+    assert read_embedded_parameters(svg_path, "compositor") == recipe
+    assert read_embedded_parameters(svg_path, "fractalchemy_graph") == recipe
+    raw = read_embedded_graph_json(svg_path)
+    assert "fractalchemy_graph" not in read_embedded_parameters(svg_path)
+    assert raw is not None and "<!--fractalchemy_graph" not in raw
+    assert read_embedded_graph(svg_path)[0] is not None if raw else True
+
+    png_path = tmp_path / "first.png"
+    flame = "<flame name='x'/>"
+    save_image(np.zeros((2, 2, 4), dtype=np.uint16), png_path, output_format("png"),
+               SaveOptions(depth=16, parameters=flame, graph_json=graph_json))
+    assert read_embedded_parameters(png_path) == flame
+    assert read_embedded_parameters(png_path, "fractalchemy_graph") == graph_json
+    with Image.open(png_path) as im:
+        assert im.info["flame"] == flame and im.info["fractalchemy_graph"] == graph_json
+
+
+def test_graph_json_title_with_xml_comment_double_hyphen_roundtrips(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    from fractalchemy.compositor import parse_graph_strict
+    from fractalchemy.compositor.io import read_embedded_graph
+
+    graph = _wp62_graph()
+    graph.title = "A--B"
+    for node in graph.nodes.values():
+        if node.kind == "read_image":
+            node.params["path"] = "Café--東京.png"
+            node.title_override = "Path -- override"
+    graph_json = _wp62_json(graph)
+    image = np.zeros((2, 2, 4), dtype=np.uint16)
+    for key in ("png", "exr", "svg"):
+        path = tmp_path / f"double.{key}"
+        options = SaveOptions(depth=32 if key == "exr" else 16, parameters="recipe", parameters_key="compositor",
+                              graph_json=graph_json)
+        save_image(image, path, output_format(key), options)
+        raw = read_embedded_graph_json(path)
+        if key == "svg":
+            assert raw is not None and "--" not in raw and "\\u002d\\u002d" in raw
+            assert ET.fromstring(path.read_text(encoding="utf-8")) is not None
+        else:
+            assert raw == graph_json
+        parsed = parse_graph_strict(raw)
+        assert parsed.title == "A--B"
+        assert next(node for node in parsed.nodes.values() if node.kind == "read_image").params["path"] == "Café--東京.png"
+        recovered, error = read_embedded_graph(path)
+        assert error is None and recovered is not None and recovered.title == "A--B"

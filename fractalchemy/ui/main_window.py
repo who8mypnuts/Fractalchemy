@@ -15,6 +15,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QMainWindow, QMenu, QMessageBox, QToolButton
 
 from .. import config
+from ..fractal.defaults import blank_flame
 from ..fractal.formats import flame_from_text, load_flame, open_dialog_filter
 from ..fractal.formats.clipboard import CLIPBOARD_FORMATS, flame_to_text as clipboard_text
 from ..fractal.scene import Flame
@@ -33,6 +34,7 @@ from ..widgets.theme_menu import ThemeMenu
 from ..widgets.windows import bring_to_front
 from .animation_window import AnimationWindow
 from .background import run_in_background
+from .compositor import CompositorWindow
 from .editor_window import EditorWindow
 from .fractal_document import FractalDocument
 from .fractal_file_actions import FractalFileActions
@@ -109,8 +111,9 @@ class MainWindow(QMainWindow):
         self.files = FractalFileActions(self.document, self)
         self.gradient_library = GradientLibraryWindow(roots, self)
         self.gradient_link = GradientLink(self.document, self.gradient_library, self.viewport, self)
+        self.compositor = CompositorWindow(self, settings if settings is not None else QSettings())
         self.render_window = RenderWindow(self.document, self, settings if settings is not None else QSettings(),
-                                          rate_hint=self._preview_rate)
+                                          rate_hint=self._preview_rate, compositor=self.compositor)
         self.editor = EditorWindow(self.document, self.render_service, self, settings if settings is not None else QSettings())
         self.animation = AnimationWindow(self.document, self.render_service, self.show_flame, self,
                                          settings if settings is not None else QSettings())
@@ -165,10 +168,14 @@ class MainWindow(QMainWindow):
         self.actionGradientLibrary.triggered.connect(self.show_gradient_library)
         self.actionRenderImage.setIcon(render_icon())
         self.actionRenderImage.triggered.connect(self.show_render_window)
+        self.actionCompositor.setIcon(render_icon())
+        self.actionCompositor.triggered.connect(self.show_compositor)
         self.actionEditor.setIcon(editor_icon("editor"))
         self.actionEditor.triggered.connect(self.show_editor)
         self.actionAnimation.setIcon(animation_icon())
         self.actionAnimation.triggered.connect(self.show_animation)
+        self.actionNewFractal.setIcon(action_icon("new"))
+        self.actionNewFractal.triggered.connect(self.new_fractal)
         self.actionOpenFractal.setIcon(self.style().standardIcon(self.style().StandardPixmap.SP_DialogOpenButton))
         self.actionOpenFractal.triggered.connect(self.open_file)
         self.actionSaveFractal.setIcon(action_icon("save"))
@@ -298,6 +305,12 @@ class MainWindow(QMainWindow):
             self.viewport.settings = settings
 
     # --- fractal loading ----------------------------------------------------
+    def new_fractal(self) -> None:
+        """*File ▸ New Fractal*: show an untitled blank fractal and open the Transform Editor on it."""
+        self.show_flame(blank_flame())
+        self.show_editor()
+        self._message("New fractal — add transforms in the Transform Editor")
+
     def open_file(self) -> None:
         """Prompt for a fractal file and show its first flame."""
         start = str(self.document.source_path.parent) if self.document.source_path else ""
@@ -631,6 +644,10 @@ class MainWindow(QMainWindow):
         """Open the Render Image window (a render in progress keeps its progress view)."""
         self.render_window.bring_to_front()
 
+    def show_compositor(self) -> None:
+        """Open the Compositor (or bring it to the front); with no render yet it shows the default graph."""
+        self.compositor.bring_to_front()
+
     def show_editor(self) -> None:
         """Open the Transform Editor (or bring it to the front); it edits the fractal shown here."""
         self.editor.bring_to_front()
@@ -744,6 +761,8 @@ class MainWindow(QMainWindow):
         self.recovery.shutdown()
         self.palette.release()
         self.gradient_library.close()
+        self.compositor.save_state()
+        self.compositor.hide()
         self.render_window.hide()
         self.editor.close()
         self.animation.close()

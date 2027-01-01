@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStandardPaths
-from PySide6.QtWidgets import QLabel, QMessageBox, QWidget
+from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton, QWidget
 
 from ..animation.render import AnimationRenderSettings, safe_stem
 from ..animation.render_job import PHASE_ENCODE, AnimationOutcome, AnimationProgress, AnimationRenderJob
@@ -56,6 +56,9 @@ class AnimationRenderWindow(JobWindowBase):
         self.job: AnimationRenderJob | None = None
         self._encoding = False                 # the job is in its ffmpeg phase (see _can_pause_now)
         self.last_outcome: AnimationOutcome | None = None
+        self.compositor_button = QPushButton("Compositor", self)
+        self.compositor_button.setEnabled(False)
+        self.compositor_button.clicked.connect(self._open_compositor)
         self.size_panel = SizePanel(self)
         self.size_panel.preview_label = "Keyframe size"
         self.size_panel.presets.setToolTip("Common screen and print sizes; 'Keyframe size' is the first keyframe's own image size")
@@ -73,6 +76,42 @@ class AnimationRenderWindow(JobWindowBase):
         self._on_animation_replaced()
 
     # --- construction -----------------------------------------------------------------------------------------
+    def _extra_buttons(self) -> list[QPushButton]:
+        return [self.compositor_button]
+
+    def _refresh_extra_controls(self) -> None:
+        available = self._compositor_available()
+        self.compositor_button.setEnabled(available)
+        if self.last_outcome is None:
+            self.compositor_button.setToolTip("Available after a render writes a frame to disk")
+        elif not available:
+            self.compositor_button.setToolTip("No rendered frame file is left on disk")
+        else:
+            self.compositor_button.setToolTip(f"Composite {Path(self._frame_for_compositor()).name}")
+
+    def _frame_for_compositor(self) -> Path | None:
+        """The last frame of the finished batch that still exists on disk."""
+        outcome = self.last_outcome
+        if outcome is None:
+            return None
+        for frame in reversed(outcome.frames):
+            if Path(frame).exists():
+                return Path(frame)
+        return None
+
+    def _compositor_available(self) -> bool:
+        return (self.compositor_window() is not None and self._frame_for_compositor() is not None
+                and self.job is None and not self.rendering)
+
+    def _open_compositor(self) -> None:
+        """Open the compositor on the batch's last existing frame (read from disk)."""
+        frame = self._frame_for_compositor()
+        compositor = self.compositor_window()
+        if frame is None or compositor is None:
+            return
+        compositor.open_with_path(frame)
+        compositor.bring_to_front()
+
     def _option_widgets(self) -> list[QWidget]:
         return [self.size_panel, self.quality_panel, self.output_panel, self.video_panel, self.plan_label, self.estimate_label]
 
@@ -121,6 +160,7 @@ class AnimationRenderWindow(JobWindowBase):
 
     # --- document ---------------------------------------------------------------------------------------------
     def _on_animation_replaced(self) -> None:
+        self.last_outcome = None
         anim = self.document.animation
         self.setWindowTitle(f"{WINDOW_TITLE} — {self.document.title}")
         if anim.render:
@@ -134,6 +174,7 @@ class AnimationRenderWindow(JobWindowBase):
         if self.output_panel.base_name.text().strip() in ("", "frame"):
             self.output_panel.set_base_name(safe_stem(anim.name) or "frame")
         self._on_options_changed()
+        self._refresh_extra_controls()
 
     def _on_animation_changed(self) -> None:
         """The length or the keyframes changed: bound the frame range, follow the first keyframe's size."""
@@ -238,6 +279,7 @@ class AnimationRenderWindow(JobWindowBase):
         self.last_outcome = outcome
         self._showing_result = True
         self.progress_panel.show_outcome(outcome, Path(self.current_settings().folder))
+        self._refresh_extra_controls()
 
 
 __all__ = ["AnimationRenderWindow", "WINDOW_TITLE"]

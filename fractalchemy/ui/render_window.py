@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStandardPaths
-from PySide6.QtWidgets import QLabel, QMessageBox, QWidget
+from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton, QWidget
 
 from ..render.final_engine import PHASE_CANCELLED, PHASE_DONE, FinalProgress
 from ..render.final_service import FinalOutcome, FinalRenderJob
@@ -42,20 +42,29 @@ class RenderWindow(JobWindowBase):
     quit_question = "A render is still running. Stop it and quit?"
 
     def __init__(self, document: FractalDocument, parent: QWidget | None = None, settings: QSettings | None = None,
-                 rate_hint: RateHint | None = None):
+                 rate_hint: RateHint | None = None, compositor=None):
         """Args:
             document: The fractal to render (its flame is copied when Start is pressed).
             parent: Owning window; when given this becomes a child top-level window.
             settings: Where options persist (the application's store by default).
             rate_hint: Returns (engine name, samples per second) of the preview engine, for the time estimate.
+            compositor: The application's Compositor window (opened with a finished render's file).
         """
         super().__init__(parent, settings)
         self.setWindowIcon(render_icon())
         self.document = document
         self._rate_hint = rate_hint
+        self.compositor = compositor
         self._estimate = RenderEstimate()
         self.job: FinalRenderJob | None = None
         self.last_outcome: FinalOutcome | None = None
+        self._flame_revision = 0
+        self._render_revision = -1
+        self._outcome_revision = -1
+        self.compositor_button = QPushButton("Compositor", self)
+        self.compositor_button.setToolTip("Composite the image this render wrote (Ctrl+Alt+1 from the main window)")
+        self.compositor_button.setEnabled(False)
+        self.compositor_button.clicked.connect(self._open_compositor)
         self.size_panel = SizePanel(self)
         self.quality_panel = QualityPanel(self)
         self.output_panel = OutputPanel(self)
@@ -70,6 +79,9 @@ class RenderWindow(JobWindowBase):
         self._on_flame_replaced()
 
     # --- construction -------------------------------------------------------------------
+    def _extra_buttons(self) -> list[QPushButton]:
+        return [self.compositor_button]
+
     def _option_widgets(self) -> list[QWidget]:
         return [self.size_panel, self.quality_panel, self.output_panel, self.plan_label, self.estimate_label]
 
@@ -114,11 +126,15 @@ class RenderWindow(JobWindowBase):
 
     # --- document -------------------------------------------------------------------------
     def _on_flame_replaced(self) -> None:
+        self._flame_revision += 1
+        self.last_outcome = None
+        self._outcome_revision = -1
         flame = self.document.flame
         self.setWindowTitle(f"{WINDOW_TITLE} — {flame.name}" if flame else WINDOW_TITLE)
         self.size_panel.set_preview_size(*self.document.image_size)
         if flame is not None:
             self.output_panel.set_path(self._default_path(flame.name))
+        self._refresh_extra_controls()
         self._on_options_changed()
 
     def _on_image_size_changed(self) -> None:
@@ -162,6 +178,34 @@ class RenderWindow(JobWindowBase):
             self.progress_panel.show_idle(self._estimate.short(s, plan.count, kind, hint))
 
     # --- rendering ------------------------------------------------------------------------
+    def _compositor_available(self) -> bool:
+        """Whether the finished render left a file for the compositor to read from disk."""
+        outcome = self.last_outcome
+        return (self.compositor is not None and outcome is not None and outcome.path is not None
+                and Path(outcome.path).exists() and self._outcome_revision == self._flame_revision
+                and self.job is None and not self.rendering)
+
+    def _refresh_extra_controls(self) -> None:
+        available = self._compositor_available()
+        self.compositor_button.setEnabled(available)
+        if self.compositor is None:
+            self.compositor_button.setToolTip("The Compositor window is not available")
+        elif self.job is not None or self.rendering:
+            self.compositor_button.setToolTip("Available once the render has finished")
+        elif self.last_outcome is None or self.last_outcome.path is None:
+            self.compositor_button.setToolTip("Available after a render writes its image to disk")
+        elif not Path(self.last_outcome.path).exists():
+            self.compositor_button.setToolTip("The rendered file is no longer on disk")
+        else:
+            self.compositor_button.setToolTip(f"Composite {Path(self.last_outcome.path).name}")
+
+    def _open_compositor(self) -> None:
+        """Open the compositor with the finished render's path (it re-reads the file itself)."""
+        if not self._compositor_available():
+            return
+        self.compositor.open_with_path(self.last_outcome.path)
+        self.compositor.bring_to_front()
+
     def start(self, ask_overwrite: bool = True) -> None:
         """Snapshot the flame and settings and start the render thread.
 
@@ -182,6 +226,7 @@ class RenderWindow(JobWindowBase):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._persist()
+        self._render_revision = self._flame_revision
         self._launch(FinalRenderJob(flame, s, self, source=self._source_text()),
                      FinalProgress(phase="Starting the engine", tiles=0, engine=""))
 
@@ -196,8 +241,10 @@ class RenderWindow(JobWindowBase):
 
     def _on_succeeded(self, outcome: FinalOutcome) -> None:
         self.last_outcome = outcome
+        self._outcome_revision = self._render_revision
         self._showing_result = True
         self.progress_panel.show_outcome(outcome)
+        self._refresh_extra_controls()
 
 
 

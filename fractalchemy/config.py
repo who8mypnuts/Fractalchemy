@@ -76,6 +76,11 @@ FRAG_THUMBNAIL = (160, 100, 4)  # library thumbnails: width, height, subframes
 FRAG_MAX_TILE_SIDE = 4096       # hi-res render tile size limit
 FRAG_MAX_IMAGE_SIDE = 32768     # hi-res render image size limit (FragM's; EXR output is exempt)
 
+# --- Compositor window -----------------------------------------------------------
+COMPOSITOR_EVAL_MS = 120         # graph edits re-evaluate this long after they pause (and the last one wins)
+COMPOSITOR_FRAME_MAX = 100000    # the highest evaluation frame the compositor's frame control accepts
+COMPOSITOR_CACHE_BYTES = 256 * 1024 * 1024  # session cache budget: sum of stored output array bytes
+
 # --- crash recovery (ui/recovery.py) ---
 RECOVERY_DIR = None             # folder for recovery files; None = the per-user cache folder's `recovery/`
 RECOVERY_DELAY_MS = 3000        # unsaved fractal edits are written this long after they pause
