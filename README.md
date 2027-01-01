@@ -806,7 +806,8 @@ image from disk, never carries a render's array, and never touches the fractal.
   built-in look or an imported `.fxe.json` into the selected wire as one undo step, and *Save Selection as
   Effect…* turns the selected nodes into a reusable effect. `M` with the canvas focused mutes / unmutes the
   selected nodes (a muted spliceable node bypasses inline; muted nodes paint dimmed). Full details, the shortcut
-  table and the offscreen verification command live in [docs/compositor.md](docs/compositor.md).
+  table and the offscreen verification command live in [docs/compositor.md](docs/compositor.md). Graphs saved by
+  earlier builds may render intentionally differently — see [Migration and intentional appearance changes](docs/compositor.md#migration-and-intentional-appearance-changes).
 * **Persistence** — the graph is stored in `QSettings` (`compositor/graphs`, keyed by the source path) on every edit;
   reopening an image restores its setup, and changing the input keeps the setup (storing it under the new path)
   instead of resetting it — but the switch clears the undo/redo history, so the new path starts a fresh edit

@@ -521,6 +521,81 @@ sections above, and WP8-3 consolidates all appearance changes into the final mig
 None of these changes touch the alpha contract above: colour decoding preserves `#rrggbbaa` alpha, Read Image
 fallbacks keep alpha 0, and frame/undo changes are session state only.
 
+## Migration and intentional appearance changes
+
+This is the consolidated migration guide for graphs saved by earlier compositor builds (WP8-3). Every intentional
+appearance or behaviour change is stated once here; unmentioned behaviour, opaque grading and the renderer's normal
+output are unchanged.
+
+* **(a) Alpha-correct filters, resampling and compositing.** All filters, resampling / geometry and compositing now
+  follow the linear straight-alpha image contract: alpha-safe helpers premultiply transiently, hidden RGB under
+  alpha 0 never bleeds, and unsafe alpha is anything not strictly above the `1e-8` epsilon (`ALPHA_EPSILON`).
+  The six-mode Porter-Duff node (`Over`, `In`, `Out`, `Atop`, `Xor`, `Under`) and all 15 blend modes use the pinned
+  straight-alpha reference formulas, so semi-transparent blends intentionally change. Morphology (`erode`,
+  `dilate`, `open`, `close`) filters **premultiplied RGBA** (all four channels), so edge colour changes are an
+  intentional appearance correction rather than an alpha-only operation. Hidden RGB is zeroed wherever output
+  alpha is unsafe; fully opaque grading and compositing outputs are numerically unchanged. The affected families
+  are filters and morphology, resampling / geometry, compositing / blending, and keying / matte / mask paths.
+* **(b) Colour parameters are linearised at consumption.** Colour parameters stay display-coded sRGB hex
+  (`#rrggbb` / `#rrggbbaa`), decoded once through the shared sRGB EOTF (`decode_colour_param`, alpha untouched):
+  `#808080` now renders as linear `≈0.2159` (about `0.216`, exact `≈0.2158605`), so mid-tones intentionally
+  darken. White and black endpoints are unchanged (`#ffffff` stays 1, `#000000` stays 0). `color_space` remains
+  an explicit `sRGB → linear` / `Linear → sRGB` node and is never inserted automatically or applied twice to
+  colour parameters.
+* **(c) Scene-linear EXR and display-referred LDR.** Compositor EXR saves are scene-linear HDR float written
+  through `save_linear_image` (no display coding, no uint16 quantisation); transparent saves write associated
+  (premultiplied) alpha and record `fractalchemy:colorspace` as scene-linear plus `fractalchemy:alpha` as
+  associated. The save dialog defaults to 32-bit float; depth **16 is half** (`float16`) and every other depth is
+  float32, with an explicit 16-bit pick preserved across format switches. Display-referred LDR formats (PNG,
+  TIFF, JPEG, …) go through the **display-transform registry** for both preview and save; the initial transform
+  is `"srgb"` / *Standard sRGB* (`compositor/display_transform`). The renderer's own output is separate and
+  unchanged.
+* **(d) Time offset and frame control.** The Time node's stored `frame` key is retained as an offset: the old
+  default 1 is gone and the default offset is 0. The node emits `context.frame + offset`; the saved `frame`
+  parameter is never rewritten and the recipe keeps the `frame` key. The UI labels it "Offset", and the toolbar
+  **Frame** control defaults to 0 and is session state (never persisted in QSettings).
+* **(e) Source switch clears undo/redo.** A source switch keeps the graph (the same node setup is stored under the
+  new path) but clears undo/redo — the new path starts a fresh edit session, so prior edits cannot be undone.
+  A same-path refresh keeps the history.
+* **(f) Read Image relative paths and diagnostics.** Relative paths resolve against the source image's
+  directory (the working directory when no source is open), `~` expands, and the stored parameter is never
+  rewritten / stored unchanged. A missing, unreadable or undecodable file records one `read_image` diagnostic
+  naming the node, resolved path and reason; isolated evaluation still substitutes a transparent output.
+* **(g) Schema v3, storage, files and no proxy path.** Graphs serialise as schema version 3 with exact keys
+  `version`, `counter`, `title`, `nodes`, `links` (nodes `id`, `kind`, `x`, `y`, `params`, `title`, `muted`;
+  links `source`, `target`, `source_socket`, `target_socket`). The tolerant reader (`CompositorGraph.from_dict`)
+  migrates v1/v2 QSettings/preset/undo graphs and skips malformed entries; the strict reader
+  (`parse_graph_strict`) accepts only exact schema v3 for graph files, effects and embedded graphs. QSettings keys
+  are preserved: `compositor/graphs`, `compositor/presets`, `compositor/display_transform` and
+  `compositor/geometry`; render-window handoffs still pass only the image path. File formats: `.fcomp.json`
+  standalone graphs, `.fxe.json` effect fragments, embedded graph JSON in PNG (`fractalchemy_graph` tEXt), EXR
+  (`fractalchemy:graph` attribute) and SVG (`<!--fractalchemy_graph` comment), while TIFF, JPEG, WebP, AVIF, HEIF,
+  JXL and BMP remain recipe-only. There is **no proxy path**: evaluation and saves always use the full-resolution
+  linear composite, and draft proxy preview is deferred.
+* **(h) Renderer normal path unchanged.** The renderer's `save_image`, `SaveOptions()` defaults (depth 8,
+  transparent False, quality 95, lossless False, parameters `""`, attributes `{}`, parameters_key `"flame"`,
+  graph_json `""`), `OutputPanel` defaults (display-referred 16-bit, EXR default 16) and renderer dialogs are
+  unchanged; the compositor's linear EXR path is additive.
+
+### Pinned-test update ledger
+
+The pinned tests that changed during the programme, with the owning task and final assertion (also audited by
+`tests/test_compositor_docs.py`):
+
+| Pinned location / test (current tree) | Owning task | Final state |
+|---|---|---|
+| `tests/test_compositor.py::test_display_conversion_uses_the_srgb_curve` | WP1-1 / WP1-4 | Passes unchanged with the same numeric assertions `0.7354`, `48192`, `65535` (re-exports preserve outputs). |
+| `tests/test_compositor.py::test_setting_a_new_source_keeps_the_graph_and_its_history` | WP4-6 | Original function name retained; graph/node retained, `can_undo` / `can_redo` false after the switch, listener fires once, same-path switch keeps history, prior edits cannot be undone; docstring notes this ledger. |
+| `tests/test_compositor_typed.py::test_read_image_node_is_optional_and_degrades_to_transparent` | WP4-2 | Still returns transparent `(12, 16, 4)` with alpha 0 and now also emits one `EvaluationDiagnostic` naming node id, resolved path and reason. |
+| `tests/test_compositor_typed.py::test_serialisation_keeps_every_socket_and_round_trips` | WP6-1 | Asserts `data["version"] == 3` and the exact v3 keys; round-trip equality; no v2 expectation remains. |
+| `tests/test_compositor_window.py` `save_composite` monkeypatch lambdas | WP1-4 | Accept six arguments (`*args` or explicit `display_transform`) and the window passes the selected transform; no five-positional-argument lambda remains. |
+| `tests/test_compositor_window.py::test_saving_writes_png_and_exr_with_the_recipe` | WP1-4 | PNG/TIFF remain recipe-bearing display LDR; EXR asserts scene-linear metadata/values and recipe. |
+| `tests/test_compositor_window.py::test_the_save_dialog_builds_and_exposes_its_choices` | WP1-4 | EXR default depth 32; explicit 16 preserved; renderer `OutputPanel` default unchanged. |
+| `tests/test_compositor_window.py::test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path` | WP4-6 | Node setup persists to the new path; undo/redo disabled; prior edits cannot be undone. |
+| Switch validation expectations (no original switch test) | WP5-3 | `test_validation_accepts_unselected_unwired_switch_sockets_and_reports_selected` and `test_lazy_switch_evaluates_only_selected_branch`: unselected sockets optional, missing selected socket problem / no fallback. |
+| All `_evaluate_now` callers (16 occurrences; helper originally at `tests/test_compositor_window.py`) | WP5-5 | Helper and direct callers removed; every call site awaits `wait_for_evaluation(5.0)` or `evaluate_sync()`; no direct `_timer.stop(); _evaluate()` call remains. |
+| No original Time-default test (new: `test_time_default_params_and_label_are_offset_zero`, `test_time_emits_context_frame_plus_stored_offset`) | WP4-4 | New tests assert `default_params("time") == {"frame": 0}`, output `context.frame + offset`, retained `frame` key and the old default 1 gone. |
+
 ## Node kinds
 
 Every kind declares its category, description, search keywords, typed inputs and outputs, and its parameters with

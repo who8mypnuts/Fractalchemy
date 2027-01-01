@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -714,3 +715,413 @@ def test_docs_symbols_keys_match_code_constants():
     assert effects.EFFECT_FORMAT in flat and '"fractalchemy-compositor-graph"' in docs
     assert "`fractalchemy_graph`" in docs and "`fractalchemy:graph`" in docs
     assert "<!--fractalchemy_graph" in docs
+
+
+# --- WP8-3: migration/appearance notes and the pinned-test update ledger -----------------------------------------------
+_WP8_COMPOSITOR_TEST_FILES = (
+    "tests/test_compositor.py",
+    "tests/test_compositor_typed.py",
+    "tests/test_compositor_window.py",
+    "tests/test_compositor_domain.py",
+    "tests/test_compositor_alpha.py",
+    "tests/test_compositor_colour.py",
+    "tests/test_compositor_async.py",
+    "tests/test_compositor_io.py",
+    "tests/test_compositor_effects.py",
+    "tests/test_compositor_inspect.py",
+    "tests/test_compositor_editor.py",
+    "tests/test_compositor_docs.py",
+    "tests/test_final_render.py",
+)
+_WP8_CANONICAL_COMMAND = (
+    "QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q "
+    "tests/test_compositor.py tests/test_compositor_alpha.py tests/test_compositor_colour.py "
+    "tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_final_render.py "
+    "tests/test_compositor_docs.py tests/test_compositor_domain.py tests/test_compositor_async.py "
+    "tests/test_compositor_io.py tests/test_compositor_effects.py tests/test_compositor_inspect.py "
+    "tests/test_compositor_editor.py"
+)
+
+
+def _function_source(path_relative: str, name: str) -> str:
+    """The source of one function in a test module ('' when absent)."""
+    text = _read(path_relative)
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.get_source_segment(text, node) or ""
+    return ""
+
+
+def test_wp8_migration_appearance_section_has_all_required_notes_and_exact_values():
+    docs = _read("docs/compositor.md")
+    headings = _markdown_headings(ROOT / "docs" / "compositor.md")
+    matches = [heading for heading in headings if "migration" in heading.lower() and "appearance" in heading.lower()]
+    assert matches, "docs/compositor.md has no 'Migration and intentional appearance changes' heading"
+    assert "migration and intentional appearance changes" in matches[0].lower()
+
+    section = _heading_section(docs, ("migration", "appearance"))
+    assert section, "the migration/appearance section is empty"
+    plain = re.sub(r"[`*]", "", " ".join(section.split())).lower()
+
+    required = {
+        "(a) alpha": ("alpha-correct", "filters", "resampling", "compositing", "six-mode porter-duff",
+                      "15 blend modes", "premultiplied rgba", "morphology", "intentional appearance correction",
+                      "hidden rgb", "1e-8", "alpha_epsilon", "opaque grading and compositing outputs are numerically unchanged"),
+        "(b) colour": ("#808080", "0.2159", "0.216", "0.2158605", "#ffffff", "#000000",
+                       "white and black endpoints are unchanged", "color_space", "explicit",
+                       "decode_colour_param", "never inserted automatically"),
+        "(c) exr/display": ("scene-linear", "hdr", "save_linear_image", "associated", "premultiplied",
+                            "depth 16 is half", "float16", "float32", "defaults to 32-bit float",
+                            "explicit 16-bit pick preserved", "display-transform registry", "standard srgb",
+                            "compositor/display_transform"),
+        "(d) time/frame": ("old default 1 is gone", "default offset is 0", "context.frame + offset",
+                           "never rewritten", "frame key", "frame control defaults to 0", "session state"),
+        "(e) source switch": ("source switch keeps the graph", "clears undo/redo", "prior edits cannot be undone",
+                              "same-path refresh keeps the history"),
+        "(f) read image": ("relative paths resolve against the source image's directory", "never rewritten",
+                           "stored unchanged", "read_image", "diagnostic", "transparent output"),
+        "(g) schema/files": ("schema version 3", "counter", "title", "nodes", "links", "tolerant reader",
+                             "strict reader", "parse_graph_strict", "compositor/graphs", "compositor/presets",
+                             "compositor/display_transform", "compositor/geometry", "render-window handoffs",
+                             ".fcomp.json", ".fxe.json", "fractalchemy_graph", "fractalchemy:graph",
+                             "<!--fractalchemy_graph", "recipe-only", "no proxy path",
+                             "draft proxy preview is deferred"),
+        "(h) renderer unchanged": ("save_image", "saveoptions()", "depth 8", "quality 95", "flame",
+                                   "graph_json", "outputpanel", "display-referred 16-bit", "unchanged"),
+    }
+    for label, tokens in required.items():
+        missing = [token for token in tokens if token.lower() not in plain]
+        assert not missing, f"the migration/appearance section {label} is missing {missing}"
+
+    readme = _read("README.md")
+    anchor = _github_slug(matches[0])
+    assert f"docs/compositor.md#{anchor}" in readme, "README does not link the migration/appearance section"
+    state = _read("TASK_STATE.md")
+    assert matches[0].lower() in " ".join(state.split()).lower(), "TASK_STATE does not reference the section"
+
+    combined = " ".join((docs + " " + state).split()).lower()
+    for stale in ("display-referred exr", "saved as display-referred", "switching the source keeps the undo history",
+                  "time emits a fixed default 1", "color_space is inserted automatically",
+                  "morphology is alpha-only"):
+        assert stale not in combined, f"stale opposite claim found: {stale!r}"
+
+
+def test_wp8_pinned_test_ledger_audited_updated_and_documented():
+    docs = _read("docs/compositor.md")
+    state = _read("TASK_STATE.md")
+    ledger = _heading_section(docs, ("pinned-test", "ledger"))
+    assert ledger, "docs/compositor.md has no pinned-test update ledger"
+    assert "pinned" in ledger.lower() and "ledger" in ledger.lower()
+
+    pinned_rows = [
+        ("test_display_conversion_uses_the_srgb_curve", "WP1-1"),
+        ("test_setting_a_new_source_keeps_the_graph_and_its_history", "WP4-6"),
+        ("test_read_image_node_is_optional_and_degrades_to_transparent", "WP4-2"),
+        ("test_serialisation_keeps_every_socket_and_round_trips", "WP6-1"),
+        ("save_composite", "WP1-4"),
+        ("test_saving_writes_png_and_exr_with_the_recipe", "WP1-4"),
+        ("test_the_save_dialog_builds_and_exposes_its_choices", "WP1-4"),
+        ("test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path", "WP4-6"),
+        ("Switch validation expectations", "WP5-3"),
+        ("test_validation_accepts_unselected_unwired_switch_sockets_and_reports_selected", "WP5-3"),
+        ("test_lazy_switch_evaluates_only_selected_branch", "WP5-3"),
+        ("_evaluate" + "_now", "WP5-5"),
+        ("No original Time-default test", "WP4-4"),
+        ("test_time_default_params_and_label_are_offset_zero", "WP4-4"),
+    ]
+    ledger_lines = ledger.splitlines()
+    for name, owning_wp in pinned_rows:
+        matching = [line for line in ledger_lines if name in line and owning_wp in line]
+        assert matching, f"the pinned ledger does not list {name!r} with owning task {owning_wp}"
+    assert "docs/compositor.md" in ledger or "tests/test_compositor" in ledger
+    assert "pinned-test update ledger" in state.lower(), "TASK_STATE does not reference the pinned ledger"
+
+    # 1. The display conversion pinned test is unchanged and keeps its exact numbers.
+    display_src = _function_source("tests/test_compositor.py", "test_display_conversion_uses_the_srgb_curve")
+    assert display_src
+    for value in ("0.7354", "48192", "65535"):
+        assert value in display_src, f"test_display_conversion_uses_the_srgb_curve lost its {value} assertion"
+
+    # 2. Source-switch tests retain the graph and clear history (no old history-retention assertion).
+    core_switch = _function_source("tests/test_compositor.py", "test_setting_a_new_source_keeps_the_graph_and_its_history")
+    assert "in document.graph.nodes" in core_switch and "ledger" in core_switch.lower()
+    assert re.search(r"not\s+document\.can_undo", core_switch)
+    assert re.search(r"not\s+document\.can_redo", core_switch)
+    assert not re.search(r"assert\s+document\.can_undo\b", core_switch)
+    window_switch = _function_source(
+        "tests/test_compositor_window.py",
+        "test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path",
+    )
+    assert "in window.document.graph.nodes" in window_switch and "ledger" in window_switch.lower()
+    assert re.search(r"not\s+window\.document\.can_undo", window_switch)
+    assert re.search(r"not\s+window\.document\.can_redo", window_switch)
+    assert not re.search(r"assert\s+window\.document\.can_undo\b", window_switch)
+
+    # 3. Read Image optional test emits a diagnostic and keeps the transparent shape/alpha assertions.
+    read_image_src = _function_source(
+        "tests/test_compositor_typed.py", "test_read_image_node_is_optional_and_degrades_to_transparent"
+    )
+    assert "EvaluationDiagnostic" in read_image_src and "diagnostics" in read_image_src
+    assert "shape == (12, 16, 4)" in read_image_src and 'kind == "read_image"' in read_image_src
+    assert "out[..., 3]" in read_image_src or "alpha" in read_image_src.lower()
+
+    # 4. Schema serialisation asserts v3 only; no old v2 expectation remains in the file.
+    typed_text = _read("tests/test_compositor_typed.py")
+    schema_src = _function_source("tests/test_compositor_typed.py", "test_serialisation_keeps_every_socket_and_round_trips")
+    assert 'data["version"] == 3' in schema_src
+    assert 'data["version"] == 2' not in typed_text
+
+    # 5. save_composite monkeypatch lambdas accept six arguments / *args; no 5-arg lambda.
+    window_text = _read("tests/test_compositor_window.py")
+    window_tree = ast.parse(window_text)
+    save_lambdas: list[ast.arguments] = []
+    for node in ast.walk(window_tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "setattr") or len(node.args) < 3:
+            continue
+        target = node.args[1]
+        if not (isinstance(target, ast.Constant) and target.value == "save_composite"):
+            continue
+        replacement = node.args[2]
+        if isinstance(replacement, ast.Lambda):
+            save_lambdas.append(replacement.args)
+    assert save_lambdas, "no save_composite monkeypatch lambdas were found"
+    for args in save_lambdas:
+        positional = len(args.posonlyargs) + len(args.args)
+        if args.vararg is None:
+            assert positional >= 6, f"save_composite lambda accepts only {positional} positional arguments"
+    for name in ("test_the_save_dialog_builds_and_exposes_its_choices",
+                 "test_compositor_save_dialog_defaults_exr_to_32_and_preserves_explicit_16",
+                 "test_saving_writes_png_and_exr_with_the_recipe",
+                 "test_window_saves_hdr_exr_with_recipe_and_selected_depth",
+                 "test_window_saves_ldr_png_display_referred_with_recipe"):
+        assert _function_source("tests/test_compositor_window.py", name), f"{name} is missing"
+    dialog_src = _function_source("tests/test_compositor_window.py",
+                                  "test_the_save_dialog_builds_and_exposes_its_choices")
+    assert "currentData() == 32" in dialog_src
+    explicit_src = _function_source(
+        "tests/test_compositor_window.py",
+        "test_compositor_save_dialog_defaults_exr_to_32_and_preserves_explicit_16",
+    )
+    assert "findData(16)" in explicit_src and "currentData() == 16" in explicit_src
+    saving_src = _function_source("tests/test_compositor_window.py", "test_saving_writes_png_and_exr_with_the_recipe")
+    assert "fractalchemy:colorspace" in saving_src and "scene-linear" in saving_src
+    ldr_src = _function_source("tests/test_compositor_window.py",
+                               "test_window_saves_ldr_png_display_referred_with_recipe")
+    assert "32896" in ldr_src and "read_png16" in ldr_src
+
+    # 6. Switch validation tests: unselected sockets optional, selected missing problem, lazy call counts,
+    #    and no old all-sockets-required expectation.
+    switch_src = _function_source(
+        "tests/test_compositor_typed.py",
+        "test_validation_accepts_unselected_unwired_switch_sockets_and_reports_selected",
+    )
+    assert "graph.validate() == []" in switch_src and '"input1" in problems[0]' in switch_src
+    async_text = _read("tests/test_compositor_async.py")
+    assert "def test_lazy_switch_evaluates_only_selected_branch(" in async_text
+    assert "def test_switch_missing_selected_socket_no_fallback_strict_and_isolated(" in async_text
+    lazy_src = _function_source("tests/test_compositor_async.py", "test_lazy_switch_evaluates_only_selected_branch")
+    assert "Counter(calls)" in lazy_src and 'calls.count("exposure") == 0' in lazy_src
+    assert "required_inputs(kind) == (\"input1\",)" in typed_text
+    all_test_text = "\n".join(_read(path) for path in _WP8_COMPOSITOR_TEST_FILES)
+    assert not re.search(r"required_inputs\([^)]*switch[^)]*\)\s*==\s*\([^)]*input2", all_test_text)
+    assert not re.search(r"required_inputs\([^)]*switch[^)]*\).*input1.*input2.*input3", all_test_text)
+
+    # 7. No direct removed-wait-helper calls remain; the window tests use the deterministic seam.
+    removed_wait = "_evaluate" + "_now"
+    direct_timer = "_timer.stop(); _eval" + "uate()"
+    for relative in _WP8_COMPOSITOR_TEST_FILES:
+        text = _read(relative)
+        assert removed_wait not in text, f"{relative} still references the removed wait helper"
+        assert direct_timer not in text, f"{relative} still stops the timer and evaluates directly"
+    assert "wait_for_evaluation" in window_text and "evaluate_sync" in window_text
+
+    # 8. Time default tests: offset default 0, frame + offset, retained saved frame key.
+    time_src = _function_source("tests/test_compositor.py", "test_time_default_params_and_label_are_offset_zero")
+    assert ('default_params("time") == {"frame": 0}' in time_src
+            or 'default_params("time")["frame"] == 0' in time_src)
+    assert 'spec.name == "frame"' in time_src and 'spec.label == "Offset"' in time_src
+    assert "spec.default == 0" in time_src
+    emit_src = _function_source("tests/test_compositor.py", "test_time_emits_context_frame_plus_stored_offset")
+    assert "frame=10" in emit_src and "15.0" in emit_src
+    assert _function_source("tests/test_compositor_typed.py", "test_saved_v1_v2_graph_frame_key_is_offset")
+
+
+def test_wp8_tests_cover_pinned_and_migration_contracts_at_collection_time():
+    required_by_file = {
+        "tests/test_compositor.py": (
+            "test_display_conversion_uses_the_srgb_curve",
+            "test_setting_a_new_source_keeps_the_graph_and_its_history",
+            "test_time_default_params_and_label_are_offset_zero",
+            "test_time_emits_context_frame_plus_stored_offset",
+            "test_set_source_path_keeps_graph_and_clears_undo_redo_and_notifies",
+        ),
+        "tests/test_compositor_colour.py": (
+            "test_srgb_transfer_endpoints_and_midpoint",
+            "test_srgb_roundtrip_tolerance",
+            "test_decode_colour_param_linearises_rgb_and_preserves_alpha",
+            "test_to_display_uint16_clips_hdr_and_negative_values",
+            "test_to_display_rgba8_matches_uint16_floor",
+            "test_colour_module_has_single_transfer_owner",
+            "test_color_space_is_explicit_and_does_not_double_decode_colour_params",
+            "test_registry_default_ids_labels_and_unknown_fallback",
+        ),
+        "tests/test_compositor_alpha.py": (
+            "test_alpha_epsilon_constant_and_premultiply_roundtrip",
+            "test_unpremultiply_alpha_edge_matrix",
+            "test_blur_hidden_bright_pixel_does_not_bleed",
+            "test_morphology_operates_on_premultiplied_rgba",
+            "test_every_blend_mode_matches_straight_alpha_reference",
+            "test_blend_edge_values_use_pinned_guards",
+            "test_porter_duff_six_modes_match_reference_table",
+            "test_every_node_kind_has_alpha_classification",
+            "test_no_duplicate_premultiply_formulas_outside_helpers",
+        ),
+        "tests/test_compositor_typed.py": (
+            "test_read_image_node_is_optional_and_degrades_to_transparent",
+            "test_read_image_relative_path_resolves_against_source_directory",
+            "test_read_image_missing_corrupt_and_unreadable_files_record_diagnostics",
+            "test_validation_accepts_unselected_unwired_switch_sockets_and_reports_selected",
+            "test_required_inputs_matrix_for_switch_and_regular_nodes",
+            "test_serialisation_keeps_every_socket_and_round_trips",
+            "test_schema_v3_exact_shape_keys_and_full_roundtrip",
+            "test_parse_graph_strict_accepts_valid_v3_and_returns_independent_graph",
+            "test_parse_graph_strict_rejects_each_malformed_shape_without_partial_graph",
+            "test_saved_v1_v2_graph_frame_key_is_offset",
+        ),
+        "tests/test_compositor_domain.py": (
+            "test_domain_policy_pinned_families",
+            "test_to_image_keeps_its_own_shape_without_fit",
+            "test_explicit_geometry_rejects_invalid_dimensions_before_allocating",
+            "test_every_generator_uses_context_dimensions",
+            "test_switch_output_follows_selected_socket_shape",
+            "test_combine_missing_domain_socket_falls_back_to_context_with_diagnostic",
+            "test_evaluate_and_evaluate_all_preserve_explicit_dimensions",
+            "test_multiple_viewers_may_have_different_dimensions",
+            "test_diagnostics_module_is_qt_free_single_model",
+            "test_isolated_evaluation_records_diagnostic_and_keeps_other_viewers",
+        ),
+        "tests/test_compositor_async.py": (
+            "test_lazy_switch_evaluates_only_selected_branch",
+            "test_switch_missing_selected_socket_no_fallback_strict_and_isolated",
+            "test_worker_pool_is_window_owned_single_thread_and_not_global",
+            "test_slow_job_does_not_block_event_loop_and_newest_result_wins",
+            "test_worker_executes_job_off_gui_thread_and_touches_no_widgets",
+            "test_source_reload_invalidates_input_and_dependents",
+            "test_window_reuses_cached_unaffected_branch_across_edits",
+            "test_graph_replacing_actions_advance_generation_and_clear_cache_or_invalidate",
+            "test_muted_spliceable_node_bypasses_processor_without_warning",
+            "test_muted_non_spliceable_warns_and_returns_safe_typed_defaults_isolated",
+            "test_muted_state_in_validation_cache_fingerprint_and_roundtrip",
+            "test_deterministic_seam_updates_all_pinned_callers_without_sleep",
+            "test_hide_parented_window_cleans_timers_workers_cache",
+        ),
+        "tests/test_compositor_io.py": (
+            "test_recipe_only_formats_return_none_and_keep_recipe",
+            "test_export_graph_writes_deterministic_v3_envelope_and_import_roundtrips",
+            "test_import_graph_rejects_malformed_wrong_format_version_and_invalid_graph",
+        ),
+        "tests/test_compositor_effects.py": (
+            "test_effect_fragment_to_from_dict_and_validation_roundtrip",
+            "test_extract_effect_two_node_and_multi_input_selection",
+            "test_apply_effect_to_graph_fresh_ids_positions_links_and_independence",
+            "test_builtin_effects_are_deterministic_nonempty_and_fully_populated",
+            "test_builtin_loader_reads_package_data_not_cwd_and_corrupt_directory_fails_loudly",
+        ),
+        "tests/test_compositor_window.py": (
+            "test_switching_the_source_keeps_the_node_setup_and_stores_it_for_the_new_path",
+            "test_window_source_switch_keeps_setup_disables_undo_and_cannot_restore_old_edits",
+            "test_saving_writes_png_and_exr_with_the_recipe",
+            "test_the_save_dialog_builds_and_exposes_its_choices",
+            "test_save_composite_exr_writes_scene_linear_hdr_with_recipe",
+            "test_compositor_save_dialog_defaults_exr_to_32_and_preserves_explicit_16",
+            "test_renderer_output_panel_exr_default_stays_16",
+            "test_window_write_forwards_sixth_display_transform_argument",
+            "test_save_composite_embeds_graph_json_for_compositor_saves",
+            "test_window_import_replaces_graph_one_undo_step_persists_and_refreshes",
+            "test_window_export_writes_current_graph_extension_and_handles_errors",
+            "test_window_recover_recovers_png_exr_svg_as_one_undo_step_and_persists",
+            "test_mute_shortcut_action_context_one_undo_and_protected_status",
+            "test_window_mute_action_persists_evaluates_bypass_warning_and_undo",
+        ),
+        "tests/test_compositor_inspect.py": (
+            "test_display_transform_selector_populated_from_registry_and_reflects_setting",
+            "test_inspect_action_opens_viewer_with_source_and_active_output_raw",
+            "test_readout_linear_hdr_display_transform_and_luma",
+            "test_inspect_interactions_never_evaluate_start_timers_or_edit_graph",
+            "test_transform_change_updates_open_inspect_viewer_no_eval",
+        ),
+        "tests/test_compositor_editor.py": (
+            "test_select_ctrl_shift_blank_click_and_primary_order",
+            "test_document_move_nodes_batch_one_undo_noop_unknown_and_nonfinite",
+            "test_multi_drag_moves_all_selected_same_delta_one_undo_redo",
+            "test_multi_delete_one_undo_skips_protected_and_cleans_links",
+            "test_duplicate_selected_primary_only_and_single_node_api_preserved",
+            "test_set_muted_many_one_undo_noop_order_and_protected",
+            "test_painter_state_muted_collapsed_selectable_draggable_and_theme_safe",
+            "test_selection_payload_roundtrip_internal_links_external_drop_and_deep_copy",
+            "test_parse_selection_payload_rejects_malformed_protected_cycle_and_bad_links",
+            "test_document_paste_nodes_fresh_ids_deep_copy_links_and_one_undo",
+            "test_save_selection_effect_action_availability_cancel_and_wp6_assertion_update",
+            "test_save_multi_node_selection_writes_valid_fxe_and_reapply_one_undo",
+            "test_save_single_node_selection_valid_effect",
+            "test_save_selection_invalid_boundary_protected_or_disconnected_no_mutation",
+            "test_saved_effect_selection_applies_and_selects_inserted_ids_and_undo",
+        ),
+        "tests/test_compositor_docs.py": (
+            "test_wp8_migration_appearance_section_has_all_required_notes_and_exact_values",
+            "test_wp8_pinned_test_ledger_audited_updated_and_documented",
+            "test_wp8_tests_cover_pinned_and_migration_contracts_at_collection_time",
+            "test_wp8_task_state_records_migration_ledger_and_wp8_exit",
+        ),
+        "tests/test_final_render.py": (
+            "test_exr_is_linear_premultiplied_and_carries_metadata",
+            "test_every_available_format_writes_and_png16_is_exact",
+        ),
+    }
+    environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    result = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", *required_by_file],
+                            cwd=ROOT, capture_output=True, text=True, timeout=120, env=environment)
+    assert result.returncode == 0, f"collection failed:\n{result.stdout}\n{result.stderr}"
+    collected: set[tuple[str, str]] = set()
+    for line in result.stdout.splitlines():
+        match = re.match(r"(tests/[\w/]+\.py)::([\w]+)", line.strip())
+        if match:
+            collected.add((match.group(1), match.group(2)))
+    missing = [(path, name) for path, names in required_by_file.items() for name in names
+               if (path, name) not in collected]
+    assert not missing, f"required compositor tests were not collected: {missing}"
+    removed_wait = "_evaluate" + "_now"
+    assert removed_wait not in result.stdout, "a collected node id still contains the removed wait helper"
+    assert ("tests/test_compositor.py", "test_setting_a_new_source_keeps_the_graph_and_its_history") in collected
+    assert ("tests/test_compositor_typed.py", "test_read_image_node_is_optional_and_degrades_to_transparent") in collected
+
+
+def test_wp8_task_state_records_migration_ledger_and_wp8_exit():
+    state = _read("TASK_STATE.md")
+    start = state.find("* **WP8-3")
+    assert start != -1, "TASK_STATE has no WP8-3 entry"
+    entry = state[start:]
+    lowered = entry.lower()
+
+    assert "migration" in lowered and "ledger" in lowered
+    assert "migration and intentional appearance changes" in lowered
+    assert "pinned-test update ledger" in lowered
+    assert "d1" in lowered and "d8" in lowered and "wp1" in lowered and "exit" in lowered
+    assert "no proxy path" in lowered
+    assert "no stale" in lowered or "stale opposite claims" in lowered
+
+    command = " ".join(_WP8_CANONICAL_COMMAND.split())
+    assert command in " ".join(entry.split()), "TASK_STATE WP8-3 entry does not record the exact test command"
+    assert "passed" in lowered and "skipped" in lowered
+    assert "WP8-3 is complete" in state
+    assert "wp8-3 is next" not in state.lower()
+
+    docs = _read("docs/compositor.md")
+    flat = " ".join(docs.split()).lower()
+    for token in ("no proxy path", "context.frame + offset", "1e-8", "#808080", "≈0.2159",
+                  "16 is half", "clear", "schema version 3"):
+        assert token in flat, f"docs values/thresholds are missing {token!r}"
