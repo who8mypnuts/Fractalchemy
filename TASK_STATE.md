@@ -2821,7 +2821,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 
 WP8-3 is complete; WP8-4 (update `TASK_STATE.md` and mark the original plan historical) is next.
 
-* **WP8-4 — update `TASK_STATE.md` and mark the original plan historical** (impl pending) —
+* **WP8-4 — update `TASK_STATE.md` and mark the original plan historical** (impl `3694c36`) —
   `TASK_STATE.md` now records the final compositor programme status in the repo itself: all work packages
   WP1–WP8 are complete and verified on branch `compositor`, with links into `docs/compositor.md` (the window /
   async + inspect, migration and intentional appearance changes, pinned-test update ledger, known limitations and
