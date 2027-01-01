@@ -2756,3 +2756,33 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP8-1 is complete; WP8-2 (final README and `docs/compositor.md` consistency pass) is next.
+
+* **WP8-2 — final README and `docs/compositor.md` consistency pass** (impl `5dcfe6f`) —
+  `docs/compositor.md` gains an overview sentence naming the headline features (asynchronous evaluation, effects,
+  mute, inspect viewer), a **Known limitations** section (no draft proxy preview, cooperative per-node/per-input
+  cancellation granularity that never interrupts C/SciPy calls, one-in/one-out effect boundaries, the protected
+  Input/Output limits, per-graph non-persisted undo) and the recipe bullet now names the PNG tEXt keyword `flame`
+  (`render/png_tiff.PARAMETERS_KEY`). The README compositor section gains an *Async, effects, mute and inspect*
+  bullet (linear EXR, inspect viewer, effects, mute, asynchronous evaluation) and the required relative link to
+  `docs/compositor.md`. Four pinned tests in `tests/test_compositor_docs.py`: the docs coverage matrix
+  (overview tokens, node/pipeline coverage, the four exact storage keys, the format matrix and recipe-only list,
+  the limitations, shortcuts and the offscreen command, plus the four stale-claim negatives); the README section
+  (link target exists, the six feature tokens, no stale claims); a real markdown link/anchor checker for both
+  files (GitHub-style slugs, fenced code skipped, external links ignored — no broken links found); and a
+  symbols/keys cross-check against the code constants (`io.GRAPHS_KEY`, `io.PRESETS_KEY`,
+  `io.DISPLAY_TRANSFORM_KEY`, `window.GEOMETRY_KEY`, `png_tiff.PARAMETERS_KEY`, the clipboard MIME/prefix, the
+  effect format/version and both graph metadata keys).
+
+### Verification (WP8-2)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py    # 22 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py tests/test_compositor_editor.py
+# 760 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP8-2 is complete; WP8-3 (migration/appearance notes and the pinned-test update ledger) is next.
