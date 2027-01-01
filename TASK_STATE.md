@@ -2582,3 +2582,37 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-5 is complete; WP7-6 (mute/bypass UI) is next.
+
+* **WP7-6 — mute/bypass UI, shortcut/context action, and visual state** (impl `0f6ca01`) —
+  `CompositorDocument.set_muted_many(ids, muted)` changes every existing eligible (non-Input/Output) node whose
+  state differs, in unique input order, as one `_apply` step; it returns the changed ids and records/announces
+  nothing on a no-op. `GraphCanvas` gains the shared `mute_selection()` (target = `Mute` while any eligible selected
+  node is unmuted, else `Unmute`; skips protected nodes with a status remark naming them; the selection and primary
+  never change), `can_mute_selection()` / `mute_action_label()` for the UI state and `painter_state(node_id)` with
+  the exact keys `selected / muted / dimmed / collapsed` (`dimmed == muted`). A bare `M` in the canvas
+  `keyPressEvent` (no window-level shortcut, so text fields keep typing M) and the node context-menu action call the
+  same method; the new window `mute_selected_action` lives in an *Edit* menu and its text/enabled state refreshes
+  through `_refresh_actions` on every selection/document change. `cells.paint_node` fades a muted cell toward the
+  canvas background (theme role, works collapsed); muted nodes stay selectable and draggable. Six pinned tests —
+  three in `tests/test_compositor_editor.py` (batch order/no-op/protected/dedup with one undo step, painter state
+  including light/dark palette grabs and drag/undo of a muted node, batch history accounting) and three in
+  `tests/test_compositor_window.py` (M key + action + context menu with protected status, mixed-selection targeting
+  and enablement refresh, and the window test proving persistence via `load_graph`, the inline bypass output,
+  clean undo recomputation without a stale cache, and the muted-generator warning in diagnostics/facts — noting
+  evaluation is lazy, so the generator must be reachable from an Output to warn). Canonical suite 731 passed /
+  6 skipped; ruff clean; tzero audit T-001/T-002 clean.
+
+### Verification (WP7-6)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_editor.py tests/test_compositor_window.py -k mute
+# 7 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py tests/test_compositor_editor.py
+# 731 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7-6 is complete; WP7-7 (copy/paste of selected nodes with internal links) is next.
