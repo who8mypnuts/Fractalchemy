@@ -2846,7 +2846,37 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py
 
 WP8-4 is complete; WP8-5 (final exit-criteria, code-quality, and regression audit) is next.
 
-## Compositor programme — final status (WP8-4)
+* **WP8-5 — final exit-criteria, code-quality, and regression audit** (impl `ade89b4`) —
+  `fractalchemy/compositor/__init__.py` now imports and lists the remaining pinned §1.3 public symbols
+  (`GRAPH_FORMAT`, `GRAPH_FORMAT_VERSION`, `export_graph`, `import_graph`, `read_embedded_graph`). Three pinned
+  audit tests in `tests/test_compositor_docs.py`: static correctness audit (shared `decode_colour_param` ownership,
+  no local transfer definitions in `nodes.py`/`evaluate.py`, renderer-local EXR transfer unchanged, no implicit
+  resampling in `to_image`/`process_node`/viewer image, single `EvaluationDiagnostic`, zero debug leftovers,
+  no duplicate colour/alpha/evaluate helpers, every pinned package symbol exported with submodule identity);
+  final exit-criteria/evidence checklist (D1–D8 and WP1–WP8 with docs controls/storage keys/formats/limitations,
+  writer/renderer unchanged evidence, cache/generation/no-second-evaluation evidence and exact canonical command);
+  writer/format regression audit (`SaveOptions` defaults, `save_image` signature, renderer defaults via
+  `FinalRenderSettings`/`OutputPanel` EXR default 16, and unchanged `tests/test_final_render.py` regressions).
+  `tests/test_compositor_window.py` gains `test_end_to_end_compositor_smoke_workflow_offscreen`: open 64×48
+  mid-grey source, exposure gain 2 + Time→Colour Ramp branch at frame 3, inspect viewer action A/B raw composite
+  checks, display-transform switch canvas/save change with zero new jobs, canvas `M` mute/unmute one undo per
+  change, Ctrl+C/Ctrl+V copy/paste fresh ids and one undo, Save Selection as Effect + Import Effect UI on another
+  wire one undo, `.fcomp.json` export/reset/import round-trip, recover embedded graph from saved PNG, EXR depth 32
+  linear + PNG depth 16 LDR with recipe/display checks, graph validation, no modal stalls, clean leak guard and
+  clipboard restoration. Full WP8-5 exit-criteria checklist is recorded in the final WP8-5 section below.
+
+### Verification (WP8-5)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py -k "exit_correctness or all_exit_criteria or final_exit_verification"
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_window.py::test_end_to_end_compositor_smoke_workflow_offscreen
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py tests/test_compositor_inspect.py tests/test_compositor_editor.py
+Result: 771 passed, 7 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP8-4 is complete; WP8-5 (final exit-criteria, code-quality, and regression audit) is complete (impl `ade89b4`).
+
+## Compositor programme — final status (WP8-5)
 
 All work packages **WP1–WP8 are completed and verified** on branch `compositor`: 59/59 tasks (WP1-1–WP1-6,
 WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1–WP6-8, WP7-1–WP7-9, WP8-1–WP8-5) are recorded in

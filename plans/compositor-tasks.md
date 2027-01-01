@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1–WP6-8, WP7-1–WP7-9, WP8-1, WP8-2, WP8-3 and WP8-4 are complete, tested and pushed on branch `compositor`; WP8-5 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1–WP6-8, WP7-1–WP7-9, WP8-1, WP8-2, WP8-3, WP8-4 and WP8-5 are complete, tested and pushed on branch `compositor` (59/59 tasks). Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -69,7 +69,7 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP8-2 — final README and docs/compositor.md consistency pass | Completed | `5dcfe6f` |
 | WP8-3 — Write migration/appearance notes and consolidate the pinned-test update ledger | Completed | `79d8507` |
 | WP8-4 — Update `TASK_STATE.md` and mark the original plan historical | Completed | `3694c36` |
-| Remaining tasks (WP8-5 onward) | Pending | — |
+| WP8-5 — Final exit-criteria, code-quality, and regression audit | Completed | `ade89b4` |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
