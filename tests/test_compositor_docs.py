@@ -1240,3 +1240,249 @@ def test_task_state_does_not_claim_uncommitted_external_markdown_required():
     for claim in ("external plan must be committed", "commit the external plan",
                   "external markdown file must be committed", "external plan is required"):
         assert claim not in lowered, f"TASK_STATE claims the external plan is required: {claim!r}"
+
+
+# --- WP8-5: final exit-criteria, code-quality and regression audit -------------------------------------------------
+_PINNED_PUBLIC_SYMBOLS = {
+    "colour": ("linear_to_srgb", "srgb_to_linear", "decode_colour_param", "display_transform_ids",
+               "display_transform_label", "apply_display_transform", "to_display_uint16", "to_display_rgba8"),
+    "alpha": ("ALPHA_EPSILON", "premultiply", "unpremultiply", "safe_alpha", "run_premultiplied",
+              "sample_premultiplied", "shift_premultiplied"),
+    "nodes": ("DomainPolicy", "DOMAIN_POLICIES", "domain_policy", "resolve_domain", "required_inputs",
+              "is_spliceable", "ALPHA_CLASSIFICATIONS", "alpha_category", "alpha_coverage_problems"),
+    "diagnostics": ("EvaluationDiagnostic", "EvaluationError"),
+    "cache": ("EVALUATION_VERSION", "NodeCache", "CacheStats", "fingerprint_node"),
+    "evaluate": ("EvaluationResult", "EvaluationCancelled", "evaluate_job"),
+    "graph": ("parse_graph_strict",),
+    "effects": ("EffectFragment", "extract_effect", "apply_effect_to_graph", "builtin_effects",
+                "load_effect_file", "save_effect_file", "ensure_effect_extension"),
+    "io": ("GRAPH_FORMAT", "GRAPH_FORMAT_VERSION", "export_graph", "import_graph", "read_embedded_graph"),
+    "clipboard": ("MIME_TYPE", "TEXT_PREFIX", "selection_payload", "serialize_payload",
+                  "parse_selection_payload"),
+}
+
+
+def test_exit_correctness_audit_helpers_and_no_duplicate_colour_or_coercion_helpers():
+    import importlib
+
+    # Shared colour ownership: nodes delegates to colour.decode_colour_param; evaluate only re-exports.
+    nodes_text = _read("fractalchemy/compositor/nodes.py")
+    nodes_tree = ast.parse(nodes_text)
+    function_names = {node.name for node in ast.walk(nodes_tree) if isinstance(node, ast.FunctionDef)}
+    assert "_linear_to_srgb" not in function_names and "_srgb_to_linear" not in function_names
+    assert not {"linear_to_srgb", "srgb_to_linear", "decode_colour_param"} & function_names
+    colour = next(node for node in ast.walk(nodes_tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == "_colour")
+    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+               and node.func.id == "decode_colour_param" for node in ast.walk(colour))
+    assert "_colour(" in nodes_text and "decode_colour_param" in nodes_text
+
+    evaluate_text = _read("fractalchemy/compositor/evaluate.py")
+    evaluate_tree = ast.parse(evaluate_text)
+    evaluate_defs = {node.name for node in ast.walk(evaluate_tree) if isinstance(node, ast.FunctionDef)}
+    assert not {"linear_to_srgb", "srgb_to_linear", "decode_colour_param", "_linear_to_srgb",
+                "_srgb_to_linear", "to_display_uint16", "to_display_rgba8"} & evaluate_defs
+    colour_module = importlib.import_module("fractalchemy.compositor.colour")
+    evaluate_module = importlib.import_module("fractalchemy.compositor.evaluate")
+    for name in ("linear_to_srgb", "to_display_uint16", "to_display_rgba8"):
+        assert getattr(evaluate_module, name) is getattr(colour_module, name)
+
+    # The renderer's own EXR transfer stays local for renderer compatibility.
+    exr_text = _read("fractalchemy/render/exr.py")
+    exr_tree = ast.parse(exr_text)
+    exr_defs = {node.name: node for node in ast.walk(exr_tree) if isinstance(node, ast.FunctionDef)}
+    assert "srgb_to_linear" in exr_defs and "0.04045" in ast.get_source_segment(exr_text, exr_defs["srgb_to_linear"])
+    assert '"srgb_to_linear"' in exr_text
+
+    # Output shape validation never coerces: to_image keeps its own shape unless fit=True; process_node keeps output.
+    nodes_tree = ast.parse(nodes_text)
+    to_image = next(node for node in nodes_tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "to_image")
+    kwarg_names = [arg.arg for arg in to_image.args.kwonlyargs]
+    fit_index = kwarg_names.index("fit")
+    fit_default = to_image.args.kw_defaults[fit_index]
+    assert isinstance(fit_default, ast.Constant) and fit_default.value is False
+    resample_guarded: list[bool] = []
+
+    def _visit(node, guarded: bool = False):
+        if isinstance(node, ast.If):
+            guarded = guarded or any(isinstance(item, ast.Name) and item.id == "fit"
+                                     for item in ast.walk(node.test))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_resample_image":
+            resample_guarded.append(guarded)
+        for child in ast.iter_child_nodes(node):
+            _visit(child, guarded)
+
+    _visit(to_image)
+    assert resample_guarded and all(resample_guarded)
+    process_node = next(node for node in nodes_tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "process_node")
+    coerced_calls = {node.func.id for node in ast.walk(process_node)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    assert not {"to_image", "to_mask", "to_scalar", "_fit_channels", "_resample_image", "_fit_shape",
+                "_conversion_target"} & coerced_calls
+    returns = [node for node in process_node.body if isinstance(node, ast.Return)]
+    assert returns and isinstance(returns[-1].value, ast.Name) and returns[-1].value.id == "outputs"
+
+    viewer_image_source = _function_source("fractalchemy/compositor/evaluate.py", "viewer_image")
+    assert "_viewer_rgba" in viewer_image_source and "to_image(" not in viewer_image_source
+    assert "to_image(" not in evaluate_text.split("def viewer_image", 1)[1].split("    def ", 1)[0]
+
+    # Exactly one EvaluationDiagnostic class model, owned by diagnostics.py.
+    diagnostic_classes = []
+    for path in sorted((ROOT / "fractalchemy" / "compositor").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if any(isinstance(node, ast.ClassDef) and node.name == "EvaluationDiagnostic" for node in ast.walk(tree)):
+            diagnostic_classes.append(path.name)
+    assert diagnostic_classes == ["diagnostics.py"]
+    for directory in (ROOT / "fractalchemy" / "compositor", ROOT / "fractalchemy" / "ui" / "compositor"):
+        for path in sorted(directory.rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name):
+                        assert node.func.id not in ("print", "breakpoint"), f"{path}: debug call {node.func.id}"
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == "set_trace":
+                        raise AssertionError(f"{path}: pdb.set_trace call")
+            assert "pdb.set_trace" not in text and "print(" not in text and "breakpoint(" not in text, \
+                f"{path}: debug leftover"
+
+    # No duplicate evaluate/alpha/colour helper definitions outside their owning modules.
+    owners = {
+        "linear_to_srgb": "colour.py", "srgb_to_linear": "colour.py", "decode_colour_param": "colour.py",
+        "premultiply": "alpha.py", "unpremultiply": "alpha.py", "safe_alpha": "alpha.py",
+        "run_premultiplied": "alpha.py", "run_gaussian": "alpha.py", "sample_plane": "alpha.py",
+        "sample_premultiplied": "alpha.py", "shift_plane": "alpha.py", "shift_premultiplied": "alpha.py",
+        "evaluate": "evaluate.py", "evaluate_all": "evaluate.py", "evaluate_job": "evaluate.py",
+    }
+    for directory in (ROOT / "fractalchemy" / "compositor", ROOT / "fractalchemy" / "ui" / "compositor"):
+        for path in sorted(directory.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name in owners:
+                    assert directory.name == "ui" or path.name == owners[node.name], \
+                        f"duplicate helper {node.name} in {path}"
+
+    # Every pinned §1.3 public symbol is imported and listed in fractalchemy.compositor.__all__, with submodule identity.
+    package = importlib.import_module("fractalchemy.compositor")
+    for module_name, symbols in _PINNED_PUBLIC_SYMBOLS.items():
+        module = importlib.import_module(f"fractalchemy.compositor.{module_name}")
+        for symbol in symbols:
+            assert hasattr(package, symbol), f"fractalchemy.compositor does not export {symbol}"
+            assert symbol in package.__all__, f"fractalchemy.compositor.__all__ misses {symbol}"
+            assert getattr(package, symbol) is getattr(module, symbol), \
+                f"{symbol} does not match fractalchemy.compositor.{module_name}.{symbol}"
+    assert not any(name.startswith("old_") for name in package.__all__)
+
+
+def test_all_exit_criteria_evidence_and_decisions_d1_d8_recorded():
+    state = _read("TASK_STATE.md")
+    section = _heading_section(state, ("wp8-5", "exit-criteria"))
+    assert section, "TASK_STATE.md has no WP8-5 final exit-criteria section"
+    plain = " ".join(section.split())
+    lowered = plain.lower()
+
+    # Every decision D1–D8 and every WP1–WP8 exit is recorded.
+    for number in range(1, 9):
+        assert re.search(rf"\bD{number}\b", section), f"final checklist misses decision D{number}"
+        assert re.search(rf"\bWP{number}\b", section), f"final checklist misses work package WP{number}"
+    decision_tokens = (
+        "straight-alpha", "premultiplied", "1e-8", "alpha contract", "inherit", "generator", "explicit",
+        "combine", "domain", "save_linear_image", "scene-linear", "display-transform registry", "32", "16",
+        "#808080", "decode_colour_param", "linearised", "snapshot", "generation", "lazy", "mute", "cache",
+        "no proxy", "schema v3", ".fcomp.json", ".fxe.json", "embedded", "inspect viewer", "copy/paste",
+        "multi-selection", "no second evaluation", "never trigger evaluation", "read image", "time", "offset",
+        "frame", "source switch", "clears", "keyboard", "shortcuts", "async", "export/import", "effects",
+        "inspect/editor",
+    )
+    missing = [token for token in decision_tokens if token not in lowered]
+    assert not missing, f"final exit-criteria checklist misses {missing}"
+
+    # Docs match implemented controls, keys, formats and limitations.
+    docs = _read("docs/compositor.md")
+    docs_flat = " ".join(docs.split()).lower()
+    for key in ("compositor/graphs", "compositor/presets", "compositor/display_transform", "compositor/geometry"):
+        assert f"`{key}`" in docs and key in lowered
+    for token in ("fractalchemy_graph", "fractalchemy:graph", "<!--fractalchemy_graph", "tiff", "jpeg", "webp",
+                  "avif", "heif", "jxl", "bmp", "no proxy path", "linear exr", "display-transform registry",
+                  "alpha contract", "known limitations", "no draft proxy preview", "cancellation granularity",
+                  "one-in/one-out", "protected nodes"):
+        assert token in docs_flat, f"docs/compositor.md misses the audited token {token!r}"
+    assert "display-referred exr" not in docs_flat
+    assert "### shortcuts" in docs_flat
+
+    # Writer/renderer normal path unchanged; cache bounds/generation/no second evaluation evidence; no blockers.
+    for token in ("writer", "renderer", "unchanged", "renderer callers were left untouched",
+                  "test_final_render.py::test_exr_is_linear_premultiplied_and_carries_metadata",
+                  "test_final_render.py::test_every_available_format_writes_and_png16_is_exact",
+                  "test_final_render.py::test_save_image_defaults_and_exr_behaviour_unchanged",
+                  "test_cache_put_get_lru_byte_bound_and_copy_isolation",
+                  "test_generation_advance_sets_cancel_and_cancelled_job_does_not_apply",
+                  "test_inspect_interactions_never_evaluate_start_timers_or_edit_graph",
+                  "test_transform_change_updates_open_inspect_viewer_no_eval",
+                  "cache byte bound", "generation cancellation", "no second evaluation",
+                  "unresolved blockers: none"):
+        assert token in lowered, f"final exit-criteria checklist misses evidence {token!r}"
+    for suite in ("tests/test_compositor_async.py", "tests/test_compositor_inspect.py",
+                  "tests/test_compositor_window.py", "tests/test_compositor_docs.py"):
+        assert suite in section
+    assert re.search(r"\d+ passed, \d+ skipped", section), "final checklist records no test result"
+    assert "ruff check ." in section and "all checks passed" in lowered
+
+    command = " ".join(_WP8_CANONICAL_COMMAND.split())
+    assert command in plain, "final checklist does not record the exact offscreen compositor command"
+    docs_command = " ".join(_WP8_COMMAND.split())
+    assert docs_command in " ".join(docs.split()), "docs Verification section lost the exact offscreen command"
+    assert "no unresolved blockers" in lowered or "unresolved blockers: none" in lowered
+    assert state.index("## Compositor WP8-5") > state.index("## Compositor programme — final status")
+
+
+def test_final_exit_verification_command_and_writer_regressions(qapp, tmp_path):
+    import inspect
+
+    from fractalchemy.render.final_settings import FinalRenderSettings
+    from fractalchemy.render.output import SaveOptions, save_image
+    from fractalchemy.ui.render_output_panel import OutputPanel
+
+    state = _read("TASK_STATE.md")
+    section = _heading_section(state, ("wp8-5", "exit-criteria"))
+    assert section, "TASK_STATE.md has no WP8-5 final exit-criteria section"
+    command = " ".join(_WP8_CANONICAL_COMMAND.split())
+    assert command in " ".join(section.split())
+    for module in _WP8_COMPOSITOR_TEST_FILES:
+        assert module in section, f"final verification command/evidence misses {module}"
+    assert "tests/test_final_render.py" in section and "writer" in section.lower() and "render" in section.lower()
+
+    options = SaveOptions()
+    assert (options.depth, options.transparent, options.quality, options.lossless, options.parameters,
+            options.attributes, options.parameters_key, options.graph_json) == (
+        8, False, 95, False, "", {}, "flame", "")
+    assert list(inspect.signature(save_image).parameters) == ["image", "path", "fmt", "options"]
+    defaults = FinalRenderSettings()
+    assert (defaults.depth, defaults.output_format, defaults.transparent, defaults.lossy_quality,
+            defaults.lossless, defaults.embed_parameters, defaults.save_incomplete,
+            defaults.details_format) == (8, "png", False, 95, False, True, True, "md")
+
+    panel = OutputPanel()
+    try:
+        panel.set_path(str(tmp_path / "renderer.exr"))
+        assert panel.depth.currentData() == 16                       # renderer dialog default stays half/16
+        assert panel.read(FinalRenderSettings()).depth == 16
+    finally:
+        panel.deleteLater()
+
+    final_render = _read("tests/test_final_render.py")
+    required = (
+        "test_exr_is_linear_premultiplied_and_carries_metadata",
+        "test_every_available_format_writes_and_png16_is_exact",
+        "test_save_image_defaults_and_exr_behaviour_unchanged",
+    )
+    for name in required:
+        assert f"def {name}(" in final_render, f"writer regression test {name} is missing"
+    environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", *[f"tests/test_final_render.py::{name}" for name in required]],
+        cwd=ROOT, capture_output=True, text=True, timeout=180, env=environment)
+    assert result.returncode == 0, f"writer regressions failed:\n{result.stdout}\n{result.stderr}"
+    assert "3 passed" in result.stdout or "2 passed, 1 skipped" in result.stdout   # OpenEXR is optional

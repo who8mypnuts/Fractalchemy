@@ -69,6 +69,9 @@ def _png8(path: Path, rgba: tuple[int, int, int, int], size: tuple[int, int] = (
     return path
 
 
+write_png8 = _png8
+
+
 def _qimage_rgba(image: QImage) -> np.ndarray:
     """A QImage's pixels as an `(H, W, 4)` uint8 array, for byte-for-byte preview comparisons."""
     converted = image.convertToFormat(QImage.Format.Format_RGBA8888)
@@ -3671,3 +3674,223 @@ def test_copy_excludes_protected_and_paste_repeated_independent(compositor_windo
         assert window.wait_for_evaluation(5.0)
     finally:
         clipboard.setMimeData(saved)
+
+
+def test_end_to_end_compositor_smoke_workflow_offscreen(test_transform, compositor_window, monkeypatch, tmp_path, qapp):
+    """WP8-5: the full offscreen open→edit→frame→inspect→mute/paste→effect→graph→recover→save smoke flow."""
+    from PySide6.QtWidgets import QApplication
+
+    from fractalchemy.compositor.colour import srgb_to_linear
+
+    window, _settings = compositor_window
+    clipboard = QApplication.clipboard()
+    saved_mime = clipboard.mimeData()
+    saved_formats = list(saved_mime.formats()) if saved_mime is not None else None
+    saved_text = saved_mime.text() if saved_mime is not None else None
+    warnings: list = []
+    monkeypatch.setattr(window_module.QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args))
+    monkeypatch.setattr(window_module.QMessageBox, "question",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected modal question")))
+    try:
+        source = write_png8(tmp_path / "source.png", (128, 128, 128, 255), size=(64, 48))
+        window.open_with_path(source)
+        graph = window.document.graph
+        viewer = graph.viewer_node()
+        exposure = window.document.add_node("exposure", 160.0, 120.0, {"gain": 2.0})
+        blur = window.document.add_node("blur", 360.0, 120.0)
+        time_node = window.document.add_node("time", 160.0, 380.0)
+        ramp = window.document.add_node("color_ramp", 360.0, 380.0)
+        second_viewer = window.document.add_viewer(620.0, 380.0)
+        window.document.connect(graph.input_node().id, exposure.id)
+        window.document.connect(exposure.id, blur.id)
+        window.document.connect(blur.id, viewer.id)
+        window.document.connect(time_node.id, ramp.id)
+        window.document.connect(ramp.id, second_viewer.id)
+        window.set_frame(3)
+        assert window.evaluate_sync()
+        assert window.document.graph.validate() == []
+        raw_composite = window.composite.copy()
+        expected_linear = float(srgb_to_linear(np.float32(128 / 255.0))) * 2.0
+        assert raw_composite.shape == (48, 64, 4)
+        np.testing.assert_allclose(raw_composite[..., :3], expected_linear, rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(raw_composite[..., 3], 1.0, atol=1e-6)
+        ramp_composite = window._composites[second_viewer.id]
+        assert ramp_composite.shape == (48, 64, 4)
+        np.testing.assert_allclose(ramp_composite[..., :3], 1.0, atol=1e-6)   # frame 3 clipped to white
+
+        # Inspect viewer action: B is the active raw composite, with the same dimensions and pixels.
+        jobs = _job_spy(window)
+        window.inspect_action.trigger()
+        qapp.processEvents()
+        assert window.inspect_viewer is not None and window.inspect_action.isChecked()
+        assert not window.inspect_dialog.isModal()
+        inspect_viewer = window.inspect_viewer
+        assert inspect_viewer._images["B"].shape == raw_composite.shape
+        np.testing.assert_array_equal(inspect_viewer._images["B"], raw_composite)
+        expected_display = rgba_to_qimage(to_display_rgba8(raw_composite, window.display_transform))
+        np.testing.assert_array_equal(_qimage_rgba(inspect_viewer.display_qimage("B")), _qimage_rgba(expected_display))
+        assert jobs == []
+
+        # Display transform switch: canvas and display saves change without scheduling a new job.
+        before_canvas = _qimage_rgba(window.canvas.viewer_image(viewer.id))
+        before_png = tmp_path / "display-before.png"
+        display_png = tmp_path / "display.png"
+        window._write(before_png, output_format("png"), SaveOptions(depth=16))
+        combo = window.display_transform_combo
+        combo.setCurrentIndex(combo.findData(test_transform))
+        qapp.processEvents()
+        assert window.display_transform == test_transform
+        after_canvas = _qimage_rgba(window.canvas.viewer_image(viewer.id))
+        assert not np.array_equal(after_canvas, before_canvas)
+        np.testing.assert_array_equal(after_canvas, to_display_rgba8(raw_composite, test_transform))
+        np.testing.assert_array_equal(_qimage_rgba(inspect_viewer.display_qimage("B")),
+                                      to_display_rgba8(raw_composite, test_transform))
+        window._write(display_png, output_format("png"), SaveOptions(depth=16))
+        before_pixels, after_pixels = read_png16(before_png), read_png16(display_png)
+        assert before_pixels.shape[:2] == after_pixels.shape[:2] == (48, 64)
+        assert not np.array_equal(before_pixels[..., :3], after_pixels[..., :3])
+        expected_u16 = to_display_uint16(raw_composite, test_transform)
+        np.testing.assert_allclose(after_pixels[..., :3], expected_u16[..., :3], atol=1)
+        assert jobs == []
+        graph_at_png_save = window.document.graph.to_dict()
+        assert window.inspect_action.isChecked()
+
+        # Focused canvas Key_M mutes then unmutes the selected exposure: one undo step per actual change.
+        canvas = window.canvas
+        canvas.update()
+        canvas.setFocus()
+        canvas.set_selection([exposure.id])
+        undo_steps = len(window.document._undo)
+        QTest.keyClick(canvas, Qt.Key.Key_M)
+        assert window.document.graph.nodes[exposure.id].muted
+        assert len(window.document._undo) == undo_steps + 1
+        assert window.wait_for_evaluation(5.0)
+        QTest.keyClick(canvas, Qt.Key.Key_M)
+        assert not window.document.graph.nodes[exposure.id].muted
+        assert len(window.document._undo) == undo_steps + 2
+        assert window.wait_for_evaluation(5.0)
+
+        # Copy/paste selected exposure+blur with canvas focus: fresh ids and one undo step.
+        canvas.set_selection([exposure.id, blur.id])
+        canvas.setFocus()
+        nodes_before = set(window.document.graph.nodes)
+        undo_steps = len(window.document._undo)
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        QTest.keyClick(canvas, Qt.Key.Key_C, ctrl)
+        QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)
+        assert window.wait_for_evaluation(5.0)
+        fresh = canvas.selected_ids()
+        assert len(fresh) == 2 and set(fresh).isdisjoint(nodes_before)
+        assert len(window.document._undo) == undo_steps + 1
+        copied = window.document.graph.nodes
+        assert [copied[node_id].kind for node_id in fresh] == ["exposure", "blur"]
+        assert copied[fresh[0]].params["gain"] == 2.0
+        window.document.undo()                                   # drop the disconnected copies; keep the graph valid
+        assert window.wait_for_evaluation(5.0)
+        assert set(window.document.graph.nodes) == nodes_before
+
+        # Save Selection as Effect to tmp_path, then apply it through the Import Effect UI on another wire.
+        canvas.set_selection([exposure.id, blur.id])
+        effect_name_calls: list = []
+        monkeypatch.setattr(window_module.QInputDialog, "getText",
+                            lambda *args, **kwargs: effect_name_calls.append(args) or ("Smoke Effect", True))
+        effect_target = tmp_path / "smoke-effect"
+        monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName",
+                            lambda *args, **kwargs: (str(effect_target), ""))
+        graph_before = window.document.graph.to_dict()
+        undo_steps = len(window.document._undo)
+        window.save_selection_effect_action.trigger()
+        effect_file = tmp_path / "smoke-effect.fxe.json"
+        assert effect_file.exists() and effect_name_calls
+        assert window.document.graph.to_dict() == graph_before
+        assert len(window.document._undo) == undo_steps and warnings == []
+
+        target_link = next(link for link in window.document.graph.links if link.target == viewer.id)
+        assert canvas.select_link(target_link) is True
+        assert window.import_effect_action.isEnabled()
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                            lambda *args, **kwargs: (str(effect_file), ""))
+        graph_before_apply = window.document.graph.to_dict()
+        nodes_before_apply = set(window.document.graph.nodes)
+        undo_steps = len(window.document._undo)
+        window.import_effect_action.trigger()
+        assert window.wait_for_evaluation(5.0)
+        inserted = [node_id for node_id in window.document.graph.nodes if node_id not in nodes_before_apply]
+        assert len(inserted) == 2 and window.document.graph.validate() == []
+        assert len(window.document._undo) == undo_steps + 1
+        assert canvas.selected_ids() == inserted
+        assert window.document.graph.to_dict() != graph_before_apply and warnings == []
+
+        # Export .fcomp.json, reset to default, then import the exported graph round-trip.
+        monkeypatch.setattr(window_module.QFileDialog, "getSaveFileName",
+                            lambda *args, **kwargs: (str(tmp_path / "smoke-graph"), ""))
+        graph_before_export = window.document.graph.to_dict()
+        window.export_graph_action.trigger()
+        exported = tmp_path / "smoke-graph.fcomp.json"
+        assert exported.exists()
+        assert window.document.reset_to_default()
+        assert window.wait_for_evaluation(5.0)
+        assert window.document.graph.to_dict() != graph_before_export
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                            lambda *args, **kwargs: (str(exported), ""))
+        window.import_graph_action.trigger()
+        assert window.wait_for_evaluation(5.0)
+        assert window.document.graph.to_dict() == graph_before_export
+        assert window.document.graph.validate() == []
+
+        # Recover the embedded graph from the saved PNG via the explicit UI action.
+        monkeypatch.setattr(window_module.QFileDialog, "getOpenFileName",
+                            lambda *args, **kwargs: (str(display_png), ""))
+        undo_steps = len(window.document._undo)
+        window.recover_graph_action.trigger()
+        assert window.wait_for_evaluation(5.0)
+        assert window.document.graph.to_dict() == graph_at_png_save
+        assert window.document.graph.validate() == []
+        assert len(window.document._undo) == undo_steps + 1
+        assert window.statusBar().currentMessage().startswith("Recovered")
+
+        # Save EXR depth 32 linear and PNG depth 16 LDR with recipe; verify dims, metadata and values.
+        raw_composite = window.composite.copy()
+        assert raw_composite.shape == (48, 64, 4)
+        exr_path = tmp_path / "final-linear.exr"
+        png_path = tmp_path / "final-display.png"
+        for target, depth in ((exr_path, 32), (png_path, 16)):
+            options = SaveOptions(depth=depth)
+            monkeypatch.setattr(window_module, "CompositorSaveDialog",
+                                lambda _default, _parent=None, t=target, o=options: _StubSaveDialog(t, o))
+            window.save_as()
+            assert target.exists()
+        attrs = read_exr_attributes(exr_path)
+        assert attrs["fractalchemy:colorspace"] == "linear Rec.709 / sRGB primaries; scene-linear float values"
+        recipe_text = read_embedded_parameters(exr_path, "compositor")
+        assert recipe_text is not None and "Fractalchemy compositor recipe" in recipe_text
+        assert "Exposure" in recipe_text and "gain=" in recipe_text
+        assert attrs["fractalchemy:recipe"] == recipe_text
+        planes = read_exr_planes(exr_path)
+        assert planes["R"].shape == (48, 64)
+        assert "A" not in planes
+        for channel in ("R", "G", "B"):
+            np.testing.assert_allclose(planes[channel], expected_linear, rtol=1e-4, atol=1e-6)
+        recovered_exr, exr_error = read_embedded_graph(exr_path)
+        assert exr_error is None and recovered_exr.to_dict() == window.document.graph.to_dict()
+        assert read_embedded_parameters(png_path, "compositor") == recipe_text
+        png_pixels = read_png16(png_path)
+        assert png_pixels.shape[:2] == (48, 64)
+        expected_u16 = to_display_uint16(raw_composite, window.display_transform)
+        np.testing.assert_allclose(png_pixels[..., :3], expected_u16[..., :3], atol=1)
+        if png_pixels.shape[2] == 4:
+            assert np.all(png_pixels[..., 3] == 65535)
+        recovered_png, png_error = read_embedded_graph(png_path)
+        assert png_error is None and recovered_png.to_dict() == window.document.graph.to_dict()
+        assert warnings == []
+
+        # No modal stalls, clean graph and no active timer/threads while the window is still open.
+        assert window.document.graph.validate() == []
+        assert not window._timer.isActive()
+        assert window._worker_pool.activeThreadCount() == 0
+        assert window.inspect_action.isChecked() and window.inspect_viewer is not None
+    finally:
+        clipboard.setMimeData(saved_mime)
+    restored = clipboard.mimeData()
+    assert (list(restored.formats()) if restored is not None else None) == saved_formats
+    assert (restored.text() if restored is not None else None) == saved_text

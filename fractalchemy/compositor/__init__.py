@@ -23,6 +23,7 @@ from .effects import (EffectFragment, apply_effect_to_graph, builtin_effects, en
 from .evaluate import (EvaluationResult, GraphEvaluator, evaluate, evaluate_all, evaluate_job, recipe)
 from .graph import CompositorGraph, GraphNode, Link, parse_graph_strict, sockets_compatible
 from .images import ImageLoadError, LoadedImage, load_image
+from .io import GRAPH_FORMAT, GRAPH_FORMAT_VERSION, export_graph, import_graph, read_embedded_graph
 from .nodes import (ADDABLE_KINDS, ALPHA_CATEGORIES, ALPHA_CLASSIFICATIONS, BLEND_MODES, DOMAIN_POLICIES,
                     DOMAIN_POLICY_KINDS, MAX_IMAGE_DIMENSION, DomainPolicy, EvalContext, NODE_KINDS, NodeKind,
                     ParamSpec, SocketSpec,
@@ -53,6 +54,11 @@ __all__ = [
     "ImageLoadError",
     "LoadedImage",
     "load_image",
+    "GRAPH_FORMAT",
+    "GRAPH_FORMAT_VERSION",
+    "export_graph",
+    "import_graph",
+    "read_embedded_graph",
     "ALPHA_EPSILON",
     "premultiply",
     "unpremultiply",
