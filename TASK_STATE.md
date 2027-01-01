@@ -2785,4 +2785,37 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
-WP8-2 is complete; WP8-3 (migration/appearance notes and the pinned-test update ledger) is next.
+
+* **WP8-3 — migration/appearance notes and the consolidated pinned-test update ledger** (impl `79d8507`) —
+  `docs/compositor.md` now carries the consolidated **Migration and intentional appearance changes** section
+  covering (a)–(h) with exact values: alpha-correct filters/resampling/compositing, six-mode Porter-Duff and 15
+  blend modes, premultiplied RGBA morphology (intentional colour change), hidden RGB, `1e-8` epsilon and unchanged
+  opaque outputs; colour `#808080` → linear `≈0.2159`/`≈0.216`/`≈0.2158605` with white/black unchanged and
+  `color_space` explicit; scene-linear HDR EXR with associated alpha, depth 16 = half / float16, all other depths
+  float32, dialog default 32, explicit 16-bit preserved, Standard sRGB registry for preview and LDR save; Time
+  `frame` key retained as offset default 0 emitting `context.frame + offset`, Frame control default 0 session state;
+  source switch keeps graph and clears undo/redo; Read Image relative paths resolve the source directory, stored
+  unchanged, missing files diagnostic; schema version 3 tolerant vs strict readers, preserved `compositor/graphs`,
+  `compositor/presets`, `compositor/display_transform` and `compositor/geometry` keys, render-window handoffs,
+  `.fcomp.json` / `.fxe.json` / embedded PNG/EXR/SVG matrix, recipe-only formats and no proxy path; and unchanged
+  renderer `save_image`, `SaveOptions()` defaults, `OutputPanel` 16-bit display-referred default and dialogs.
+  The section includes the **pinned-test update ledger** table with every §1.5 entry, its owning task and final
+  assertion; README links the migration anchor. Four pinned tests in `tests/test_compositor_docs.py`: section
+  coverage with exact tokens/values and stale-opposite-claim negatives; source audit of every pinned ledger test
+  and location (unchanged sRGB numbers, source-switch history cleared, Read Image diagnostic, schema v3, six-arg
+  save lambdas, EXR/PNG linear assertions, switch validation/lazy call counts, removed wait helper, Time offset);
+  collection-time `pytest --collect-only` audit of the hard-coded WP1–WP7 required test names plus pinned tests
+  (original source-switch and Read Image names retained, no removed wait-helper node); and a TASK_STATE audit.
+  Cross-check: D1–D8 decisions and WP1–WP7 exit evidence are recorded in TASK_STATE/plans, no proxy path is
+  documented, docs values/thresholds are exact, and no stale opposite claims remain.
+
+### Verification (WP8-3)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py -k "wp8_migration or wp8_pinned or wp8_tests or wp8_task"
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py tests/test_compositor_inspect.py tests/test_compositor_editor.py
+# 26 passed (docs); 764 passed, 6 skipped (canonical compositor suite)
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP8-3 is complete; WP8-4 (update `TASK_STATE.md` and mark the original plan historical) is next.
