@@ -2423,7 +2423,7 @@ extract/apply behave as pinned (validation before mutation, fresh ids, one undo 
 from package data and validate; embedded-graph recovery is explicit-only and recipe metadata is never parsed as a
 graph. WP6 is complete; WP7-1 (display-transform selector) is next.
 
-## Compositor WP7 — inspect viewer and editor conveniences (in progress)
+## Compositor WP7 — inspect viewer and editor conveniences (WP7 complete)
 
 * **WP7-1 — add the shared display-transform selector and wire viewer/LDR export** (impl `18d9bcc`) —
   `CompositorWindow` gains the visible toolbar combo `display_transform_combo` (object name pinned), populated
@@ -2691,3 +2691,34 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7-8 is complete; WP7-9 (inspect viewer / display transform / editor conveniences docs) is next.
+
+* **WP7-9 — document the inspect viewer, display transform and editor conveniences (WP7)** (impl `346aae3`) —
+  `docs/compositor.md` now documents everything WP7 introduced: the display-transform selector (shared
+  `compositor/display_transform` settings key, only Standard sRGB initially, preview and LDR saves re-converted
+  from the stored raw arrays without re-evaluating the graph while EXR stays scene-linear); the inspect viewer
+  (*View ▸ Inspect Viewer*, raw source A / active Output B, independent Fit/100% + pan over the checkerboard,
+  channel views `RGB/R/G/B/A/Luma`, the pixel readout with the Rec.709 luma formula
+  `0.2126·R + 0.7152·G + 0.0722·B` at full float precision, and the explicit statement that inspecting never runs
+  a second evaluation); the multi-selection, mute, copy/paste and Save Selection as Effect rules (an extractable
+  selection needs exactly one incoming and one outgoing boundary link). A new **Shortcuts** section lists the
+  actual bindings: the canvas keys apply only while the canvas has focus, and there are deliberately
+  no window-level copy/paste/mute shortcuts — text editors keep their own keys — and the standard menu
+  accelerators follow the platform mapping (`⌘` on macOS) while the explicit bindings use the Control key (`⌃`). Two new
+  pinned docs tests in `tests/test_compositor_docs.py` cover the tokens and this log (replacing the WP6-era
+  "deferred to WP7-8" assertion); the suite teardown leak guard asserts every window leaves no timers or worker
+  threads behind.
+
+### Verification (WP7-9)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_inspect.py tests/test_compositor_editor.py \
+    tests/test_compositor_window.py tests/test_compositor_effects.py   # 238 passed, 1 skipped
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py \
+    tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py \
+    tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py \
+    tests/test_compositor_inspect.py tests/test_compositor_editor.py
+# 750 passed, 6 skipped
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP7 is complete; WP8-1 (consolidate verification fixtures and the no-thread/no-timer guard) is next.

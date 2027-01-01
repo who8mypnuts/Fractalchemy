@@ -2,7 +2,7 @@
 
 Source plan: `/home/stan/.opencode/plan/compositor-improvements-plan.md` (approved decisions D1–D8).
 Status: reviewed and complete; aligned with the plan, critique, and concrete test specification.
-Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1–WP6-8 and WP7-1–WP7-8 are complete, tested and pushed on branch `compositor`; WP7-9 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
+Implementation status: WP1-1–WP1-6, WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1–WP6-8 and WP7-1–WP7-9 are complete, tested and pushed on branch `compositor`; WP8-1 is next. Evidence and test results are recorded in `TASK_STATE.md`. No contract text below has been changed.
 Evidence: `tzero-mcp` (`build_project_context`, `search_codebase`) plus source inspection of the current tree.
 
 ## Implementation progress
@@ -64,7 +64,8 @@ Updated as tasks ship. All listed commits are on branch `compositor`, with verif
 | WP7-6 — mute/bypass UI, shortcut/context action, and visual state | Completed | `0f6ca01` |
 | WP7-7 — copy/paste of selected nodes with internal links | Completed | `c9209af` |
 | WP7-8 — Save Selection as Effect using multi-selection | Completed | `25eb9e1` |
-| Remaining tasks (WP7-9 onward) | Pending | — |
+| WP7-9 — document the inspect viewer, display transform and editor conveniences (WP7) | Completed | `346aae3` |
+| Remaining tasks (WP8-1 onward) | Pending | — |
 
 Code anchors used below:
 - Core: `fractalchemy/compositor/{evaluate,nodes,graph,document,io,images}.py`; `fractalchemy/config.py` (`COMPOSITOR_EVAL_MS`).
