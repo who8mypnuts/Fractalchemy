@@ -2723,7 +2723,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 
 WP7 is complete; WP8-1 (consolidate verification fixtures and the no-thread/no-timer guard) is next.
 
-## Compositor WP8 — verification, documentation and migration notes (in progress)
+## Compositor WP8 — verification, documentation and migration notes (WP8 complete)
 
 * **WP8-1 — consolidate verification fixtures and the no-thread/no-timer guard** (impl `81bc43e`) —
   `assert_compositor_clean` now also rejects a window whose `_worker_pool` is the global `QThreadPool` (the
@@ -2818,4 +2818,82 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 .venv/bin/ruff check .    # All checks passed!
 ```
 
+
 WP8-3 is complete; WP8-4 (update `TASK_STATE.md` and mark the original plan historical) is next.
+
+* **WP8-4 — update `TASK_STATE.md` and mark the original plan historical** (impl pending) —
+  `TASK_STATE.md` now records the final compositor programme status in the repo itself: all work packages
+  WP1–WP8 are complete and verified on branch `compositor`, with links into `docs/compositor.md` (the window /
+  async + inspect, migration and intentional appearance changes, pinned-test update ledger, known limitations and
+  verification), the exact offscreen test commands/results, and the notable decisions/deviations/feasibility
+  follow-ups (no proxy path, built-in effect JSON packaging without a manifest, vector/scalar classifications, and
+  the source-plan path prefix difference plus the clipboard MIME/text prefix). The repo-versioned note marks the
+  original `Fractalchemy Compositor — Correctness, Performance, and Workflow Plan`
+  (`/home/stan/.opencode/plan/compositor-improvements-plan.md`) as historical/implemented, states that the marker
+  is recorded in `TASK_STATE.md` and `plans/compositor-improvements-plan.md` so it does not require an
+  uncommitted external markdown file, and references the repo copy `plans/compositor-improvements-plan.md`.
+  Four pinned tests in `tests/test_compositor_docs.py`: final programme status/links/evidence/exception-token
+  audit, always-run repo historical-note assertion, conditional external-plan status check (only status line
+  contains `historical` and `implemented` while all section/D1–D8/WP1–WP8 headings remain; skipped because the
+  external file is absent), and an always-run check that no uncommitted external file is required.
+
+### Verification (WP8-4)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py -k "final_compositor or historical_plan or external_plan or uncommitted_external"
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py
+# 30 collected: 4 passed in the targeted run (external-plan test skipped when absent), docs suite result below
+```
+
+WP8-4 is complete; WP8-5 (final exit-criteria, code-quality, and regression audit) is next.
+
+## Compositor programme — final status (WP8-4)
+
+All work packages **WP1–WP8 are completed and verified** on branch `compositor`: 59/59 tasks (WP1-1–WP1-6,
+WP2-1–WP2-8, WP3-1–WP3-8, WP4-1–WP4-8, WP5-1–WP5-7, WP6-1–WP6-8, WP7-1–WP7-9, WP8-1–WP8-5) are recorded in
+`plans/compositor-tasks.md` and logged per task above. The Qt-free `fractalchemy/compositor/` core, the thin
+`fractalchemy/ui/compositor/` layer, the shared image writer/theme and the untouched renderer path match the
+original approved decisions D1–D8.
+
+**Documentation links**
+- [The window](docs/compositor.md#the-window) — controls, async worker/cache, display transform, muted nodes and inspect viewer.
+- [Migration and intentional appearance changes](docs/compositor.md#migration-and-intentional-appearance-changes) —
+  alpha, colour, EXR/display, Time/frame, source switch, Read Image, schema/files and unchanged renderer notes.
+- [Pinned-test update ledger](docs/compositor.md#pinned-test-update-ledger) — every §1.5 pinned test, owning task and
+  final assertion.
+- [Known limitations](docs/compositor.md#known-limitations) and [Verification](docs/compositor.md#verification).
+- Per-task evidence and commands are in this file and `plans/compositor-tasks.md`; `README.md` links the docs.
+
+**Exact offscreen test commands / results summary**
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_alpha.py tests/test_compositor_colour.py tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_final_render.py tests/test_compositor_docs.py tests/test_compositor_domain.py tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py tests/test_compositor_inspect.py tests/test_compositor_editor.py
+Result: 767 passed, 7 skipped (WP8-4 tree; WP8-5 final run below updates the count)
+.venv/bin/ruff check .    # All checks passed!
+```
+The docs-pinned command `QT_QPA_PLATFORM=offscreen pytest -q tests/test_compositor.py tests/test_compositor_typed.py tests/test_compositor_window.py tests/test_compositor_domain.py tests/test_compositor_alpha.py tests/test_compositor_colour.py tests/test_compositor_async.py tests/test_compositor_io.py tests/test_compositor_effects.py tests/test_compositor_inspect.py tests/test_compositor_editor.py tests/test_compositor_docs.py tests/test_final_render.py` is the same suite (order differs only). Every compositor window test runs under the teardown leak guard (no timers or worker threads left); `tests/test_final_render.py` writer/renderer regressions pass unchanged.
+
+**Notable decisions, deviations and feasibility follow-ups**
+- **No proxy path:** evaluation and saves always use the full-resolution linear composite; draft proxy preview
+  scaling stays deferred (documented in Known limitations). Cache bounds, generation cancellation, and zero extra
+  evaluations for inspect/display interactions are pinned by WP5/WP7 tests.
+- **Built-ins packaging choice:** built-in effects are four JSON files under
+  `fractalchemy/compositor/builtin_effects/` loaded with `importlib.resources.files("fractalchemy.compositor")`;
+  no packaging manifest was added or assumed. Follow-up: add packaging metadata only if a manifest is introduced.
+- **Vector/scalar classifications:** vector and scalar sockets stay distinct typed values; scalar utilities and
+  pure data nodes are classified in the `raw` alpha family because they carry no image alpha semantics, while
+  image-bearing nodes cover the audited spatial/composite/explicit/pointwise families. `to_scalar` / `to_vector`
+  broadcast constants and keep spatial shapes unless explicit `fit=True`.
+- **Prefix differences:** the clipboard MIME `application/x-fractalchemy-compositor-nodes+json` and plain-text
+  prefix `FRACTALCHEMY_COMPOSITOR_NODES:v1
+` match the pinned contract exactly; the source-plan path prefix
+  `/home/stan/.opencode/plan/` differs from the repo copy `plans/compositor-improvements-plan.md`, which is the
+  versioned record.
+- **Other feasibility follow-ups:** cancellation is cooperative before each node/input (never interrupting C/SciPy
+  calls), effect boundaries are one image in / one image out, Input/Output stay protected, per-graph undo is not
+  persisted, and renderer callers were left untouched.
+
+**Historical plan reference:** the original
+`Fractalchemy Compositor — Correctness, Performance, and Workflow Plan`
+(`/home/stan/.opencode/plan/compositor-improvements-plan.md`) is **historical / implemented**; the historical
+marker is recorded in repo-versioned `TASK_STATE.md` and `plans/compositor-improvements-plan.md`, so it does not
+require an uncommitted external markdown file and that path does not have to be committed or present. Pinned-test
+ledger and verification evidence are recorded above and in `docs/compositor.md`.

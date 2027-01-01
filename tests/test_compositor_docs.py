@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -1125,3 +1127,116 @@ def test_wp8_task_state_records_migration_ledger_and_wp8_exit():
     for token in ("no proxy path", "context.frame + offset", "1e-8", "#808080", "≈0.2159",
                   "16 is half", "clear", "schema version 3"):
         assert token in flat, f"docs values/thresholds are missing {token!r}"
+
+
+# --- WP8-4: final programme status and the historical plan note -------------------------------------------------------
+_EXTERNAL_PLAN = Path("/home/stan/.opencode/plan/compositor-improvements-plan.md")
+_PLAN_TITLE = "Fractalchemy Compositor — Correctness, Performance, and Workflow Plan"
+_REPO_PLAN = "plans/compositor-improvements-plan.md"
+
+
+def _programme_status_section() -> str:
+    state = _read("TASK_STATE.md")
+    section = _heading_section(state, ("compositor", "programme", "final", "status"))
+    assert section, "TASK_STATE.md has no final compositor programme status section"
+    return section
+
+
+def test_task_state_final_compositor_programme_status_links_and_evidence():
+    section = _programme_status_section()
+    plain = " ".join(section.split())
+    lowered = plain.lower()
+
+    # Final status: every work package complete and verified.
+    assert "wp1–wp8 are completed and verified" in lowered
+    assert "59/59" in section
+    for number in range(1, 9):
+        assert f"wp{number}" in lowered, f"the final programme status does not name WP{number}"
+    assert "branch `compositor`" in section
+
+    # Links/references to the docs sections, with anchors that actually exist.
+    docs_headings = _markdown_headings(ROOT / "docs" / "compositor.md")
+    slugs = {_github_slug(heading) for heading in docs_headings}
+    for anchor in ("the-window", "migration-and-intentional-appearance-changes", "pinned-test-update-ledger",
+                   "known-limitations", "verification"):
+        assert f"docs/compositor.md#{anchor}" in section, f"final status does not link docs section #{anchor}"
+        assert anchor in slugs, f"the docs section anchor #{anchor} does not exist"
+    for token in ("migration", "async", "inspect", "muted", "pinned-test update ledger", "verification evidence"):
+        assert token in lowered, f"final status is missing the reference token {token!r}"
+
+    # Exact offscreen command and a result summary.
+    command = " ".join(_WP8_CANONICAL_COMMAND.split())
+    assert command in plain, "final status does not record the exact offscreen compositor command"
+    assert re.search(r"\d+ passed, \d+ skipped", section), "final status does not record a passed/skipped summary"
+    assert "ruff check ." in section and "all checks passed" in lowered
+
+    # Notable decisions / deviations / feasibility follow-ups.
+    for token in ("no proxy path", "built-in effects", "packaging manifest", "vector/scalar", "prefix differences",
+                  "clipboard mime", "application/x-fractalchemy-compositor-nodes+json",
+                  "fractalchemy_compositor_nodes:v1", "cancellation", "one image in / one image out",
+                  "renderer callers were left untouched"):
+        assert token.lower() in lowered, f"final status is missing the decision/follow-up {token!r}"
+
+    # Historical plan reference note.
+    assert _PLAN_TITLE.lower() in lowered
+    assert "/home/stan/.opencode/plan/compositor-improvements-plan.md" in section
+    assert _REPO_PLAN in section
+    assert "historical / implemented" in lowered
+    assert "recorded in repo-versioned `task_state.md`" in lowered
+    assert "does not require an uncommitted external markdown file" in lowered
+
+    # No stale pending/unimplemented status claims for WP1–WP8.
+    for stale in ("pending", "unimplemented", "not implemented", "in progress", "is next"):
+        assert stale not in lowered, f"final programme status still contains stale status wording {stale!r}"
+
+
+def test_task_state_records_historical_plan_note():
+    state = _read("TASK_STATE.md")
+    flattened = " ".join(state.split())
+    lowered = flattened.lower()
+    assert _PLAN_TITLE in state, "TASK_STATE does not name the original plan title"
+    assert "/home/stan/.opencode/plan/compositor-improvements-plan.md" in state, \
+        "TASK_STATE does not name the original plan path"
+    assert _REPO_PLAN in state, "TASK_STATE does not reference the repo-versioned plan"
+    assert "historical / implemented" in lowered
+    assert "recorded in repo-versioned `task_state.md`" in lowered
+    assert "does not require an uncommitted external markdown file" in lowered
+    assert "does not have to be committed or present" in lowered
+    plan = _read(_REPO_PLAN)
+    status_lines = [line for line in plan.splitlines()[:12] if line.lower().startswith("status:")]
+    assert status_lines, "the repo plan has no status line"
+    status = status_lines[0].lower()
+    assert "historical" in status and "implemented" in status, \
+        "the repo-versioned plan status line is not marked historical / implemented"
+
+
+def test_original_plan_marked_historical_without_content_rewrite_if_accessible():
+    if not _EXTERNAL_PLAN.exists():
+        pytest.skip("external plan not present")
+    text = _EXTERNAL_PLAN.read_text(encoding="utf-8")
+    status_lines = [line for line in text.splitlines()[:12] if line.lower().startswith("status:")]
+    assert status_lines, "the external plan has no status line"
+    status = status_lines[0].lower()
+    assert "historical" in status and "implemented" in status, \
+        "the external plan status line is not marked historical / implemented"
+    # Original plan content is preserved (sections, decisions and work packages not deleted or rewritten).
+    for token in ("# Fractalchemy Compositor", "## 1. Goals", "## 2. Non-goals", "## 3. Architectural decisions",
+                  "## 4. Work packages and exit criteria", "## 5. Sequencing and compatibility",
+                  "## 6. Test strategy", "## 7. Deferred follow-ons", "revised v2 after codebase critique"):
+        assert token in text, f"the external plan lost original content {token!r}"
+    for number in range(1, 9):
+        assert f"### D{number} " in text, f"the external plan lost decision D{number}"
+        assert f"### WP{number} " in text, f"the external plan lost work package WP{number}"
+
+
+def test_task_state_does_not_claim_uncommitted_external_markdown_required():
+    state = _read("TASK_STATE.md")
+    flattened = " ".join(state.split())
+    lowered = flattened.lower()
+    assert "historical / implemented" in lowered
+    assert "the historical marker is recorded in repo-versioned" in lowered
+    assert "does not require an uncommitted external markdown file" in lowered
+    assert "does not have to be committed or present" in lowered
+    for claim in ("external plan must be committed", "commit the external plan",
+                  "external markdown file must be committed", "external plan is required"):
+        assert claim not in lowered, f"TASK_STATE claims the external plan is required: {claim!r}"
