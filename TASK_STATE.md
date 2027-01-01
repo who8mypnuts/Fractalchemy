@@ -2722,3 +2722,37 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/tes
 ```
 
 WP7 is complete; WP8-1 (consolidate verification fixtures and the no-thread/no-timer guard) is next.
+
+## Compositor WP8 — verification, documentation and migration notes (in progress)
+
+* **WP8-1 — consolidate verification fixtures and the no-thread/no-timer guard** (impl `81bc43e`) —
+  `assert_compositor_clean` now also rejects a window whose `_worker_pool` is the global `QThreadPool` (the
+  window owns a private pool). The single `time.sleep` left in the compositor verification set
+  (`test_render_control_tracks_pauses`) is gone: the test monkeypatches a fake clock onto
+  `fractalchemy.render.control`, so pause tracking is exact with no wall-clock wait. Every bare
+  `wait_for_evaluation()` call (176 sites across the window/async/inspect/editor suites) now passes the
+  explicit positive timeout `5.0`. Two guard self-tests in `tests/test_compositor_async.py` prove the
+  `compositor_leak_guard` catches a live debounce timer and an active pool thread (and passes the clean
+  window again, with `_cleanup_evaluation()` idempotent when called twice); the parented-hide and
+  top-level-close paths stay pinned by `test_hide_parented_window_cleans_timers_workers_cache` and every
+  fixture teardown. Four audit tests in `tests/test_compositor_docs.py` pin the fixture rules: offscreen
+  setup lives only in conftest before the first import with no duplicate `qapp` fixtures, no
+  sleeps/qWait/`_evaluate_now`/`_timer.stop(); _evaluate()` helpers/benchmark harnesses anywhere in the
+  suites (and no `benchmarks/` directory), every marker used is registered in `pytest.ini` with the exact
+  offscreen command documented in `docs/compositor.md`, and the WP5 call-count evidence tests carry no
+  wall-clock timing. The docs gain a **Verification** section with that exact command.
+
+### Verification (WP8-1)
+```
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_docs.py -k "offscreen or deterministic or markers or evidence"   # 4 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor_async.py -k "leak_guard_self or guard_fixture"                    # 2 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_final_render.py::test_render_control_tracks_pauses                            # 1 passed
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q tests/test_compositor.py tests/test_compositor_typed.py tests/test_compositor_window.py \
+    tests/test_compositor_domain.py tests/test_compositor_alpha.py tests/test_compositor_colour.py tests/test_compositor_async.py \
+    tests/test_compositor_io.py tests/test_compositor_effects.py tests/test_compositor_inspect.py tests/test_compositor_editor.py \
+    tests/test_compositor_docs.py tests/test_final_render.py
+# 756 passed, 6 skipped — the suite teardown leak guard (thread/timer checks) passes for every window
+.venv/bin/ruff check .    # All checks passed!
+```
+
+WP8-1 is complete; WP8-2 (final README and `docs/compositor.md` consistency pass) is next.
