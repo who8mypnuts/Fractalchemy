@@ -5,9 +5,14 @@ duplicate policy."""
 
 from __future__ import annotations
 
+import copy
+import json
+
 import pytest
 from PySide6.QtCore import QPointF, Qt
 
+from fractalchemy.compositor.clipboard import TEXT_PREFIX, parse_selection_payload, selection_payload, \
+    serialize_payload
 from fractalchemy.compositor.document import CompositorDocument
 from fractalchemy.compositor.graph import CompositorGraph
 from tests.conftest import mouse_drag, mouse_press, mouse_release
@@ -420,3 +425,198 @@ def test_mute_batch_history_and_existing_canvas_tests(compositor_window):
     window.document.undo()
     assert all(not window.document.graph.nodes[node_id].muted for node_id in ids)
     assert len(window.document._undo) == stack and len(calls) == 6
+
+
+# --- WP7-7: copy/paste clipboard ------------------------------------------------------------------------------------
+def _paste_base() -> dict:
+    """A scratch payload: an exposure→blur chain plus a mask and an stmap for the link cases."""
+    graph = CompositorGraph.default()
+    exposure = graph.add_node("exposure", 100.0, 100.0, {"gain": 2.0})
+    blur = graph.add_node("blur", 400.0, 100.0)
+    mask = graph.add_node("noise_mask", 100.0, 400.0)
+    stmap = graph.add_node("stmap", 400.0, 400.0)
+    graph.connect(exposure.id, blur.id)
+    return selection_payload(graph, [exposure.id, blur.id, mask.id, stmap.id])
+
+
+def test_selection_payload_roundtrip_internal_links_external_drop_and_deep_copy():
+    """The payload keeps only the selected non-protected nodes and their internal links, deeply copied."""
+    graph = CompositorGraph.default()
+    exposure = graph.add_node("exposure", 100.0, 200.0, {"gain": 2.0})
+    blur = graph.add_node("blur", 400.0, 200.0)
+    gradient = graph.add_node("gradient", 700.0, 500.0)
+    second = graph.add_node("viewer", 1000.0, 200.0)
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, blur.id)
+    graph.connect(blur.id, graph.viewer_node().id)
+    graph.connect(gradient.id, second.id)
+
+    payload = selection_payload(graph, [exposure.id, blur.id, gradient.id,
+                                        graph.input_node().id, graph.viewer_node().id, second.id])
+    assert set(payload) == {"version", "nodes", "links"} and payload["version"] == 1
+    assert [node["id"] for node in payload["nodes"]] == [exposure.id, blur.id, gradient.id]
+    for node in payload["nodes"]:
+        assert set(node) == {"id", "kind", "x", "y", "params", "title", "muted"}
+    assert payload["nodes"][0]["params"]["gain"] == 2.0
+    assert payload["nodes"][0]["title"] == "" and payload["nodes"][0]["muted"] is False
+    assert payload["links"] == [{"source": exposure.id, "source_socket": "output",
+                                 "target": blur.id, "target_socket": "input"}]   # internal only
+
+    snapshot = copy.deepcopy(payload)
+    graph.nodes[exposure.id].params["gain"] = 9.0            # later graph edits never touch the payload
+    graph.nodes[exposure.id].x = 999.0
+    graph.nodes[exposure.id].title_override = "Renamed"
+    graph.nodes[blur.id].muted = True
+    assert payload == snapshot
+
+    assert selection_payload(graph, [graph.input_node().id, graph.viewer_node().id, second.id]) is None
+    mixed = selection_payload(graph, [exposure.id, graph.input_node().id])      # mixed: only the eligible node
+    assert [node["id"] for node in mixed["nodes"]] == [exposure.id] and mixed["links"] == []
+    assert mixed["nodes"][0]["x"] == 999.0 and mixed["nodes"][0]["params"]["gain"] == 9.0
+
+    assert serialize_payload(payload) == serialize_payload(copy.deepcopy(payload))   # deterministic
+    text = serialize_payload(payload)
+    assert parse_selection_payload(text) == payload
+    assert parse_selection_payload(TEXT_PREFIX + text) == payload
+
+
+def test_parse_selection_payload_rejects_malformed_protected_cycle_and_bad_links():
+    """Every malformed payload is refused by both the parser and paste_nodes, mutating nothing."""
+    document = CompositorDocument()
+    calls: list[int] = []
+    document.add_listener(lambda: calls.append(1))
+    base = _paste_base()
+    ids = [node["id"] for node in base["nodes"]]
+
+    def mutate(change):
+        payload = copy.deepcopy(base)
+        change(payload)
+        return payload
+
+    def node_entry(kind: str, params: dict) -> dict:
+        return {"id": "extra-1", "kind": kind, "x": 0.0, "y": 0.0, "params": params, "title": "", "muted": False}
+
+    cases = [
+        ("bad JSON", "not json at all{"),
+        ("non-dict", "[1, 2]"),
+        ("extra top key", mutate(lambda p: p.update(extra=1))),
+        ("missing links", mutate(lambda p: p.pop("links"))),
+        ("version 0", mutate(lambda p: p.update(version=0))),
+        ("version 2", mutate(lambda p: p.update(version=2))),
+        ("version string", mutate(lambda p: p.update(version="1"))),
+        ("version True", mutate(lambda p: p.update(version=True))),
+        ("version missing", mutate(lambda p: p.pop("version"))),
+        ("nodes not list", mutate(lambda p: p.update(nodes={}))),
+        ("empty node id", mutate(lambda p: p["nodes"][0].update(id=""))),
+        ("duplicate node id", mutate(lambda p: p["nodes"].append(copy.deepcopy(p["nodes"][0])))),
+        ("unknown kind", mutate(lambda p: p["nodes"][0].update(kind="frobnicate"))),
+        ("protected viewer", mutate(lambda p: p["nodes"][0].update(kind="viewer"))),
+        ("protected input", mutate(lambda p: p["nodes"][0].update(kind="input"))),
+        ("unknown param", mutate(lambda p: p["nodes"][0]["params"].update(nope=1))),
+        ("param wrong type", mutate(lambda p: p["nodes"][0]["params"].update(gain="abc"))),
+        ("param out of range", mutate(lambda p: p["nodes"][0]["params"].update(gain=100.0))),
+        ("param bad colour", mutate(lambda p: p["nodes"].append(node_entry("color", {"color": "nope"})))),
+        ("param bad enum", mutate(lambda p: p["nodes"].append(node_entry("resize", {"filter": "Cubic"})))),
+        ("muted non-bool", mutate(lambda p: p["nodes"][0].update(muted="yes"))),
+        ("title non-string", mutate(lambda p: p["nodes"][0].update(title=5))),
+        ("x non-finite", mutate(lambda p: p["nodes"][0].update(x=float("nan")))),
+        ("y infinite", mutate(lambda p: p["nodes"][0].update(y=float("inf")))),
+        ("x bool", mutate(lambda p: p["nodes"][0].update(x=True))),
+        ("x string", mutate(lambda p: p["nodes"][0].update(x="100"))),
+        ("links not list", mutate(lambda p: p.update(links={}))),
+        ("link missing field", mutate(lambda p: p["links"][0].pop("target_socket"))),
+        ("link extra field", mutate(lambda p: p["links"][0].update(extra=1))),
+        ("dangling endpoint", mutate(lambda p: p["links"].append(
+            {"source": ids[0], "source_socket": "output", "target": "ghost", "target_socket": "input"}))),
+        ("self-link", mutate(lambda p: p["links"].append(
+            {"source": ids[0], "source_socket": "output", "target": ids[0], "target_socket": "input"}))),
+        ("cycle", mutate(lambda p: p["links"].append(
+            {"source": ids[1], "source_socket": "output", "target": ids[0], "target_socket": "input"}))),
+        ("unknown socket", mutate(lambda p: p["links"][0].update(source_socket="nope"))),
+        ("incompatible sockets", mutate(lambda p: p["links"].append(
+            {"source": ids[2], "source_socket": "output", "target": ids[3], "target_socket": "vector"}))),
+        ("duplicate target socket", mutate(lambda p: p["links"].extend([
+            {"source": ids[0], "source_socket": "output", "target": ids[3], "target_socket": "input"},
+            {"source": ids[2], "source_socket": "output", "target": ids[3], "target_socket": "input"}]))),
+    ]
+
+    failures: list[str] = []
+    for label, bad in cases:
+        text = bad if isinstance(bad, str) else json.dumps(bad)
+        snapshot = document.graph.to_dict()
+        stack, call_count = len(document._undo), len(calls)
+        try:
+            parse_selection_payload(text)
+            failures.append(f"{label}: the parser accepted it")
+        except ValueError:
+            pass
+        try:
+            document.paste_nodes(bad)
+            failures.append(f"{label}: paste_nodes accepted it")
+        except ValueError:
+            pass
+        if document.graph.to_dict() != snapshot or len(document._undo) != stack or len(calls) != call_count:
+            failures.append(f"{label}: a refused payload mutated the document")
+    assert not failures
+
+    empty = {"version": 1, "nodes": [], "links": []}
+    assert parse_selection_payload(json.dumps(empty)) == empty
+    stack, call_count = len(document._undo), len(calls)
+    assert document.paste_nodes(empty) == []                   # empty: accepted, pastes nothing
+    assert len(document._undo) == stack and len(calls) == call_count
+
+
+def test_document_paste_nodes_fresh_ids_deep_copy_links_and_one_undo():
+    """Paste allocates fresh ids, deep-copies, remaps the internal links and undoes as one step."""
+    document = CompositorDocument()
+    graph = document.graph
+    exposure = graph.add_node("exposure", 100.0, 200.0, {"gain": 3.0})
+    blur = graph.add_node("blur", 400.0, 200.0)
+    exposure.title_override = "My Exposure"
+    exposure.muted = True
+    graph.connect(graph.input_node().id, exposure.id)
+    graph.connect(exposure.id, blur.id)
+    graph.connect(blur.id, graph.viewer_node().id)
+    payload = selection_payload(graph, [exposure.id, blur.id])
+    calls: list[int] = []
+    document.add_listener(lambda: calls.append(1))
+    before = document.graph.to_dict()
+    stack = len(document._undo)
+
+    fresh = document.paste_nodes(payload, (32.0, 32.0))
+    assert len(fresh) == 2 and fresh[0] != fresh[1]
+    nodes = document.graph.nodes
+    assert (nodes[fresh[0]].x, nodes[fresh[0]].y) == (132.0, 232.0)
+    assert (nodes[fresh[1]].x, nodes[fresh[1]].y) == (432.0, 232.0)
+    assert nodes[fresh[0]].params == payload["nodes"][0]["params"]
+    assert nodes[fresh[0]].params is not payload["nodes"][0]["params"]        # a deep copy
+    assert nodes[fresh[0]].title_override == "My Exposure" and nodes[fresh[0]].muted
+    assert nodes[fresh[1]].title_override == "" and not nodes[fresh[1]].muted
+    pasted_links = [link for link in document.graph.links if link.source in fresh or link.target in fresh]
+    assert [(link.source, link.target, link.source_socket, link.target_socket) for link in pasted_links] == \
+        [(fresh[0], fresh[1], "output", "input")]                             # remapped, nothing external
+    assert len(document._undo) == stack + 1 and len(calls) == 1               # one undo step, one listener call
+    document.graph.topological_order()                                        # no cycles
+
+    document.undo()
+    assert document.graph.to_dict() == before and len(calls) == 2             # undo restores the exact graph
+    document.redo()
+    assert len(document._undo) == stack + 1 and len(calls) == 3
+
+    payload["nodes"][0]["params"]["gain"] = 7.0                               # mutating the payload …
+    assert document.graph.nodes[fresh[0]].params["gain"] == 3.0               # … never touches the paste
+    document.graph.nodes[fresh[0]].params["gain"] = 5.0                       # and vice versa
+    assert payload["nodes"][0]["params"]["gain"] == 7.0
+
+    more = document.paste_nodes(payload, (64.0, 64.0))                        # a second paste: fresh again
+    assert len(more) == 2 and set(more).isdisjoint(fresh)
+    assert (document.graph.nodes[more[0]].x, document.graph.nodes[more[0]].y) == (164.0, 264.0)
+
+    snapshot = document.graph.to_dict()
+    stack, call_count = len(document._undo), len(calls)
+    for bad in ({"version": 2, "nodes": [], "links": []},
+                {"version": 1, "nodes": [{"id": "x"}], "links": []}):
+        with pytest.raises(ValueError):
+            document.paste_nodes(bad)
+    assert document.graph.to_dict() == snapshot                               # bad payloads change nothing
+    assert len(document._undo) == stack and len(calls) == call_count

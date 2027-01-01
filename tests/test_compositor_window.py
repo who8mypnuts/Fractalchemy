@@ -3484,3 +3484,187 @@ def test_window_mute_action_persists_evaluates_bypass_warning_and_undo(composito
     assert window.wait_for_evaluation()
     assert any(item.kind == "muted" and item.node_id == generator.id for item in window.diagnostics)
     assert "muted" in window.panel.diagnostics.text() and window.panel.diagnostics_group.isVisible()
+
+
+# --- WP7-7: copy/paste UI -------------------------------------------------------------------------------------------
+def test_canvas_copy_paste_shortcuts_mime_prefix_focus_and_repeated_offsets(compositor_window, tmp_path):
+    """Canvas-only Ctrl+C/V: canonical MIME + prefixed text out, offset pastes in, focus keeps other widgets safe."""
+    from PySide6.QtWidgets import QApplication
+
+    from fractalchemy.compositor.clipboard import MIME_TYPE, TEXT_PREFIX, selection_payload, serialize_payload
+
+    window, _settings = compositor_window
+    canvas = window.canvas
+    source = _png8(tmp_path / "source.png", (128, 128, 128, 255))
+    window.open_with_path(source)
+    assert window.wait_for_evaluation()
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.5})
+    blur = window.document.add_node("blur", 460.0, 320.0)
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, blur.id)
+    window.document.connect(blur.id, graph.viewer_node().id)
+    canvas.update()
+    canvas.set_selection([exposure.id, blur.id])
+    origin = (exposure.x, exposure.y, blur.x, blur.y)
+    messages: list[str] = []
+    canvas.status.connect(messages.append)
+    clipboard = QApplication.clipboard()
+    saved = clipboard.mimeData()
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    try:
+        canvas.setFocus()
+        stack = len(window.document._undo)
+        QTest.keyClick(canvas, Qt.Key.Key_C, ctrl)                    # Ctrl+C: MIME bytes + prefixed text
+        mime = clipboard.mimeData()
+        assert mime is not None and mime.hasFormat(MIME_TYPE)
+        text = serialize_payload(selection_payload(window.document.graph, [exposure.id, blur.id]))
+        assert bytes(mime.data(MIME_TYPE)) == text.encode("utf-8")
+        assert mime.text() == TEXT_PREFIX + text
+        assert any("Copied 2 nodes" in message for message in messages)
+
+        QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)                    # Ctrl+V: one undo step, pasted + selected
+        assert window.wait_for_evaluation()
+        fresh = canvas.selected_ids()
+        assert len(fresh) == 2 and canvas.selected == fresh[-1]       # primary last
+        nodes = window.document.graph.nodes
+        assert (nodes[fresh[0]].x, nodes[fresh[0]].y) == (origin[0] + 32.0, origin[1] + 32.0)
+        assert (nodes[fresh[1]].x, nodes[fresh[1]].y) == (origin[2] + 32.0, origin[3] + 32.0)
+        assert len(window.document._undo) == stack + 1
+        assert load_graph(_settings, str(source)).nodes[fresh[0]].kind == "exposure"   # persisted
+
+        QTest.keyClick(canvas, Qt.Key.Key_Z, ctrl)                    # Ctrl+Z / Ctrl+Shift+Z undo and redo
+        assert window.wait_for_evaluation()
+        assert fresh[0] not in window.document.graph.nodes
+        QTest.keyClick(canvas, Qt.Key.Key_Z, ctrl | Qt.KeyboardModifier.ShiftModifier)
+        assert window.wait_for_evaluation()
+        assert fresh[0] in window.document.graph.nodes
+
+        QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)                    # a second paste steps +64 px
+        assert window.wait_for_evaluation()
+        again = canvas.selected_ids()
+        assert len(again) == 2 and set(again).isdisjoint(fresh)
+        nodes = window.document.graph.nodes
+        assert (nodes[again[0]].x, nodes[again[0]].y) == (origin[0] + 64.0, origin[1] + 64.0)
+
+        nodes_before = len(window.document.graph.nodes)               # focus elsewhere: the canvas stays out
+        window.frame_spin.setFocus()
+        QTest.keyClick(window.frame_spin, Qt.Key.Key_C, ctrl)
+        QTest.keyClick(window.frame_spin, Qt.Key.Key_V, ctrl)
+        assert len(window.document.graph.nodes) == nodes_before
+        assert window.save_action.shortcut().toString() == "Ctrl+S"   # the standard shortcuts are untouched
+        assert window.undo_action.shortcut().toString() == "Ctrl+Z"
+    finally:
+        clipboard.setMimeData(saved)
+
+
+def test_canvas_paste_unmarked_text_ignored_and_malformed_rejected(compositor_window):
+    """Unmarked clipboard text is ignored; malformed MIME payloads are refused with a status, mutating nothing."""
+    from PySide6.QtCore import QMimeData
+    from PySide6.QtWidgets import QApplication
+
+    from fractalchemy.compositor.clipboard import MIME_TYPE, TEXT_PREFIX, selection_payload, serialize_payload
+
+    window, _settings = compositor_window
+    canvas = window.canvas
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0)
+    canvas.update()
+    canvas.set_selection([exposure.id])
+    messages: list[str] = []
+    canvas.status.connect(messages.append)
+    payload = selection_payload(graph, [exposure.id])
+    text = serialize_payload(payload)
+    clipboard = QApplication.clipboard()
+    saved = clipboard.mimeData()
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    try:
+        canvas.setFocus()
+        stack = len(window.document._undo)
+        nodes_before = len(window.document.graph.nodes)
+
+        clipboard.setText(json.dumps(payload))                        # plain JSON: ignored with a status
+        messages.clear()
+        QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)
+        assert len(window.document.graph.nodes) == nodes_before and len(window.document._undo) == stack
+        assert any("no compositor nodes" in message for message in messages)
+
+        mime = QMimeData()                                            # prefixed text without MIME: pastes
+        mime.setText(TEXT_PREFIX + text)
+        clipboard.setMimeData(mime)
+        QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)
+        assert window.wait_for_evaluation()
+        assert len(window.document.graph.nodes) == nodes_before + 1
+        assert window.document.can_undo
+
+        cycle = {"version": 1,
+                 "nodes": [{"id": "a", "kind": "exposure", "x": 0.0, "y": 0.0, "params": {}, "title": "",
+                            "muted": False},
+                           {"id": "b", "kind": "blur", "x": 0.0, "y": 0.0, "params": {}, "title": "",
+                            "muted": False}],
+                 "links": [{"source": "a", "source_socket": "output", "target": "b", "target_socket": "input"},
+                           {"source": "b", "source_socket": "output", "target": "a", "target_socket": "input"}]}
+        protected = {"version": 1,
+                     "nodes": [{"id": "v", "kind": "viewer", "x": 0.0, "y": 0.0, "params": {}, "title": "",
+                                "muted": False}],
+                     "links": []}
+        for label, raw in (("invalid UTF-8", b"\xff\xfe not utf-8"),
+                           ("invalid version", json.dumps({"version": 2, "nodes": [], "links": []}).encode()),
+                           ("protected kind", json.dumps(protected).encode()),
+                           ("cycle", json.dumps(cycle).encode())):
+            mime = QMimeData()
+            mime.setData(MIME_TYPE, raw)
+            clipboard.setMimeData(mime)
+            messages.clear()
+            snapshot = window.document.graph.to_dict()
+            undo_stack = len(window.document._undo)
+            QTest.keyClick(canvas, Qt.Key.Key_V, ctrl)
+            assert window.document.graph.to_dict() == snapshot, label          # nothing mutated …
+            assert len(window.document._undo) == undo_stack, label
+            assert any("Could not paste" in message for message in messages), label   # … and a status explains
+    finally:
+        clipboard.setMimeData(saved)
+
+
+def test_copy_excludes_protected_and_paste_repeated_independent(compositor_window):
+    """Copying a mixed selection keeps only the eligible node; repeated pastes stay independent."""
+    from PySide6.QtWidgets import QApplication
+
+    from fractalchemy.compositor.clipboard import MIME_TYPE, parse_selection_payload
+
+    window, _settings = compositor_window
+    canvas = window.canvas
+    graph = window.document.graph
+    exposure = window.document.add_node("exposure", 160.0, 320.0, {"gain": 2.5})
+    window.document.connect(graph.input_node().id, exposure.id)
+    window.document.connect(exposure.id, graph.viewer_node().id)
+    canvas.update()
+    canvas.set_selection([graph.input_node().id, exposure.id, graph.viewer_node().id])
+    messages: list[str] = []
+    canvas.status.connect(messages.append)
+    clipboard = QApplication.clipboard()
+    saved = clipboard.mimeData()
+    try:
+        canvas.setFocus()
+        QTest.keyClick(canvas, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        payload = parse_selection_payload(bytes(clipboard.mimeData().data(MIME_TYPE)).decode("utf-8"))
+        assert [node["id"] for node in payload["nodes"]] == [exposure.id]   # only the eligible node copies
+        assert any("Input" in message and "Output" in message and "skip" in message.lower()
+                   for message in messages)
+
+        first = None
+        for offset in (32.0, 64.0):
+            QTest.keyClick(canvas, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+            fresh = canvas.selected_ids()
+            assert len(fresh) == 1
+            node = window.document.graph.nodes[fresh[0]]
+            assert (node.x, node.y) == (160.0 + offset, 320.0 + offset)
+            assert node.params["gain"] == 2.5
+            if first is not None:
+                assert fresh[0] not in first                          # every paste is fresh
+            first = fresh
+        window.document.graph.nodes[first[0]].params["gain"] = 7.0   # pastes edit independently …
+        assert graph.nodes[exposure.id].params["gain"] == 2.5        # … of the original
+        assert window.wait_for_evaluation()
+    finally:
+        clipboard.setMimeData(saved)

@@ -88,6 +88,15 @@ reads an image from disk, grades it in linear light, and writes a new composite.
    skipped with a status remark naming them, and the action disables when nothing eligible is selected. Muting is
    part of the graph (persisted and undoable); the canvas paints muted nodes dimmed and `painter_state(node_id)`
    reports `selected / muted / dimmed / collapsed`.
+ * **Copy / paste** — `Ctrl`+`C` / `Ctrl`+`V` with the canvas focused (no window-level shortcuts, so editors keep
+   their own keys) copy the selected non-protected nodes — plus only the links between them — to the system
+   clipboard as the MIME type `application/x-fractalchemy-compositor-nodes+json` and as `FRACTALCHEMY_COMPOSITOR_NODES:v1`-prefixed
+   canonical JSON (`compositor/clipboard.py`), reporting skipped protected nodes. Paste reads the MIME bytes (or the
+   prefixed text), strictly revalidates the payload (unknown kinds, protected nodes, bad parameters, dangling,
+   self-feeding, duplicate or cyclic links are all refused with a status remark and no mutation), pastes through
+   `CompositorDocument.paste_nodes` as one undo step with fresh ids and deep-copied parameters, selects the pasted
+   nodes and steps every repeated paste a further 32 px (the counter resets on each copy). The node context menu
+   offers the same Copy / Paste actions.
 * **Cutting** — `Ctrl`+right-drag draws a dashed stroke and cuts every wire it crosses (one undo step); a plain
   right-click still opens the context menu, and Esc cancels a cut. An unwired Output shows nothing.
 * **Collapsing** — double-click a node's title, click the chevron in its header's top right (or use *Collapse Node*
@@ -658,6 +667,7 @@ fractalchemy/compositor/          Qt-free core (only io.py touches QSettings)
 ├── alpha.py                     premultiply / unpremultiply / safe_alpha / run_premultiplied / run_gaussian /
 │                                sample_plane / sample_premultiplied / shift_plane / shift_premultiplied
 ├── colour.py                    sRGB transfer, colour-parameter decoding, display-transform registry + display edges
+├── clipboard.py                 the node clipboard: selection_payload, canonical JSON, the strict payload validator
 ├── diagnostics.py               EvaluationDiagnostic / EvaluationError — the single Qt-free diagnostic model
 ├── nodes.py                     NODE_KINDS, SocketSpec / SocketType, ParamSpec, the numpy processors
 ├── graph.py                     GraphNode, typed Link, CompositorGraph, socket compatibility

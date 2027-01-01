@@ -14,6 +14,8 @@ from .colour import (apply_display_transform, decode_colour_param, display_trans
                      display_transform_label, linear_to_srgb, srgb_to_linear, to_display_rgba8,
                      to_display_uint16)
 from .cache import EVALUATION_VERSION, CacheStats, NodeCache, fingerprint_node
+from .clipboard import (MIME_TYPE, TEXT_PREFIX, parse_selection_payload, selection_payload, serialize_payload,
+                        validate_payload)
 from .diagnostics import EvaluationCancelled, EvaluationDiagnostic, EvaluationError
 from .document import CompositorDocument
 from .effects import (EffectFragment, apply_effect_to_graph, builtin_effects, ensure_effect_extension,
@@ -42,6 +44,12 @@ __all__ = [
     "Link",
     "parse_graph_strict",
     "sockets_compatible",
+    "MIME_TYPE",
+    "TEXT_PREFIX",
+    "selection_payload",
+    "serialize_payload",
+    "parse_selection_payload",
+    "validate_payload",
     "ImageLoadError",
     "LoadedImage",
     "load_image",

@@ -10,10 +10,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QMimeData, QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QImage, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPen, QWheelEvent
 from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QWidget
 
+from ...compositor.clipboard import MIME_TYPE, TEXT_PREFIX, parse_selection_payload, selection_payload, \
+    serialize_payload
 from ...compositor.document import CompositorDocument
 from ...compositor.effects import builtin_effects
 from ...compositor.graph import GraphNode, Link, sockets_compatible
@@ -97,6 +99,7 @@ class GraphCanvas(QWidget):
         self._link_cursor = QPointF()
         self._link_gesture = False
         self._right_press: QPointF | None = None
+        self._paste_count = 0                              # paste offsets step 32 px per paste, reset on copy
         self._cutting = False
         self._cut_start = QPointF()
         self._cut_current = QPointF()
@@ -358,6 +361,62 @@ class GraphCanvas(QWidget):
             return
         nodes = self.document.graph.nodes
         self.document.set_muted_many(eligible, any(not nodes[node_id].muted for node_id in eligible))
+
+    # --- copy / paste -------------------------------------------------------------------------------------------
+    def _copy_selection(self) -> None:
+        """Copy the selected non-protected nodes to the clipboard as MIME bytes and prefixed text."""
+        payload = selection_payload(self.document.graph, self._selected_ids)
+        if payload is None:
+            self.status.emit("Nothing to copy")
+            return
+        text = serialize_payload(payload)
+        mime = QMimeData()
+        mime.setData(MIME_TYPE, text.encode("utf-8"))
+        mime.setText(TEXT_PREFIX + text)
+        QApplication.clipboard().setMimeData(mime)
+        self._paste_count = 0
+        count = len(payload["nodes"])
+        message = f"Copied {count} node{'s' if count != 1 else ''}"
+        copied = {node["id"] for node in payload["nodes"]}
+        skipped = [node_id for node_id in self._selected_ids
+                   if node_id not in copied and node_id in self.document.graph.nodes]
+        if skipped:
+            titles = ", ".join(self.document.graph.nodes[node_id].title for node_id in skipped)
+            message += f" — skipped {titles}"
+        self.status.emit(message)
+
+    def _paste_clipboard(self) -> None:
+        """Paste the clipboard's compositor payload one offset step further per paste (reset on copy)."""
+        mime = QApplication.clipboard().mimeData()
+        if mime is not None and mime.hasFormat(MIME_TYPE):
+            try:
+                text = bytes(mime.data(MIME_TYPE)).decode("utf-8")
+            except UnicodeDecodeError:
+                self.status.emit("Could not paste: the clipboard bytes are not valid UTF-8")
+                return
+        else:
+            plain = mime.text() if mime is not None else ""
+            if not plain.startswith(TEXT_PREFIX):
+                self.status.emit("Clipboard has no compositor nodes")
+                return
+            text = plain[len(TEXT_PREFIX):]
+        try:
+            payload = parse_selection_payload(text)
+        except ValueError as exc:
+            self.status.emit(f"Could not paste: {exc}")
+            return
+        self._paste_count += 1
+        fresh = self.document.paste_nodes(payload, offset=(32.0 * self._paste_count, 32.0 * self._paste_count))
+        if fresh:
+            self.set_selection(fresh)
+        self.status.emit(f"Pasted {len(fresh)} node{'s' if len(fresh) != 1 else ''}")
+
+    def _clipboard_has_nodes(self) -> bool:
+        """Whether the system clipboard carries a compositor payload (MIME bytes or prefixed text)."""
+        mime = QApplication.clipboard().mimeData()
+        if mime is None:
+            return False
+        return mime.hasFormat(MIME_TYPE) or (mime.text() or "").startswith(TEXT_PREFIX)
 
     def painter_state(self, node_id: str) -> dict:
         """One node's painting state: `selected`, `muted`, `dimmed` and `collapsed`."""
@@ -925,6 +984,10 @@ class GraphCanvas(QWidget):
             self.document.undo() if not shift else self.document.redo()
         elif ctrl and key == Qt.Key.Key_D:
             self.duplicate_selected()
+        elif ctrl and key == Qt.Key.Key_C:
+            self._copy_selection()                         # canvas-only: a text field keeps its own Ctrl+C
+        elif ctrl and key == Qt.Key.Key_V:
+            self._paste_clipboard()
         else:
             super().keyPressEvent(event)
             return
@@ -952,6 +1015,10 @@ class GraphCanvas(QWidget):
                 action.setEnabled(False)
             mute = menu.addAction(self.mute_action_label(), self.mute_selection)
             mute.setEnabled(self.can_mute_selection())
+            copy_action = menu.addAction("Copy", self._copy_selection)
+            copy_action.setEnabled(selection_payload(self.document.graph, self._selected_ids) is not None)
+            paste_action = menu.addAction("Paste", self._paste_clipboard)
+            paste_action.setEnabled(self._clipboard_has_nodes())
         elif link is not None:
             self.select_link(link)
             menu.addAction("Delete link", lambda: self._delete_link(link))

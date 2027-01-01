@@ -9,10 +9,12 @@ undo history is never persisted.
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Mapping
 from typing import Callable, Iterable
 
+from .clipboard import validate_payload
 from .effects import EffectFragment, apply_effect_to_graph
 from .graph import CompositorGraph, GraphNode, Link
 from .nodes import NODE_KINDS
@@ -342,6 +344,38 @@ class CompositorDocument:
         if node is None or not node.removable:
             return None
         return self.add_node(node.kind, node.x + 32.0, node.y + 32.0, dict(node.params))
+
+    def paste_nodes(self, payload: Mapping, offset: tuple[float, float] = (32.0, 32.0)) -> list[str]:
+        """Paste a validated clipboard payload as one undo step; returns the fresh ids in node order.
+
+        The payload goes through the shared clipboard validator before anything mutates: an invalid
+        payload raises `ValueError` with the graph, history and listeners untouched.  Fresh ids come
+        from the graph's id generator, positions gain `offset`, parameters / titles / muted flags are
+        deep copies, and the internal links are remapped to the fresh ids — nothing links to a
+        pre-existing node.  An empty payload pastes nothing and records nothing.
+        """
+        normalized = validate_payload(payload)
+        nodes = normalized["nodes"]
+        if not nodes:
+            return []
+        dx, dy = float(offset[0]), float(offset[1])
+
+        def paste() -> list[str]:
+            fresh_ids: list[str] = []
+            mapping: dict[str, str] = {}
+            for node in nodes:
+                created = self.graph.add_node(node["kind"], float(node["x"]) + dx, float(node["y"]) + dy,
+                                              copy.deepcopy(node["params"]))
+                created.title_override = node["title"]
+                created.muted = bool(node["muted"])
+                mapping[node["id"]] = created.id
+                fresh_ids.append(created.id)
+            for link in normalized["links"]:
+                self.graph.connect(mapping[link["source"]], mapping[link["target"]],
+                                   link["source_socket"], link["target_socket"])
+            return fresh_ids
+
+        return self._apply(paste)[0]
 
     def reset_to_default(self) -> bool:
         """Replace the graph with a fresh Input → Output as one undo step."""
