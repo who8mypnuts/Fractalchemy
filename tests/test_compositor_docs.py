@@ -586,3 +586,131 @@ def test_stable_call_count_cache_reuse_lazy_switch_evidence():
         body = ast.get_source_segment(source, node)
         for token in forbidden:
             assert token not in body, f"{name} uses the wall-clock token {token!r}"
+
+
+# --- WP8-2: the final README / docs consistency pass -------------------------------------------------------------------
+def _markdown_headings(path: Path) -> list[str]:
+    """The heading texts of a markdown file (fenced code blocks skipped)."""
+    headings: list[str] = []
+    fence = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("```"):
+            fence = not fence
+            continue
+        match = re.match(r"^#{1,6}\s+(.*)$", line) if not fence else None
+        if match:
+            headings.append(match.group(1))
+    return headings
+
+
+def _github_slug(heading: str) -> str:
+    """The GitHub-style anchor slug of a heading (formatting removed, lowercased, punctuation gone, spaces → -)."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    text = re.sub(r"[`*]", "", text).lower()
+    text = re.sub(r"[^\w\s-]", "", text)
+    return text.replace(" ", "-")
+
+
+def test_final_docs_cover_controls_nodes_storage_formats_and_limitations():
+    docs = _read("docs/compositor.md")
+    flat = " ".join(docs.split()).lower()
+
+    # The overview names the headline features.
+    for token in ("inspect viewer", "muted", "effects", "asynchronous"):
+        assert token in flat, f"the docs overview is missing {token!r}"
+
+    # Node and pipeline coverage.
+    for token in ("context.frame + offset", "offset", "relative paths resolve against the source image's directory",
+                  "diagnostic", "scene-linear", "display-transform", "linearised at consumption", "domain",
+                  "mute", "builtin_effects", "inspect viewer", "frame control", "display_transform_combo"):
+        assert token in flat, f"the docs are missing the coverage token {token!r}"
+
+    # The storage keys, exactly.
+    for key in ("compositor/graphs", "compositor/presets", "compositor/display_transform", "compositor/geometry"):
+        assert f"`{key}`" in docs, f"the docs miss the storage key {key!r}"
+
+    # The format support matrix and the recipe-only list.
+    for token in ("fractalchemy_graph", "fractalchemy:graph", "<!--fractalchemy_graph",
+                  "tiff", "jpeg", "webp", "avif", "heif", "jxl", "bmp"):
+        assert token in flat, f"the format matrix is missing {token!r}"
+
+    # The Known limitations section collects the deferred items.
+    assert "## known limitations" in flat
+    for token in ("no draft proxy preview", "cancellation granularity", "one-in/one-out", "protected nodes",
+                  "not inside C or SciPy calls"):
+        assert token.lower() in flat, f"the limitations are missing {token!r}"
+
+    # The shortcut table and the offscreen test command (pinned above for WP7/WP8-1).
+    assert "### shortcuts" in flat and "QT_QPA_PLATFORM=offscreen pytest -q".lower() in flat
+
+    # No stale claims: EXR stays scene-linear, Read Image never fails silently, a source switch clears the undo
+    # history, and context.frame adds the Time Offset.
+    assert "display-referred exr" not in flat
+    assert "rather than silently falling back" in flat and "vanishes without a word" in flat
+    assert "clears the history" in flat and "switching the source clears undo/redo" in flat
+    assert "context.frame + offset" in flat and "never rewritten" in flat
+
+
+def test_readme_points_to_updated_compositor_docs_and_mentions_key_features():
+    readme = _read("README.md")
+    section = _heading_section(readme, ("compositor window",))
+    assert section, "README.md has no Compositor window section"
+    lowered = section.lower()
+
+    link = re.search(r"\]\((docs/compositor\.md[^)]*)\)", section)
+    assert link, "the README compositor section does not link to docs/compositor.md"
+    assert (ROOT / "docs" / "compositor.md").exists()                 # the link target exists
+    for token in ("linear EXR", "display transform", "inspect viewer", "effects", "mute", "async"):
+        assert token.lower() in lowered, f"the README compositor section is missing {token!r}"
+
+    # No stale claims from the docs list leak into the section.
+    assert "display-referred exr" not in lowered
+    assert "scene-linear" in lowered                                  # EXR stays scene-linear
+    assert "clears the undo/redo history" in lowered                  # a source switch does not retain undo
+
+
+def test_docs_internal_links_and_anchors_valid():
+    """Every relative link in the README and the compositor docs resolves, anchors included."""
+    link_pattern = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+    slug_cache: dict[Path, set[str]] = {}
+    broken: list[str] = []
+    for name in ("README.md", "docs/compositor.md"):
+        path = ROOT / name
+        text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.S)
+        for target in link_pattern.findall(text):
+            if target.startswith(("http://", "https://", "mailto:", "/")):
+                continue                                              # external or site-absolute links are skipped
+            relative, _, fragment = target.partition("#")
+            resolved = (path.parent / relative) if relative else path
+            if relative and not resolved.exists():
+                broken.append(f"{name}: {target} (missing file)")
+                continue
+            if fragment:
+                if resolved not in slug_cache:
+                    slug_cache[resolved] = {_github_slug(heading) for heading in _markdown_headings(resolved)}
+                if fragment not in slug_cache[resolved]:
+                    broken.append(f"{name}: {target} (missing anchor)")
+    assert not broken, "broken documentation links: " + "; ".join(broken)
+
+
+def test_docs_symbols_keys_match_code_constants():
+    """The documented keys and identifiers match the implementation exactly (no typo keys)."""
+    from fractalchemy.compositor import clipboard, effects, io as io_module
+    from fractalchemy.render import png_tiff
+    from fractalchemy.ui.compositor import window as window_module
+
+    docs = _read("docs/compositor.md")
+    for actual, documented in ((io_module.GRAPHS_KEY, "compositor/graphs"),
+                               (io_module.PRESETS_KEY, "compositor/presets"),
+                               (io_module.DISPLAY_TRANSFORM_KEY, "compositor/display_transform"),
+                               (window_module.GEOMETRY_KEY, "compositor/geometry"),
+                               (png_tiff.PARAMETERS_KEY, "flame")):
+        assert actual == documented, f"the code key {actual!r} differs from the documented {documented!r}"
+        assert f"`{documented}`" in docs, f"the docs miss the exact key `{documented}`"
+
+    flat = " ".join(docs.split())
+    assert clipboard.MIME_TYPE in docs and clipboard.TEXT_PREFIX.strip() in docs
+    assert effects.EFFECT_FORMAT in docs and "`version` is integer `1`" in flat
+    assert effects.EFFECT_FORMAT in flat and '"fractalchemy-compositor-graph"' in docs
+    assert "`fractalchemy_graph`" in docs and "`fractalchemy:graph`" in docs
+    assert "<!--fractalchemy_graph" in docs

@@ -799,6 +799,14 @@ image from disk, never carries a render's array, and never touches the fractal.
   explicit 16-bit half choice in the compositor's EXR dialog; associated alpha, HDR preserved); LDR formats are
   converted through the display-transform registry as display-referred uint16 first. The grading recipe (the node
   list and parameters, plain text) is embedded in the file. Renderer output is unchanged.
+* **Async, effects, mute and inspect** — evaluation runs **asynchronously** on a window-owned worker pool (the UI
+  never blocks; the status bar reports diagnostics), **linear EXR** data stays scene-linear end to end, and the
+  **Inspect Viewer** (*View ▸ Inspect Viewer*) opens a floating A/B pixel inspector: the raw loaded source beside
+  the active Output, channel views `RGB/R/G/B/A/Luma` and a linear/display pixel readout. *Effects ▾* splices a
+  built-in look or an imported `.fxe.json` into the selected wire as one undo step, and *Save Selection as
+  Effect…* turns the selected nodes into a reusable effect. `M` with the canvas focused mutes / unmutes the
+  selected nodes (a muted spliceable node bypasses inline; muted nodes paint dimmed). Full details, the shortcut
+  table and the offscreen verification command live in [docs/compositor.md](docs/compositor.md).
 * **Persistence** — the graph is stored in `QSettings` (`compositor/graphs`, keyed by the source path) on every edit;
   reopening an image restores its setup, and changing the input keeps the setup (storing it under the new path)
   instead of resetting it — but the switch clears the undo/redo history, so the new path starts a fresh edit

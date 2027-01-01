@@ -3,7 +3,10 @@
 The Compositor grades a rendered image with a Blender-style node graph. It is a non-modal tool window of the main
 window (*Windows ▸ Compositor*, `Ctrl+Alt+1`, the toolbar button), and every render window has a **Compositor** button
 that opens the file its last finished render wrote. It never re-runs a render and never touches the fractal: it only
-reads an image from disk, grades it in linear light, and writes a new composite.
+reads an image from disk, grades it in linear light, and writes a new composite. Evaluation is **asynchronous** on a
+window-owned worker pool, **effects** apply as reusable one-wire splices (built-ins or `.fxe.json` files), nodes can
+be **muted** or bypassed, and the **inspect viewer** gives a pixel-accurate A/B readout — the sections below list
+every control, and *Known limitations* collects the deferred items.
 
 ## The window
 
@@ -591,7 +594,8 @@ boundary by format:
   persisted under the settings key `compositor/display_transform` (unknown or malformed values fall back to sRGB
   silently).
 * **Recipe** — the grading recipe (the node list in order with its parameters, plus the source path) is embedded as
-  plain text on both paths (PNG text chunk, JPEG comment, TIFF description, EXR attribute / parameters block).
+  plain text on both paths (PNG tEXt keyword `flame` — `render/png_tiff.PARAMETERS_KEY` — JPEG comment, TIFF
+  description, EXR attribute / parameters block).
 * **Machine-readable graph** — compositor saves also embed the schema-v3 graph JSON via the additive
   `SaveOptions.graph_json` field (`save_composite(..., *, graph_json=...)`, forwarded by the window):
   PNG `tEXt` keyword `fractalchemy_graph`, EXR attribute `fractalchemy:graph`, and an SVG comment
@@ -734,6 +738,19 @@ tests/test_compositor_editor.py canvas multi-selection gestures and the document
 
 The scene-linear EXR writer lives in the shared renderer module as `render/output.py::save_linear_image`; the
 `render` package's existing display-referred `save_image` is unchanged for the render windows.
+
+## Known limitations
+
+* **No draft proxy preview** — every evaluation is full resolution; only the final display downscale is a proxy, and
+  saving passes the raw active composite straight to the writer.
+* **Cancellation granularity** — cancellation is cooperative and checked per node and per input pull, not inside C
+  or SciPy calls, so a long native call finishes before the next cancellation check.
+* **Effect boundaries are one-in/one-out** — an extractable selection needs exactly one incoming and one outgoing
+  boundary link, and an effect splices into a single Image wire.
+* **Protected nodes** — exactly one Input and at least one Output: the last Output cannot be deleted, and the
+  protected nodes cannot be muted, extracted into an effect or copied by selection.
+* **Undo is per graph** — the undo history lives in memory per graph and is not persisted; there is no undo across
+  images (a recorded non-goal, alongside video input and a graph sidecar file).
 
 ## Phases
 
